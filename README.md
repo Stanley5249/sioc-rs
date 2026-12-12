@@ -177,7 +177,7 @@ while let Some(event) = rx.listen::<ChatEvent>().await? {
 
 ## Status
 
-Early development. Expect breaking changes. End-to-end tests run against the reference JavaScript server.
+Early development. Expect breaking changes. End-to-end tests run against the reference JavaScript server, and [`docs/parity.md`](docs/parity.md) lists where the client differs from the JavaScript clients.
 
 ## Comparison
 

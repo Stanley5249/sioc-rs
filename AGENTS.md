@@ -12,6 +12,7 @@ Each fact has one home. Read a file before the task it names.
 - `docs/conventions.md`: how code, tests, and docs are written. Read before writing or reviewing them.
 - Module docs: how each part works now, and its invariants. Read the ones you touch.
 - `docs/decisions.md`: mistakes and rejected approaches, each with what replaced it. Read the section for an area before changing it.
+- `docs/parity.md`: how each layer follows its JavaScript counterpart, and the differences on purpose. Update it with any change to those differences.
 - `examples/AGENTS.md`: rules for the examples. Read before changing them.
 
 ## Always
