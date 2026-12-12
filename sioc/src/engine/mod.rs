@@ -45,6 +45,39 @@ pub enum Transport {
     WebSocket,
 }
 
+impl Transport {
+    /// Like `createTransport`, the transport chooses the scheme and owns
+    /// the protocol query parameters. Only an upgrade starts with a sid.
+    fn url(self, base: &Url, sid: Option<&str>) -> Result<Url, ConnectionError> {
+        let secure = match base.scheme() {
+            "http" | "ws" => false,
+            "https" | "wss" => true,
+            _ => return Err(ConnectionError::Protocol("unsupported server URL scheme")),
+        };
+        let (scheme, transport) = match self {
+            Self::Polling => (if secure { "https" } else { "http" }, "polling"),
+            Self::WebSocket => (if secure { "wss" } else { "ws" }, "websocket"),
+        };
+        let mut url = base.clone();
+        url.set_scheme(scheme)
+            .map_err(|()| ConnectionError::Protocol("invalid server URL"))?;
+        url.set_fragment(None);
+        let reserved = |key: &str| matches!(key, "EIO" | "transport" | "sid");
+        if base.query_pairs().any(|(key, _)| reserved(&key)) {
+            url.query_pairs_mut()
+                .clear()
+                .extend_pairs(base.query_pairs().filter(|(key, _)| !reserved(key)));
+        }
+        url.query_pairs_mut()
+            .append_pair("EIO", "4")
+            .append_pair("transport", transport);
+        if let Some(sid) = sid {
+            url.query_pairs_mut().append_pair("sid", sid);
+        }
+        Ok(url)
+    }
+}
+
 /// A message from the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ServerMessage {

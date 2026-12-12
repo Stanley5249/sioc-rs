@@ -12,7 +12,7 @@ use url::Url;
 
 use super::packet::{Handshake, MAX_BATCH, Packet, decode_payload, encode_payload};
 use super::websocket::{self, WebSocketConnector};
-use super::{Config, Reader, Writer};
+use super::{Config, Reader, Transport, Writer};
 use crate::error::ConnectionError;
 
 /// Why a polling loop stopped.
@@ -28,10 +28,7 @@ enum Flow {
 pub(super) async fn handshake<C>(
     config: &Config<C>,
 ) -> Result<(Url, Handshake, IntoIter<Packet>), ConnectionError> {
-    let mut url = config.url.clone();
-    url.query_pairs_mut()
-        .append_pair("EIO", "4")
-        .append_pair("transport", "polling");
+    let mut url = Transport::Polling.url(&config.url, None)?;
     let mut packets = get(&config.http, &url).await?.into_iter();
     let Some(Packet::Open(handshake)) = packets.next() else {
         return Err(ConnectionError::Protocol("expected an Open packet"));
@@ -260,7 +257,7 @@ async fn a_full_handshake_batch_does_not_block_close() {
         url: url.clone(),
         http: reqwest::Client::builder().no_proxy().build().unwrap(),
         connector: (),
-        transport: super::Transport::Polling,
+        transport: Transport::Polling,
         capacity: 1,
     });
     let handshake = Handshake {

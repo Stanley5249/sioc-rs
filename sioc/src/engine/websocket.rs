@@ -9,7 +9,7 @@ use tokio_tungstenite::tungstenite::{self, Message as Frame};
 use url::Url;
 
 use super::packet::{Handshake, Packet};
-use super::{Config, Reader, Writer};
+use super::{Config, Reader, Transport, Writer};
 use crate::error::ConnectionError;
 
 /// An open WebSocket connection.
@@ -168,27 +168,7 @@ async fn open<C: WebSocketConnector>(
     config: &Config<C>,
     sid: Option<&str>,
 ) -> Result<WebSocketStream, ConnectionError> {
-    let mut url = config.url.clone();
-    let scheme = match url.scheme() {
-        "http" | "ws" => "ws",
-        "https" | "wss" => "wss",
-        _ => {
-            return Err(ConnectionError::Protocol(
-                "unsupported WebSocket URL scheme",
-            ));
-        }
-    };
-    url.set_scheme(scheme)
-        .map_err(|()| ConnectionError::Protocol("invalid WebSocket URL"))?;
-    {
-        let mut query = url.query_pairs_mut();
-        query
-            .append_pair("EIO", "4")
-            .append_pair("transport", "websocket");
-        if let Some(sid) = sid {
-            query.append_pair("sid", sid);
-        }
-    }
+    let url = Transport::WebSocket.url(&config.url, sid)?;
     Ok(config.connector.connect(url).await?)
 }
 

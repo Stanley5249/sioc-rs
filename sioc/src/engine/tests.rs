@@ -221,3 +221,24 @@ async fn heartbeat_expires_even_if_the_peer_stops_reading_a_batch() {
         )))
     ));
 }
+
+#[test]
+fn polling_and_upgrade_share_security_and_replace_protocol_parameters() {
+    for (source, http, ws) in [("ws", "http", "ws"), ("wss", "https", "wss")] {
+        let url = Url::parse(&format!(
+            "{source}://host:8443/path/?a=1&sid=old&EIO=3&transport=x&a=2#local"
+        ))
+        .unwrap();
+        assert_eq!(
+            Transport::Polling.url(&url, None).unwrap().as_str(),
+            format!("{http}://host:8443/path/?a=1&a=2&EIO=4&transport=polling")
+        );
+        assert_eq!(
+            Transport::WebSocket
+                .url(&url, Some("s+1"))
+                .unwrap()
+                .as_str(),
+            format!("{ws}://host:8443/path/?a=1&a=2&EIO=4&transport=websocket&sid=s%2B1")
+        );
+    }
+}
