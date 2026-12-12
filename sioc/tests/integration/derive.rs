@@ -30,6 +30,7 @@ struct Generic<T: serde::Serialize + serde::de::DeserializeOwned>(T);
 struct Strict(String);
 
 #[derive(Debug, PartialEq, EventType, SerializePayload, DeserializePayload)]
+#[sioc(strict)]
 struct Tagged {
     id: String,
     #[sioc(flatten)]

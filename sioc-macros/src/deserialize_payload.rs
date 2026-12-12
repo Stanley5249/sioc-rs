@@ -25,18 +25,9 @@ pub fn expand(input: &syn::DeriveInput) -> darling::Result<TokenStream> {
     })
 }
 
-fn var_for_field(pos: usize) -> TokenStream {
-    let var = format_ident!("__sioc_field_{pos}");
-    quote! { #var }
-}
-
 fn generate_body(fields: &darling::ast::Fields<SiocField>, strict: bool) -> TokenStream {
-    let field_count = fields.iter().filter(|f| !f.flatten.is_present()).count();
-
-    let vars: Vec<_> = fields
-        .iter()
-        .enumerate()
-        .map(|(pos, _)| var_for_field(pos))
+    let vars: Vec<_> = (0..fields.len())
+        .map(|pos| format_ident!("__sioc_field_{pos}"))
         .collect();
 
     let decls = fields.iter().zip(vars.iter()).enumerate().map(|(i, (field, var))| {
@@ -56,24 +47,21 @@ fn generate_body(fields: &darling::ast::Fields<SiocField>, strict: bool) -> Toke
         }
     });
 
-    let drain = if strict {
+    let drain = if fields.iter().any(|field| field.flatten.is_present()) {
+        // The final field already read through the end of the sequence.
+        TokenStream::new()
+    } else if strict {
+        let expected = format!("expected exactly {} payload elements", fields.len());
         quote! {
-            let mut __extra = 0usize;
-            while __seq.next_element::<::sioc::__private::serde::de::IgnoredAny>()?.is_some() {
-                __extra += 1;
-            }
-            if __extra > 0 {
+            if __seq.next_element::<::sioc::__private::serde::de::IgnoredAny>()?.is_some() {
                 return ::std::result::Result::Err(
-                    ::sioc::__private::serde::de::Error::invalid_length(
-                        #field_count + __extra,
-                        &::std::format!("exactly {} elements", #field_count).as_str(),
-                    )
+                    ::sioc::__private::serde::de::Error::custom(#expected)
                 );
             }
         }
     } else {
         quote! {
-            while __seq.next_element::<::sioc::__private::serde::de::IgnoredAny>()?.is_some() {}
+            <() as ::sioc::prelude::DeserializePayload>::deserialize_payload(__seq)?;
         }
     };
 
