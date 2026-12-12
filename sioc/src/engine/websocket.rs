@@ -129,12 +129,28 @@ pub(super) async fn run(
         Ok(())
     };
     let write = async {
-        while let Some((packet, attachments)) = writer.next().await {
-            let frames = std::iter::once(packet).chain(attachments.into_iter().map(Packet::Binary));
-            for packet in frames {
-                if closed(sink.send(frame(packet)).await)? {
-                    return Ok(());
+        while let Some(first) = writer.next().await {
+            // Never wait to fill a batch. Flush after a pong or a large
+            // message, keeping each header and its attachments together.
+            let ready = std::iter::once(first).chain(std::iter::from_fn(|| writer.try_next()));
+            let mut bytes = 0;
+            for (packet, attachments) in ready.take(16) {
+                let pong = matches!(packet, Packet::Pong(_));
+                let frames =
+                    std::iter::once(packet).chain(attachments.into_iter().map(Packet::Binary));
+                for packet in frames {
+                    let frame = frame(packet);
+                    bytes += frame.len();
+                    if closed(sink.feed(frame).await)? {
+                        return Ok(());
+                    }
                 }
+                if pong || bytes >= 64 * 1024 {
+                    break;
+                }
+            }
+            if closed(sink.flush().await)? {
+                return Ok(());
             }
         }
         if !closed(sink.send(frame(Packet::Close)).await)? {

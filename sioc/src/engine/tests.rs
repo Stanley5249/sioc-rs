@@ -155,3 +155,69 @@ async fn direct_websocket_preserves_security_port_path_and_query() {
         );
     }
 }
+
+#[tokio::test]
+async fn websocket_batches_keep_binary_groups_in_order_and_flush_before_close() {
+    let (engine, mut server) = serve(handshake_packet(60_000, 60_000)).await;
+    let engine = engine.unwrap();
+    let data = Bytes::from(vec![7; 128 * 1024]);
+    let send = async {
+        for i in 0..40 {
+            let attachments = if i == 16 {
+                vec![data.clone(), data.clone()]
+            } else {
+                vec![]
+            };
+            engine
+                .client_tx
+                .send(ClientMessage {
+                    text: i.to_string(),
+                    attachments,
+                })
+                .await
+                .unwrap();
+        }
+        engine.close().await;
+    };
+    let receive = async {
+        for i in 0..40 {
+            assert_eq!(next(&mut server).await, Frame::text(format!("4{i}")));
+            if i == 16 {
+                for _ in 0..2 {
+                    assert_eq!(next(&mut server).await, Frame::binary(data.clone()));
+                }
+            }
+        }
+        assert_eq!(next(&mut server).await, Frame::text("1"));
+    };
+    tokio::join!(send, receive);
+}
+
+#[tokio::test]
+async fn heartbeat_expires_even_if_the_peer_stops_reading_a_batch() {
+    let (engine, _server) = serve(handshake_packet(250, 250)).await;
+    let engine = engine.unwrap();
+    let data = Bytes::from(vec![0; 256 * 1024]);
+    let flood = async {
+        while engine
+            .client_tx
+            .send(ClientMessage {
+                text: "x".into(),
+                attachments: vec![data.clone()],
+            })
+            .await
+            .is_ok()
+        {}
+    };
+    let (_, result) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(flood, engine.task)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        result,
+        Ok(Err(ConnectionError::Failure(
+            TerminalError::HeartbeatTimeout
+        )))
+    ));
+}
