@@ -58,5 +58,13 @@ Preview the next release with `git cliff --unreleased --tag v0.6.0`, substitutin
 
 [`cliff.toml`](cliff.toml) includes breaking changes of any type, features, fixes, performance improvements and reverts. Use the lowercase word `security` in the subject of a security fix or a `build(deps)` security update. Routine dependency updates, example changes and internal work stay out of the notes.
 
+## Release checks
+
+Keep the workspace version and the `sioc` and `sioc-macros` dependency versions in [`Cargo.toml`](Cargo.toml) in sync. Refresh [`Cargo.lock`](Cargo.lock) and check the [migration guide](docs/migration.md). Before tagging, preview the notes and run `cargo publish --locked --dry-run -p sioc-macros -p sioc` from a clean checkout.
+
+The [release job](.github/workflows/ci.yml) requires a `vX.Y.Z` tag matching both crates. It generates the notes and verifies both packages before uploading either. Coverage runs independently.
+
+If publication stops partway through, check crates.io and GitHub before retrying. From a clean checkout of the same tag, publish only the missing crate with `cargo publish --locked -p <crate>`. Once both versions are available, use the workflow's git-cliff and GitHub CLI commands to create the release if it is missing.
+
 [a0d9a07]: https://github.com/Stanley5249/sioc-rs/commit/a0d9a07
 [#38]: https://github.com/Stanley5249/sioc-rs/issues/38
