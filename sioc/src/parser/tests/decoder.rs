@@ -1,4 +1,6 @@
-//! Packet-kind, namespace and attachment validation through `TryFrom`.
+//! Whole-packet decoding through `TryFrom<ByteString>`: packet kinds,
+//! namespaces, ack ids, and attachment counts, against wire fixtures and the
+//! encoder. The split helpers keep their unit tests in `decoder.rs`.
 
 use bytestring::ByteString;
 
@@ -172,4 +174,78 @@ fn decode_binary_ack_missing_id_is_error() {
         decode(r#"61-["ok"]"#),
         Err(PacketError::MissingAckId)
     ));
+}
+
+/// An ack id or attachment count past its integer type is refused, never
+/// wrapped into a smaller value that could answer the wrong ack or misalign
+/// the attachments.
+#[test]
+fn overflowing_numbers_are_errors() {
+    assert!(matches!(
+        decode(r#"3/ns,18446744073709551616["x"]"#),
+        Err(PacketError::InvalidAckId(_))
+    ));
+    assert!(matches!(
+        decode(r#"299999999999999999999["x"]"#),
+        Err(PacketError::InvalidAckId(_))
+    ));
+    assert!(matches!(
+        decode(r#"5999999999999999999999-["x"]"#),
+        Err(PacketError::InvalidAttachmentCount(_))
+    ));
+    let Ns(_, pkt) = decode(r#"318446744073709551615["x"]"#).unwrap();
+    assert!(matches!(pkt, Packet::Ack { id: u64::MAX, .. }));
+}
+
+/// The packet types socket.io-parser defines are 0 to 6, so `7` is refused
+/// like any other type.
+#[test]
+fn decode_type_past_binary_ack_is_error() {
+    assert!(matches!(
+        decode("7"),
+        Err(PacketError::InvalidId { id: '7' })
+    ));
+}
+
+/// Every packet kind, with a namespace and an id where it has them, decodes
+/// back to what the encoder wrote. The fixtures above pin each side to the
+/// wire on its own, and this catches a field the two sides order differently.
+#[test]
+fn encoded_packets_decode_to_the_same_packet() {
+    let packets = [
+        Packet::Connect(r#"{"token":"t"}"#.into()),
+        Packet::Disconnect,
+        Packet::Event {
+            payload: r#"["e",1]"#.into(),
+            id: Some(12),
+        },
+        Packet::Event {
+            payload: r#"["e"]"#.into(),
+            id: None,
+        },
+        Packet::Ack {
+            payload: "[]".into(),
+            id: 0,
+        },
+        Packet::ConnectError(r#"{"message":"no"}"#.into()),
+        Packet::BinaryEvent {
+            payload: r#"["e",{"_placeholder":true,"num":0}]"#.into(),
+            id: Some(3),
+            count: 1,
+        },
+        Packet::BinaryAck {
+            payload: r#"[{"_placeholder":true,"num":0}]"#.into(),
+            id: 4,
+            count: 1,
+        },
+    ];
+    for ns in ["/", "/admin-ns"] {
+        for packet in &packets {
+            let encoded = packet.encode(ns);
+            let Ns(decoded_ns, decoded) =
+                Ns::<Packet>::try_from(ByteString::from(encoded.as_str())).unwrap();
+            assert_eq!(&*decoded_ns, ns, "{encoded}");
+            assert_eq!(format!("{decoded:?}"), format!("{packet:?}"), "{encoded}");
+        }
+    }
 }
