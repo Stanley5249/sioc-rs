@@ -85,7 +85,7 @@ enum Router {
 
 #[derive(Debug, EventRouter)]
 enum GenericRouter<E: EventType + DeserializePayload> {
-    Only(Event<E>),
+    Error(Event<E>),
 }
 
 fn round_trip<E>(event: &E, json: &str)
@@ -168,7 +168,7 @@ fn routers_dispatch_by_name() {
     ));
     assert!(matches!(
         GenericRouter::<Moved>::try_from(event(r#"["moved",1,2]"#)),
-        Ok(GenericRouter::Only(Event {
+        Ok(GenericRouter::Error(Event {
             payload: Moved(1, 2),
             ..
         }))

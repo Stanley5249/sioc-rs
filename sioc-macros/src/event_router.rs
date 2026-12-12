@@ -58,7 +58,7 @@ pub fn expand(input: &syn::DeriveInput) -> darling::Result<TokenStream> {
         impl #impl_generics ::std::convert::TryFrom<::sioc::prelude::DynEvent> for #ident #type_generics #where_clause {
             type Error = ::sioc::error::EventError;
 
-            fn try_from(event: ::sioc::prelude::DynEvent) -> ::std::result::Result<Self, Self::Error> {
+            fn try_from(event: ::sioc::prelude::DynEvent) -> ::std::result::Result<Self, ::sioc::error::EventError> {
                 let event_name = ::sioc::payload::event_name(&event.payload)?;
                 #(#try_arms)*
                 ::std::result::Result::Err(::sioc::error::EventError::UnknownEvent(event_name))
