@@ -257,6 +257,61 @@ async fn a_stalled_receiver_stops_only_incoming_data() {
     assert!(matches!(b_rx.recv().await, Some(ServerPacket::Event(_))));
 }
 
+/// The backpressure policy that `docs/decisions.md` records: while `/a` is
+/// unread, `/b`'s events, the server's ack for a `/b` emit, `/c`'s CONNECT
+/// confirmation, and `/b`'s server DISCONNECT all wait, none is lost, and all
+/// arrive in wire order once `/a` reads.
+#[tokio::test(start_paused = true)]
+async fn an_unread_namespace_delays_every_namespace_without_loss() {
+    let mut manager = TestManager::spawn_with_channels(None, ChannelConfig::from(1)).await;
+    let (_a_tx, mut a_rx) = manager.open_with("/a", ByteString::new(), 1).await;
+    let (b_tx, mut b_rx) = manager.open_with("/b", ByteString::new(), 1).await;
+    manager.send_server_message(r#"0/a,{"sid":"a"}"#).await;
+    manager.send_server_message(r#"0/b,{"sid":"b"}"#).await;
+    assert!(matches!(b_rx.recv().await, Some(ServerPacket::Connect(_))));
+    let (packet, ack_rx) = event_ack(r#"["ask"]"#);
+    b_tx.send(packet).await.unwrap();
+    assert_eq!(&*manager.recv_client_text().await, r#"2/b,0["ask"]"#);
+    let (_c_tx, mut c_rx) = manager.open_with("/c", ByteString::new(), 1).await;
+
+    // `/a` holds its Connect, so the manager holds this packet and stops
+    // reading the engine.
+    for message in [
+        r#"2/a,["held"]"#,
+        r#"2/b,["event"]"#,
+        r#"3/b,0["answer"]"#,
+        r#"0/c,{"sid":"c"}"#,
+        "1/b,",
+    ] {
+        manager.send_server_message(message).await;
+    }
+    tokio::pin!(ack_rx);
+    let closed = b_tx.closed();
+    tokio::pin!(closed);
+    tokio::select! {
+        _ = &mut ack_rx => panic!("the ack overtook the held packet"),
+        () = &mut closed => panic!("the DISCONNECT overtook the held packet"),
+        () = settle() => {}
+    }
+    assert!(
+        b_rx.try_recv().is_err(),
+        "the /b event overtook the held packet"
+    );
+    assert!(
+        c_rx.try_recv().is_err(),
+        "the /c CONNECT overtook the held packet"
+    );
+
+    assert!(matches!(a_rx.recv().await, Some(ServerPacket::Connect(_))));
+    assert!(matches!(a_rx.recv().await, Some(ServerPacket::Event(_))));
+    assert!(matches!(b_rx.recv().await, Some(ServerPacket::Event(_))));
+    assert_eq!(&*ack_rx.await.unwrap().payload, r#"["answer"]"#);
+    assert!(matches!(c_rx.recv().await, Some(ServerPacket::Connect(_))));
+    closed.await;
+    assert!(matches!(b_rx.recv().await, Some(ServerPacket::Disconnect)));
+    assert!(b_rx.recv().await.is_none());
+}
+
 #[tokio::test(start_paused = true)]
 async fn unconfirmed_namespace_applies_backpressure_and_flushes_in_order() {
     let mut manager = TestManager::spawn().await;
