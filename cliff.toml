@@ -39,9 +39,7 @@ body = """
 """
 trim = true
 render_always = true
-postprocessors = [
-  { pattern = "<REPO>", replace = "https://github.com/Stanley5249/sioc-rs" },
-]
+postprocessors = [{ pattern = "<REPO>", replace = "https://github.com/Stanley5249/sioc-rs" }]
 
 [git]
 conventional_commits = true

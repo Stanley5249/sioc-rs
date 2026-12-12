@@ -1,0 +1,5 @@
+error: flatten must be the last field
+ --> tests/ui/flatten_not_last.rs:4:32
+  |
+4 | struct Spread(#[sioc(flatten)] Vec<u32>, u32);
+  |                                ^^^

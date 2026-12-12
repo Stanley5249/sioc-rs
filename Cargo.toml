@@ -8,6 +8,15 @@ members = ["eioc", "examples/*", "sioc", "sioc-macros"]
 version = "0.6.0"
 rust-version = "1.88"
 
+[workspace.lints.rust]
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+assertions_on_result_states = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+
 [workspace.dependencies]
 eioc = { path = "./eioc", version = "0.6.0" }
 sioc = { path = "./sioc", version = "0.6.0" }
@@ -16,7 +25,13 @@ sioc-macros = { path = "./sioc-macros", version = "0.6.0" }
 # Async runtime
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 pin-project = "1"
-tokio = { version = "1", default-features = false, features = ["macros", "net", "rt", "sync", "time"] }
+tokio = { version = "1", default-features = false, features = [
+  "macros",
+  "net",
+  "rt",
+  "sync",
+  "time",
+] }
 tokio-util = "0.7"
 
 # HTTP and WebSocket
@@ -50,6 +65,9 @@ syn = { version = "3", features = ["full"] }
 
 # Utilities
 fastrand = "2"
+
+# Testing
+trybuild = "1"
 
 [workspace.metadata.docs.rs]
 all-features = true

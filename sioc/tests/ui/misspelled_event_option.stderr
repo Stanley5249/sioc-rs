@@ -1,0 +1,5 @@
+error: Unknown field: `nmae`. Did you mean `name`?
+ --> tests/ui/misspelled_event_option.rs:4:14
+  |
+4 | #[sioc(event(nmae = "custom"))]
+  |              ^^^^
