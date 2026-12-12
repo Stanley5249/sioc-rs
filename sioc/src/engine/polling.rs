@@ -180,7 +180,9 @@ async fn get(http: &reqwest::Client, url: &Url) -> Result<Vec<Packet>, Connectio
 async fn post(http: &reqwest::Client, url: &Url, body: String) -> Result<(), ConnectionError> {
     tracing::trace!(len = body.len(), "sent polling payload");
     let response = http.post(url.clone()).body(body).send().await?;
-    if response.error_for_status()?.bytes().await? == "ok" {
+    let body = response.error_for_status()?.bytes().await?;
+    // python-engineio sends uppercase OK.
+    if body.eq_ignore_ascii_case(b"ok") {
         Ok(())
     } else {
         Err(ConnectionError::Protocol("unexpected polling response"))
@@ -289,7 +291,7 @@ async fn a_full_handshake_batch_does_not_block_close() {
         }
         assert!(request.starts_with(b"POST "));
         socket
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
             .await
             .unwrap();
         task.await.unwrap().unwrap();
