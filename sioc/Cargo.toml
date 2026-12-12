@@ -46,5 +46,10 @@ tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 tokio = { workspace = true, features = ["full", "test-util"] }
 trybuild.workspace = true
+
+[[bench]]
+name = "pipelined_acks"
+harness = false

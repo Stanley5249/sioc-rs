@@ -1,34 +1,21 @@
-[graph]
-targets = []
-
-[advisories]
-version = 2
-ignore = []
-
 [licenses]
-version = 2
 allow = [
   "MIT",
   "Apache-2.0",
   "Apache-2.0 WITH LLVM-exception",
   "Unicode-3.0",
   "ISC",
-  "BSD-2-Clause",
   "BSD-3-Clause",
   "CC0-1.0",
   "CDLA-Permissive-2.0",
-  "Zlib",
 ]
 
 [bans]
-multiple-versions = "warn"
 wildcards = "deny"
-deny = []
-skip = []
-skip-tree = []
+skip = [
+  { crate = "syn@2", reason = "jni-macros on Android and zerocopy-derive through Criterion in dev builds" },
+]
 
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
