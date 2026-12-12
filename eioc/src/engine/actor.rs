@@ -32,8 +32,8 @@ pub struct EngineOptions<C> {
     /// `XMLHttpRequest` or `fetch`.
     ///
     /// Closing a polling session waits for the server to answer the Close
-    /// request, unlike the JS client. Set a timeout on this client to bound
-    /// that wait.
+    /// request, unlike the JS client, for at most 30 seconds. Set a timeout on
+    /// this client to bound that wait more tightly.
     pub http_client: reqwest::Client,
     /// Opens WebSocket connections. JS uses the platform's
     /// `WebSocket`.
@@ -188,7 +188,8 @@ where
 /// session, ahead of the messages still queued for the manager. When the
 /// manager hangs up, the session closes, the unread server messages are
 /// discarded, and the transport sends Close once its channel ends, or is
-/// dropped if the handshake is still pending. When the transport ends the
+/// dropped if the handshake is still pending or the close outlasts
+/// [`CLOSE_TIMEOUT`](crate::engine::state::CLOSE_TIMEOUT). When the transport ends the
 /// server direction, the session closes and the messages already received
 /// are still delivered. A deadline failure drops the transport, because the
 /// server no longer answers, and still delivers the message already received.
@@ -283,7 +284,7 @@ where
                     pending = core.on_frame(frame, Instant::now());
                 } else {
                     server_frame_rx = None;
-                    core.close();
+                    core.close(Instant::now());
                 }
             },
 
@@ -334,7 +335,7 @@ where
                         transport = None;
                         server_frame_rx = None;
                     }
-                    core.close();
+                    core.close(Instant::now());
                 }
             },
 
@@ -357,13 +358,22 @@ where
             },
 
             () = &mut sleep, if armed.is_some() => {
-                if let Err(error) = core.on_timeout(Instant::now()) {
-                    // The server no longer answers, so its session and the
-                    // frames still in flight are gone. A message already
-                    // received still reaches the manager.
-                    transport = None;
-                    server_frame_rx = None;
-                    result = result.and(Err(error.into()));
+                match core.on_timeout(Instant::now()) {
+                    Ok(false) => {}
+                    // The transport could not send the Close packet in time,
+                    // so it is dropped like `ws` destroys its socket.
+                    Ok(true) => {
+                        transport = None;
+                        server_frame_rx = None;
+                    }
+                    Err(error) => {
+                        // The server no longer answers, so its session and the
+                        // frames still in flight are gone. A message already
+                        // received still reaches the manager.
+                        transport = None;
+                        server_frame_rx = None;
+                        result = result.and(Err(error.into()));
+                    }
                 }
             },
 

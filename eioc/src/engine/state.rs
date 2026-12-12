@@ -9,6 +9,12 @@ use crate::error::EngineError;
 use crate::packet::{ClientMessage, Handshake, ServerMessage};
 use crate::transport::{ClientFrame, ServerFrame};
 
+/// How long the transport may take to send the Close packet before it is
+/// dropped, like the `closeTimeout` of the `ws` package that engine.io-client
+/// uses in Node.js. A socket that accepts no writes, or a polling server that
+/// never answers, would otherwise hold the close open until TCP gives up.
+pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// What the session can do, like `Socket.readyState`.
 #[derive(Debug)]
 enum SessionState {
@@ -20,10 +26,11 @@ enum SessionState {
         ping_window: Duration,
         deadline: Instant,
     },
-    /// Over: frames are discarded, messages refused, and nothing times out.
-    /// The transport may still be sending the Close packet, which only it can
-    /// bound, so no heartbeat deadline applies to it.
-    Closed,
+    /// Over: frames are discarded and messages refused. The transport may
+    /// still be sending the Close packet, and the deadline drops it after
+    /// [`CLOSE_TIMEOUT`]. A failed deadline has dropped it already, so then
+    /// there is none.
+    Closed { deadline: Option<Instant> },
 }
 
 /// The Engine.IO session state, like engine.io-client's `Socket` without its
@@ -88,7 +95,9 @@ impl EngineCore {
             (SessionState::Open { .. }, ServerFrame::Binary(bytes)) => {
                 Some(ServerMessage::Binary(bytes))
             }
-            (SessionState::Open { .. }, ServerFrame::Noop) | (SessionState::Closed, _) => None,
+            (SessionState::Open { .. }, ServerFrame::Noop) | (SessionState::Closed { .. }, _) => {
+                None
+            }
             (SessionState::Opening { .. } | SessionState::Open { .. }, _) => {
                 tracing::warn!(packet, bytes, "ignored out-of-place packet");
 
@@ -117,35 +126,55 @@ impl EngineCore {
     }
 
     /// Ends the session, like `Socket._onClose`, once either side's channel
-    /// ended. Closing again is accepted.
-    pub fn close(&mut self) {
-        if !self.is_closed() {
-            tracing::debug!("session closed");
+    /// ended, and gives the transport [`CLOSE_TIMEOUT`] to finish. Closing
+    /// again keeps the first deadline.
+    pub fn close(&mut self, now: Instant) {
+        if self.is_closed() {
+            return;
         }
+
+        tracing::debug!("session closed");
 
         // The server needs no pong once either side has hung up.
         self.pong = None;
-        self.state = SessionState::Closed;
+        self.state = SessionState::Closed {
+            deadline: Some(now + CLOSE_TIMEOUT),
+        };
     }
 
-    /// Fails the session once its deadline has passed, like the timers of
-    /// `_resetPingTimeout` and of the `timeout` option.
+    /// Acts on a deadline that has passed, like the timers of
+    /// `_resetPingTimeout`, of the `timeout` option, and of `ws`'s
+    /// `closeTimeout`.
+    ///
+    /// Returns whether the caller must drop the transport because its close
+    /// ran out of time. That is not an error, because the session was
+    /// already over, like `ws` destroying the socket without an error event.
     ///
     /// # Errors
     ///
     /// Returns [`EngineError::HandshakeTimeout`] or
     /// [`EngineError::HeartbeatTimeout`] when the deadline has passed, and the
-    /// session is then closed.
-    pub fn on_timeout(&mut self, now: Instant) -> Result<(), EngineError> {
+    /// session is then closed without a close deadline, because the caller
+    /// drops the transport at once.
+    pub fn on_timeout(&mut self, now: Instant) -> Result<bool, EngineError> {
         let error = match self.state {
             SessionState::Opening {
                 deadline: Some(deadline),
             } if now >= deadline => EngineError::HandshakeTimeout,
             SessionState::Open { deadline, .. } if now >= deadline => EngineError::HeartbeatTimeout,
-            _ => return Ok(()),
+            SessionState::Closed {
+                deadline: Some(deadline),
+            } if now >= deadline => {
+                tracing::warn!("transport close timed out");
+
+                self.state = SessionState::Closed { deadline: None };
+                return Ok(true);
+            }
+            _ => return Ok(false),
         };
 
-        self.close();
+        self.close(now);
+        self.state = SessionState::Closed { deadline: None };
 
         Err(error)
     }
@@ -165,13 +194,13 @@ impl EngineCore {
         Some(frame)
     }
 
-    /// When the session fails if nothing else happens first.
+    /// When the session fails, or the transport's close is cut off, if
+    /// nothing else happens first.
     #[must_use]
     pub fn deadline(&self) -> Option<Instant> {
         match self.state {
-            SessionState::Opening { deadline } => deadline,
+            SessionState::Opening { deadline } | SessionState::Closed { deadline } => deadline,
             SessionState::Open { deadline, .. } => Some(deadline),
-            SessionState::Closed => None,
         }
     }
 
@@ -185,7 +214,7 @@ impl EngineCore {
     /// Whether the session is over, so the caller stops sending frames.
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        matches!(self.state, SessionState::Closed)
+        matches!(self.state, SessionState::Closed { .. })
     }
 }
 

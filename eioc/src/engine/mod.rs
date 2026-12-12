@@ -45,7 +45,8 @@
 //!   the end of a channel: the manager's end discards unread server messages,
 //!   while the transport's end and a deadline failure still deliver the message
 //!   already received. A deadline failure also drops the transport future,
-//!   because the server no longer answers.
+//!   because the server no longer answers, and so does a close that outlasts
+//!   `CLOSE_TIMEOUT`, like the `closeTimeout` of the `ws` package.
 //!
 //! JavaScript reference: [engine.io-client 6.6.7's `Socket`].
 //!

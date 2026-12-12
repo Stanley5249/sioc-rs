@@ -20,7 +20,10 @@ use crate::transport::{ClientFrame, ServerFrame};
 /// Server and client frames flow independently. When the engine closes
 /// `client_frame_rx`, sends the Close packet and a close frame, then stops
 /// without waiting for the server's reply, like the JS `WebSocket.close`, so
-/// a silent server cannot hold the close open. If the server ends the stream
+/// a silent server cannot hold the close open. Writing the Close packet still
+/// waits for a socket that accepts no writes, which the engine cuts off after
+/// [`CLOSE_TIMEOUT`](crate::engine::state::CLOSE_TIMEOUT) by dropping this
+/// future. If the server ends the stream
 /// first, drops `server_frame_tx` and discards client frames until the engine
 /// closes `client_frame_rx`.
 ///

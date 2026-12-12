@@ -7,7 +7,7 @@ use tokio::time::Instant;
 use url::Url;
 
 use crate::engine::EngineOptions;
-use crate::engine::state::EngineCore;
+use crate::engine::state::{CLOSE_TIMEOUT, EngineCore};
 use crate::error::{EngineError, Error, TransportError, WebSocketError};
 use crate::packet::{ClientMessage, Handshake, ServerMessage};
 use crate::transport::{ClientFrame, ServerFrame, TransportStrategy};
@@ -287,6 +287,22 @@ async fn a_local_close_ends_both_directions_and_waits_for_the_transport() {
     send(&harness.server_frame_tx, text("late")).await;
     drop(harness.server_frame_tx);
     let _ = harness.transport_tx.send(Ok(()));
+    harness.task.await.unwrap().unwrap();
+}
+
+/// A transport that cannot send the Close packet, such as a socket that
+/// accepts no writes, is dropped after the close timeout, and the session
+/// still ends without an error.
+#[tokio::test(start_paused = true)]
+async fn a_close_that_outlasts_the_close_timeout_drops_the_transport() {
+    let mut harness = Harness::open(4, 4).await;
+    drop(harness.client_message_tx);
+    assert_eq!(harness.client_frame_rx.recv().await, None);
+    let closed_at = Instant::now();
+
+    harness.transport_tx.closed().await;
+    assert_eq!(closed_at.elapsed(), CLOSE_TIMEOUT);
+    assert_eq!(harness.server_message_rx.recv().await, None);
     harness.task.await.unwrap().unwrap();
 }
 

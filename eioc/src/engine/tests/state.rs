@@ -3,7 +3,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use tokio::time::Instant;
 
-use crate::engine::state::EngineCore;
+use crate::engine::state::{CLOSE_TIMEOUT, EngineCore};
 use crate::error::EngineError;
 use crate::packet::{ClientMessage, Handshake, ServerMessage};
 use crate::transport::{ClientFrame, ServerFrame};
@@ -66,6 +66,7 @@ fn handshake_timeout_fails_and_closes_the_opening() {
     ));
 
     assert!(core.is_closed());
+    // The caller drops the transport at once, so no close deadline follows.
     assert_eq!(core.deadline(), None);
 }
 
@@ -84,11 +85,12 @@ fn closing_an_opening_ends_its_deadline() {
     let mut core = EngineCore::new(Some(Duration::from_secs(5)), Instant::now());
     assert!(core.is_opening());
 
-    core.close();
+    let now = Instant::now();
+    core.close(now);
 
     assert!(!core.is_opening());
     assert!(core.is_closed());
-    assert_eq!(core.deadline(), None);
+    assert_eq!(core.deadline(), Some(now + CLOSE_TIMEOUT));
 }
 
 #[test]
@@ -219,7 +221,7 @@ fn a_closed_session_discards_frames_and_refuses_messages() {
     let mut core = open_core(now);
     core.on_frame(ServerFrame::Ping("".into()), now);
 
-    core.close();
+    core.close(now);
 
     assert!(!core.has_pong());
     assert_eq!(
@@ -232,24 +234,33 @@ fn a_closed_session_discards_frames_and_refuses_messages() {
 }
 
 #[test]
-fn a_closed_session_never_times_out() {
+fn a_closed_session_never_fails_and_cuts_off_the_close_once() {
     let now = Instant::now();
     let mut core = open_core(now);
 
-    core.close();
+    core.close(now);
 
+    assert_eq!(core.deadline(), Some(now + CLOSE_TIMEOUT));
+    assert!(
+        !core
+            .on_timeout(now + CLOSE_TIMEOUT - Duration::from_millis(1))
+            .unwrap()
+    );
+    assert!(core.on_timeout(now + CLOSE_TIMEOUT).unwrap());
     assert_eq!(core.deadline(), None);
-    core.on_timeout(now + PING_WINDOW * 2).unwrap();
+    assert!(!core.on_timeout(now + CLOSE_TIMEOUT * 2).unwrap());
 }
 
 #[test]
-fn closing_again_is_accepted() {
-    let mut core = open_core(Instant::now());
+fn closing_again_keeps_the_first_close_deadline() {
+    let now = Instant::now();
+    let mut core = open_core(now);
 
-    core.close();
-    core.close();
+    core.close(now);
+    core.close(now + Duration::from_secs(1));
 
     assert!(core.is_closed());
+    assert_eq!(core.deadline(), Some(now + CLOSE_TIMEOUT));
 }
 
 // Logs
