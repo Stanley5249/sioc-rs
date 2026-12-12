@@ -6,25 +6,20 @@ requires-python = ">=3.14"
 dependencies = []
 
 [dependency-groups]
-dev = [
-  "pyrefly",
-  "python-socketio",
-  "ruff",
-  "uvicorn",
-]
+dev = ["pyrefly", "python-socketio", "ruff", "uvicorn"]
 
 [tool.ruff.lint]
 select = ["ALL"]
 ignore = [
-  "COM812",  # conflicts with the formatter
-  "CPY001",  # copyright notice is not required for examples
+  "COM812", # conflicts with the formatter
+  "CPY001", # copyright notice is not required for examples
 ]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
 
 [tool.ruff.lint.per-file-ignores]
-"examples/**" = ["INP001"]  # standalone scripts, not packages
+"examples/**" = ["INP001"] # standalone scripts, not packages
 
 [tool.pyrefly]
 preset = "strict"

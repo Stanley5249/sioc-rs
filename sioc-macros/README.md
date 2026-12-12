@@ -12,18 +12,18 @@ Derive macros for [`sioc`](https://docs.rs/sioc).
 
 ## Struct-level attributes
 
-| Attribute                      | Applies to             | Effect                                     |
-| ------------------------------ | ---------------------- | ------------------------------------------ |
-| `#[sioc(event(name = "str"))]` | [`EventType`]          | Overrides the event name. [^name]          |
-| `#[sioc(event(ack = "Type"))]` | [`EventType`]          | Expects an acknowledgement of type `Type`. |
-| `#[sioc(event(binary))]`       | [`EventType`]          | Carries binary attachments.                |
-| `#[sioc(ack(binary))]`         | [`AckType`]            | Carries binary attachments.                |
-| `#[sioc(strict)]`              | [`DeserializePayload`] | Rejects extra elements. [^strict]          |
+| Attribute | Applies to | Effect |
+| --- | --- | --- |
+| `#[sioc(event(name = "str"))]` | [`EventType`] | Overrides the event name. [^name] |
+| `#[sioc(event(ack = "Type"))]` | [`EventType`] | Expects an acknowledgement of type `Type`. |
+| `#[sioc(event(binary))]` | [`EventType`] | Carries binary attachments. |
+| `#[sioc(ack(binary))]` | [`AckType`] | Carries binary attachments. |
+| `#[sioc(strict)]` | [`DeserializePayload`] | Rejects extra elements. [^strict] |
 
 ## Field-level attributes
 
-| Attribute          | Applies to                                   | Effect                                 |
-| ------------------ | -------------------------------------------- | -------------------------------------- |
+| Attribute | Applies to | Effect |
+| --- | --- | --- |
 | `#[sioc(flatten)]` | [`SerializePayload`], [`DeserializePayload`] | Spreads a collection field. [^flatten] |
 
 Without attributes, an event has no acknowledgement and no binary attachments, and an ack has no binary attachments.

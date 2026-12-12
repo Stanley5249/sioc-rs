@@ -36,12 +36,6 @@ tokio = { workspace = true, features = ["full", "test-util"] }
 [features]
 default = ["rustls-tls"]
 
-native-tls = [
-  "reqwest/native-tls",
-  "tokio-tungstenite/native-tls",
-]
+native-tls = ["reqwest/native-tls", "tokio-tungstenite/native-tls"]
 
-rustls-tls = [
-  "reqwest/rustls",
-  "tokio-tungstenite/rustls-tls-native-roots",
-]
+rustls-tls = ["reqwest/rustls", "tokio-tungstenite/rustls-tls-native-roots"]

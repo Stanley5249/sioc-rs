@@ -2,7 +2,7 @@
   "private": true,
   "devDependencies": {
     "@types/bun": "^1.4.5",
-    "oxfmt": "^0.72.0",
+    "oxfmt": "^0.82.0",
     "oxlint": "^1.97.0",
     "oxlint-tsgolint": "^7.0.2009",
     "socket.io": "^4.8.4"

@@ -1,11 +1,6 @@
 # sioc-rs
 
-[![crates.io](https://img.shields.io/crates/v/sioc.svg)](https://crates.io/crates/sioc)
-[![docs.rs](https://docs.rs/sioc/badge.svg)](https://docs.rs/sioc)
-[![CI](https://github.com/Stanley5249/sioc-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/Stanley5249/sioc-rs/actions/workflows/ci.yml)
-[![codecov](https://codecov.io/gh/Stanley5249/sioc-rs/graph/badge.svg)](https://codecov.io/gh/Stanley5249/sioc-rs)
-[![License](https://img.shields.io/crates/l/sioc.svg)](https://crates.io/crates/sioc)
-[![MSRV](https://img.shields.io/badge/rustc-1.88+-blue.svg)](https://blog.rust-lang.org/2025/06/05/Rust-1.88.0.html)
+[![crates.io](https://img.shields.io/crates/v/sioc.svg)](https://crates.io/crates/sioc) [![docs.rs](https://docs.rs/sioc/badge.svg)](https://docs.rs/sioc) [![CI](https://github.com/Stanley5249/sioc-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/Stanley5249/sioc-rs/actions/workflows/ci.yml) [![codecov](https://codecov.io/gh/Stanley5249/sioc-rs/graph/badge.svg)](https://codecov.io/gh/Stanley5249/sioc-rs) [![License](https://img.shields.io/crates/l/sioc.svg)](https://crates.io/crates/sioc) [![MSRV](https://img.shields.io/badge/rustc-1.88+-blue.svg)](https://blog.rust-lang.org/2025/06/05/Rust-1.88.0.html)
 
 A type-safe, async client for Rust that speaks [Socket.IO protocol revision 5](https://socket.io/docs/v4/socket-io-protocol/), the protocol of Socket.IO 3.x and 4.x servers.
 

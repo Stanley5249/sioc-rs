@@ -16,6 +16,11 @@
   ],
   "languages": {
     "JavaScript": {
+      "formatter": {
+        "language_server": {
+          "name": "oxfmt"
+        }
+      },
       "language_servers": ["!eslint", "..."]
     },
     "JSON": {
@@ -42,10 +47,9 @@
     "TOML": {
       "formatter": {
         "language_server": {
-          "name": "tombi"
+          "name": "oxfmt"
         }
-      },
-      "language_servers": ["!oxfmt", "..."]
+      }
     },
     "TypeScript": {
       "formatter": {
