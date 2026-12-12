@@ -1,0 +1,157 @@
+//! The engine over a local WebSocket server. Polling and the upgrade run in
+//! the end-to-end tests against the reference server.
+
+use futures_util::{SinkExt, StreamExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::tungstenite::Message as Frame;
+
+use super::*;
+
+type Server = tokio_tungstenite::WebSocketStream<TcpStream>;
+
+fn handshake_packet(ping_interval: u64, ping_timeout: u64) -> String {
+    format!(
+        r#"0{{"sid":"s","upgrades":[],"pingInterval":{ping_interval},"pingTimeout":{ping_timeout},"maxPayload":1000}}"#
+    )
+}
+
+/// Connects an engine to a server that answers the handshake with `first`.
+async fn serve(first: String) -> (Result<Engine, ConnectionError>, Server) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/socket.io/", listener.local_addr().unwrap());
+    let config = Arc::new(Config {
+        url: Url::parse(&url).unwrap(),
+        http: reqwest::Client::new(),
+        connector: (),
+        transport: Transport::WebSocket,
+        capacity: 4,
+    });
+    let server = async {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut server = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        server.send(Frame::text(first)).await.unwrap();
+        server
+    };
+    tokio::join!(open(config), server)
+}
+
+async fn next(server: &mut Server) -> Frame {
+    tokio::time::timeout(Duration::from_secs(5), server.next())
+        .await
+        .expect("the client sends a frame")
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn messages_pings_and_close_cross_the_websocket() {
+    let (engine, mut server) = serve(handshake_packet(60_000, 60_000)).await;
+    let mut engine = engine.unwrap();
+
+    server.send(Frame::text("4hello")).await.unwrap();
+    server.send(Frame::binary(&b"\x01"[..])).await.unwrap();
+    server.send(Frame::text("2")).await.unwrap();
+    assert_eq!(
+        engine.server_rx.recv().await,
+        Some(ServerMessage::Text("hello".into()))
+    );
+    assert_eq!(
+        engine.server_rx.recv().await,
+        Some(ServerMessage::Binary(Bytes::from_static(b"\x01")))
+    );
+    assert_eq!(next(&mut server).await, Frame::text("3"));
+
+    let message = ClientMessage {
+        text: "x".into(),
+        attachments: vec![Bytes::from_static(b"a")],
+    };
+    engine.client_tx.send(message).await.unwrap();
+    assert_eq!(next(&mut server).await, Frame::text("4x"));
+    assert_eq!(next(&mut server).await, Frame::binary(&b"a"[..]));
+
+    let close = tokio::spawn(engine.close());
+    assert_eq!(next(&mut server).await, Frame::text("1"));
+    assert!(matches!(next(&mut server).await, Frame::Close(_)));
+    close.await.unwrap();
+}
+
+#[tokio::test]
+async fn the_server_ends_the_session_with_close_or_silence() {
+    let (engine, mut server) = serve(handshake_packet(60_000, 60_000)).await;
+    server.send(Frame::text("1")).await.unwrap();
+    assert!(matches!(engine.unwrap().task.await, Ok(Ok(()))));
+
+    let (engine, _server) = serve(handshake_packet(20, 20)).await;
+    let ended = tokio::time::timeout(Duration::from_secs(5), engine.unwrap().task).await;
+    assert!(matches!(
+        ended,
+        Ok(Ok(Err(ConnectionError::Failure(
+            TerminalError::HeartbeatTimeout
+        ))))
+    ));
+}
+
+#[tokio::test]
+async fn the_handshake_needs_an_open_packet() {
+    let (engine, _server) = serve("4hello".into()).await;
+    assert!(matches!(engine, Err(ConnectionError::Protocol(_))));
+}
+
+#[test]
+fn a_huge_heartbeat_window_does_not_overflow() {
+    let handshake = Handshake {
+        sid: "s".into(),
+        upgrades: Vec::new(),
+        ping_interval: u64::MAX,
+        ping_timeout: u64::MAX,
+        max_payload: 0,
+    };
+    Heartbeat::new(&handshake).reset();
+}
+
+#[tokio::test(start_paused = true)]
+async fn close_aborts_a_session_that_never_ends() {
+    let (tx, _) = mpsc::channel(1);
+    let (_, rx) = mpsc::channel(1);
+    let task = tokio::spawn(std::future::pending());
+    let abort = task.abort_handle();
+    let engine = Engine {
+        client_tx: tx,
+        server_rx: rx,
+        task: AbortOnDropHandle::new(task),
+    };
+    let start = Instant::now();
+    engine.close().await;
+    assert_eq!(start.elapsed(), CLOSE_TIMEOUT);
+    tokio::task::yield_now().await;
+    assert!(abort.is_finished());
+}
+
+#[tokio::test]
+async fn direct_websocket_preserves_security_port_path_and_query() {
+    for (scheme, expected) in [
+        ("ws", "ws"),
+        ("wss", "wss"),
+        ("http", "ws"),
+        ("https", "wss"),
+    ] {
+        let (urls, mut requests) = mpsc::unbounded_channel();
+        let url = format!("{scheme}://example.invalid:8443/base/?a=b");
+        let client = crate::client::ClientBuilder::new(url.parse().unwrap())
+            .transport(Transport::WebSocket)
+            .websocket_connector(move |url: Url| {
+                urls.send(url).unwrap();
+                std::future::pending()
+            })
+            .open()
+            .unwrap();
+        let (_tx, _) = client.connect("/").unwrap();
+        let request = requests.recv().await.unwrap();
+        assert_eq!(
+            request.as_str(),
+            format!(
+                "{expected}://example.invalid:8443/base/socket.io/?a=b&EIO=4&transport=websocket"
+            )
+        );
+    }
+}

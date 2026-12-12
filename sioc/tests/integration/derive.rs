@@ -1,0 +1,228 @@
+//! The derives' wire format, policies, and compile errors.
+
+use bytes::Bytes;
+use serde_json::json;
+use sioc::error::EventError;
+use sioc::packet::ClientPacket;
+use sioc::prelude::*;
+
+#[derive(Debug, PartialEq, EventType, SerializePayload, DeserializePayload)]
+struct Hello;
+
+#[derive(Debug, PartialEq, EventType, SerializePayload, DeserializePayload)]
+struct Moved(i32, i32);
+
+#[derive(Debug, PartialEq, EventType, SerializePayload, DeserializePayload)]
+struct JoinRoom {
+    room: String,
+    __seq: u32,
+}
+
+#[derive(Debug, PartialEq, EventType, SerializePayload, DeserializePayload)]
+#[sioc(event(name = "custom:event"))]
+struct Renamed(u32);
+
+#[derive(Debug, PartialEq, EventType, SerializePayload, DeserializePayload)]
+struct Generic<T: serde::Serialize + serde::de::DeserializeOwned>(T);
+
+#[derive(Debug, PartialEq, EventType, SerializePayload, DeserializePayload)]
+#[sioc(strict)]
+struct Strict(String);
+
+#[derive(Debug, PartialEq, EventType, SerializePayload, DeserializePayload)]
+struct Tagged {
+    id: String,
+    #[sioc(flatten)]
+    tags: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, PartialEq, AckType, SerializePayload, DeserializePayload)]
+struct Saved {
+    ok: bool,
+    id: u64,
+}
+
+#[derive(Debug, PartialEq, AckType, SerializePayload, DeserializePayload)]
+#[sioc(strict)]
+struct StrictAck(bool);
+
+#[derive(Debug, AckType, SerializePayload, DeserializePayload)]
+#[sioc(ack(binary))]
+struct BinaryAck(Placeholder);
+
+#[test]
+fn binary_reply_preserves_id_payload_and_attachment() {
+    let id = HasAck::<BinaryAck>::parse(DynEvent::new("[]", Some(7)).id).unwrap();
+    let data = Bytes::from_static(b"reply");
+    let reply = |builder: &mut AttachmentsBuilder| BinaryAck(builder.attach(data.clone()));
+    let ClientPacket::Ack {
+        id,
+        payload,
+        attachments,
+    } = reply.into_client_packet(id).unwrap()
+    else {
+        panic!("expected an ack");
+    };
+    assert_eq!(id.get(), 7);
+    let ack = Ack::<BinaryAck>::try_from(DynAck {
+        payload,
+        attachments,
+    })
+    .unwrap();
+    assert_eq!(ack.payload.0.get(&ack.attachments).unwrap(), &data);
+}
+
+#[derive(Debug, EventType, DeserializePayload)]
+#[sioc(event(ack = "Saved", binary))]
+struct Upload(Placeholder);
+
+#[derive(Debug, EventRouter)]
+enum Router {
+    Hello(Event<Hello>),
+    Renamed(Event<Renamed>),
+    Upload(Event<Upload>),
+}
+
+#[derive(Debug, EventRouter)]
+enum GenericRouter<E: EventType + DeserializePayload> {
+    Only(Event<E>),
+}
+
+fn round_trip<E>(event: &E, json: &str)
+where
+    E: std::fmt::Debug + PartialEq + EventType + SerializePayload + DeserializePayload,
+{
+    assert_eq!(event_to_json(event).unwrap(), json);
+    assert_eq!(event_from_json::<E>(json).unwrap(), *event);
+}
+
+#[test]
+fn events_are_named_arrays_of_their_fields() {
+    round_trip(&Hello, r#"["hello"]"#);
+    round_trip(&Moved(3, -7), r#"["moved",3,-7]"#);
+    round_trip(
+        &JoinRoom {
+            room: "a".into(),
+            __seq: 1,
+        },
+        r#"["join_room","a",1]"#,
+    );
+    round_trip(&Renamed(7), r#"["custom:event",7]"#);
+    round_trip(&Generic(true), r#"["generic",true]"#);
+    round_trip(
+        &Tagged {
+            id: "s".into(),
+            tags: vec![json!(1), json!("x")],
+        },
+        r#"["tagged","s",1,"x"]"#,
+    );
+    assert!(event_from_json::<Renamed>(r#"["renamed",7]"#).is_err());
+}
+
+#[test]
+fn trailing_elements_fail_only_when_strict() {
+    assert_eq!(
+        event_from_json::<Hello>(r#"["hello",null]"#).unwrap(),
+        Hello
+    );
+    assert!(event_from_json::<Strict>(r#"["strict","a",null]"#).is_err());
+    assert_eq!(
+        ack_from_json::<Saved>("[true,7,null]").unwrap(),
+        Saved { ok: true, id: 7 }
+    );
+    assert!(ack_from_json::<StrictAck>("[true,null]").is_err());
+}
+
+#[test]
+fn acks_are_bare_arrays_of_their_fields() {
+    assert_eq!(ack_to_json(&Saved { ok: true, id: 7 }).unwrap(), "[true,7]");
+    let error = ack_from_json::<Saved>("[true]").unwrap_err().to_string();
+    assert!(error.contains("invalid length 1"), "{error}");
+    let error = event_from_json::<Moved>(r#"["moved",1,"x"]"#)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("[2]"), "{error}");
+}
+
+#[test]
+fn attributes_pick_the_policies() {
+    fn plain<E: EventType<Ack = NoAck, Binary = NoBinary>>() {}
+    fn upload<E: EventType<Ack = HasAck<Saved>, Binary = HasBinary>>() {}
+    fn binary_ack<A: AckType<Binary = HasBinary>>() {}
+    plain::<Hello>();
+    upload::<Upload>();
+    binary_ack::<BinaryAck>();
+}
+
+#[test]
+fn routers_dispatch_by_name() {
+    let event = |json: &'static str| DynEvent::new(json, None);
+    let hello = Router::try_from(event(r#"["hello"]"#)).unwrap();
+    assert_eq!(hello.name(), "hello");
+    assert!(matches!(
+        Router::try_from(event(r#"["custom:event",7]"#)),
+        Ok(Router::Renamed(Event {
+            payload: Renamed(7),
+            ..
+        }))
+    ));
+    assert!(matches!(
+        GenericRouter::<Moved>::try_from(event(r#"["moved",1,2]"#)),
+        Ok(GenericRouter::Only(Event {
+            payload: Moved(1, 2),
+            ..
+        }))
+    ));
+
+    let mut upload = DynEvent::new(r#"["upload",{"_placeholder":true,"num":0}]"#, Some(4));
+    upload.attachments = Some(vec![Bytes::from_static(b"x")]);
+    let Router::Upload(upload) = Router::try_from(upload).unwrap() else {
+        panic!("expected an upload");
+    };
+    assert_eq!(
+        (
+            upload.id.get(),
+            upload.payload.0.get(&upload.attachments).unwrap()
+        ),
+        (4, &Bytes::from_static(b"x"))
+    );
+
+    assert!(
+        matches!(Router::try_from(event(r#"["other"]"#)), Err(EventError::UnknownEvent(name)) if name == "other")
+    );
+    for json in [
+        "[]",
+        "[7]",
+        "true",
+        r#"["hello"] []"#,
+        r#"["custom:event","x"]"#,
+    ] {
+        assert!(
+            matches!(Router::try_from(event(json)), Err(EventError::Payload(_))),
+            "{json}"
+        );
+    }
+}
+
+#[test]
+fn routers_check_the_policies() {
+    let upload = r#"["upload",{"_placeholder":true,"num":0}]"#;
+    let mut with_attachments = DynEvent::new(r#"["hello"]"#, None);
+    with_attachments.attachments = Some(Vec::new());
+    for (event, expected) in [
+        (DynEvent::new(r#"["hello"]"#, Some(1)), "UnexpectedAckId"),
+        (DynEvent::new(upload, None), "MissingAckId"),
+        (with_attachments, "Attachments(Unexpected)"),
+        (DynEvent::new(upload, Some(1)), "Attachments(Missing)"),
+    ] {
+        let error = Router::try_from(event).unwrap_err();
+        assert_eq!(format!("{error:?}"), expected);
+    }
+}
+
+/// Compiler upgrades can change the wording, so refresh the snapshots in
+/// `tests/ui` with `TRYBUILD=overwrite` and review the diff.
+#[test]
+fn misused_derives_point_at_the_mistake() {
+    trybuild::TestCases::new().compile_fail("tests/ui/*.rs");
+}

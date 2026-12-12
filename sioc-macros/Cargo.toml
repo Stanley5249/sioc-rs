@@ -1,17 +1,20 @@
 [package]
 name = "sioc-macros"
 version.workspace = true
-edition = "2024"
+edition.workspace = true
 rust-version.workspace = true
 description = "Procedural macros for Sioc"
 documentation = "https://docs.rs/sioc-macros"
-repository = "https://github.com/Stanley5249/sioc-rs"
-license = "MIT OR Apache-2.0"
+repository.workspace = true
+license.workspace = true
 keywords = ["codegen", "macros", "procedural-macro", "socketio"]
 categories = ["development-tools::procedural-macro-helpers", "network-programming"]
 
 [lib]
 proc-macro = true
+
+[lints]
+workspace = true
 
 [dependencies]
 darling.workspace = true
@@ -19,7 +22,3 @@ heck.workspace = true
 proc-macro2.workspace = true
 quote.workspace = true
 syn.workspace = true
-
-[dev-dependencies]
-serde.workspace = true
-serde_json.workspace = true

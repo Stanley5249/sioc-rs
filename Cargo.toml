@@ -2,54 +2,53 @@
 
 [workspace]
 resolver = "3"
-members = ["eioc", "examples/*", "sioc", "sioc-macros"]
+members = ["examples/quick-start", "sioc", "sioc-macros"]
 
 [workspace.package]
 version = "0.6.0"
-rust-version = "1.88"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Stanley5249/sioc-rs"
+
+[workspace.lints.rust]
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
 
 [workspace.dependencies]
-eioc = { path = "./eioc", version = "0.6.0" }
 sioc = { path = "./sioc", version = "0.6.0" }
 sioc-macros = { path = "./sioc-macros", version = "0.6.0" }
 
-# Async runtime
-futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-pin-project = "1"
-tokio = { version = "1", default-features = false, features = ["macros", "net", "rt", "sync", "time"] }
-tokio-util = "0.7"
-
-# HTTP and WebSocket
 base64 = "0.23"
-http = "1"
-reqwest = { version = "0.13", default-features = false, features = ["charset"] }
-tokio-tungstenite = { version = "0.30", features = ["url"] }
-url = "2"
-
-# Serialization
 bytes = "1"
 bytestring = { version = "1", features = ["serde"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-serde_path_to_error = "0.1"
-
-# Error handling
-miette = { version = "7", default-features = false, features = ["derive"] }
-thiserror = "2"
-
-# Logging
-tracing = "0.1"
-tracing-subscriber = "0.3"
-
-# Proc-macro utilities
 darling = "0.24"
+fastrand = "2"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 heck = "0.5"
 proc-macro2 = "1"
 quote = "1"
-syn = { version = "3", features = ["full"] }
-
-# Utilities
-fastrand = "2"
-
-[workspace.metadata.docs.rs]
-all-features = true
+reqwest = { version = "0.13", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_path_to_error = "0.1"
+syn = "3"
+thiserror = "2"
+tokio = { version = "1", default-features = false, features = [
+  "macros",
+  "net",
+  "rt",
+  "sync",
+  "time",
+] }
+tokio-tungstenite = { version = "0.30", features = ["url"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+trybuild = "1"
+url = "2"

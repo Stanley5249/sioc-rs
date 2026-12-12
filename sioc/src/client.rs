@@ -1,666 +1,629 @@
-//! Socket.IO client and namespace handles.
+//! The client and its namespace handles, like socket.io-client's `Manager`
+//! and `Socket`.
 
-use crate::ack::AckType;
-use crate::error::ManagerError;
-use crate::error::{ClientBuilderError, ClientError, PayloadError, SocketError};
-use crate::manager::{DirectiveSender, Manager, ManagerAction, message_sink};
-use crate::marker::{AckId, AckMarker, BinaryMarker};
-use crate::packet::{Directive, DynEvent, Signal};
-use bytestring::ByteString;
-use eioc::engine::{FrameSender, MessageSender};
-use eioc::transport::TransportStrategy;
-use eioc::websocket::WebSocketConnector;
-use futures_util::TryFutureExt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::mpsc;
+use std::time::Duration;
+
+use bytestring::ByteString;
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
-/// Converts a typed event into a [`Directive`] for emission.
-///
-/// `Output` is `()` for fire-and-forget events and [`AckHandle`](crate::ack::AckHandle)
-/// for events that expect an acknowledgement.
-pub trait Emit<A, B>
-where
-    A: AckMarker,
-    B: BinaryMarker,
-{
-    /// Return value after the directive is sent.
-    type Output;
+use crate::ack::Acknowledge;
+use crate::engine;
+pub use crate::engine::{Transport, WebSocketConnector, WebSocketStream};
+use crate::error::{ConnectionError, SocketError, TerminalError};
+use crate::event::Emit;
+use crate::manager::{Backoff, Handles, Shared};
+use crate::marker::{AckId, AckMarker, AckType, BinaryMarker};
+use crate::packet::{ClientPacket, DynEvent, ServerPacket};
 
-    /// Serializes into a [`Directive`] and the output handle.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if payload serialization fails.
-    fn prepare(self) -> Result<(Directive, Self::Output), PayloadError>;
-}
-
-/// Converts a typed acknowledgement into an ack [`Directive`].
-pub trait Acknowledge<A, B>
-where
-    A: AckType,
-    B: BinaryMarker,
-{
-    /// Serializes into an ack [`Directive`].
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if payload serialization fails.
-    fn into_directive(self, id: u64) -> Result<Directive, PayloadError>;
-}
-
-/// Channel buffer capacities for each internal MPSC queue.
-///
-/// Construct via [`From<()>`] for defaults, [`From<usize>`] for uniform sizing,
-/// or build manually for per-channel control.
+/// Queue capacities in items. A single `usize` sets all three. These limits
+/// do not bound bytes or the number of submitted requests awaiting an ack.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct ChannelConfig {
-    /// Engine task inbox: frames from the transport and messages from the Socket.IO layer.
+    /// Each queue between the engine and manager. A client packet occupies
+    /// one slot with its attachments. Each server attachment uses its own slot.
     pub engine: usize,
-    /// Transport channel: encoded frames to send to the transport.
-    pub transport: usize,
-    /// Manager task inbox: directives from all namespace senders.
-    pub manager: usize,
-    /// Per-namespace inbox: signals delivered to each [`SocketReceiver`].
-    pub socket: usize,
+    /// Each namespace's packets that are accepted but not yet with the
+    /// engine. A full buffer makes `emit` wait.
+    pub sender: usize,
+    /// Each namespace's packets waiting for its [`SocketReceiver`].
+    pub receiver: usize,
 }
 
 impl Default for ChannelConfig {
     fn default() -> Self {
-        Self {
-            engine: 32,
-            transport: 32,
-            manager: 32,
-            socket: 32,
-        }
-    }
-}
-
-impl From<()> for ChannelConfig {
-    fn from((): ()) -> Self {
-        Self::default()
+        Self::from(32)
     }
 }
 
 impl From<usize> for ChannelConfig {
-    fn from(n: usize) -> Self {
+    fn from(capacity: usize) -> Self {
         Self {
-            engine: n,
-            transport: n,
-            manager: n,
-            socket: n,
+            engine: capacity,
+            sender: capacity,
+            receiver: capacity,
         }
     }
 }
 
-/// Builder for a [`Client`] connection.
-#[must_use = "call open() to connect"]
+/// Reconnection settings, with socket.io-client's defaults.
 ///
-/// # Example
+/// Attempt `n` waits `delay * 2^n`, moved up or down by a random share of up
+/// to `randomization_factor` of itself, and capped at `delay_max`. The count
+/// restarts after each successful handshake.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct ReconnectionConfig {
+    /// Attempts before giving up, or `None` for no limit (default: `None`).
+    pub attempts: Option<u32>,
+    /// The first delay (default: 1 second).
+    pub delay: Duration,
+    /// The longest delay (default: 5 seconds).
+    pub delay_max: Duration,
+    /// The share of jitter, from 0 to 1 (default: 0.5).
+    pub randomization_factor: f64,
+}
+
+impl Default for ReconnectionConfig {
+    fn default() -> Self {
+        Self {
+            attempts: None,
+            delay: Duration::from_secs(1),
+            delay_max: Duration::from_secs(5),
+            randomization_factor: 0.5,
+        }
+    }
+}
+
+/// Builds a [`Client`] with settings like socket.io-client's `ManagerOptions`.
 ///
 /// ```rust,no_run
 /// # async fn run() -> sioc::error::Result<()> {
 /// use sioc::prelude::*;
-/// use url::Url;
 ///
-/// let url = Url::parse("http://localhost:3000").unwrap();
-/// let client = ClientBuilder::new(url).open()?;
-/// let (tx, mut rx) = client.connect("/").await?;
+/// let client = ClientBuilder::new("http://localhost:3000".parse()?).open()?;
+/// let (tx, mut rx) = client.connect("/")?;
 /// # Ok(())
 /// # }
 /// ```
+#[must_use = "call open() to start the client"]
 pub struct ClientBuilder<C = ()> {
     url: Url,
     path: String,
-    http_client: Option<reqwest::Client>,
-    websocket_connector: C,
-    transport_strategy: TransportStrategy,
+    http: reqwest::Client,
+    connector: C,
+    transport: Transport,
     channels: ChannelConfig,
+    reconnection: Option<ReconnectionConfig>,
+    timeout: Option<Duration>,
 }
 
-impl ClientBuilder<()> {
-    /// Creates a builder targeting `url`.
-    pub fn new(url: impl Into<Url>) -> Self {
+impl<C> std::fmt::Debug for ClientBuilder<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientBuilder")
+            .field("transport", &self.transport)
+            .field("channels", &self.channels)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ClientBuilder {
+    /// Configures a client for an HTTP, HTTPS, WS or WSS URL. The transport
+    /// selects the scheme and preserves the URL's security level. Engine.IO
+    /// supplies the `EIO`, `transport` and `sid` query parameters.
+    pub fn new(url: Url) -> Self {
         Self {
-            url: url.into(),
-            path: "socket.io/".to_string(),
-            http_client: None,
-            websocket_connector: (),
-            transport_strategy: TransportStrategy::default(),
+            url,
+            path: "socket.io/".to_owned(),
+            http: reqwest::Client::new(),
+            connector: (),
+            transport: Transport::default(),
             channels: ChannelConfig::default(),
+            reconnection: Some(ReconnectionConfig::default()),
+            timeout: Some(Duration::from_secs(20)),
         }
     }
 }
 
-impl<C> ClientBuilder<C>
-where
-    C: WebSocketConnector,
-{
-    /// Override the Engine.IO path segment (default: `"socket.io"`).
+impl<C: WebSocketConnector> ClientBuilder<C> {
+    /// Sets the Engine.IO path, joined to the URL (default: `"socket.io/"`).
+    /// Keep the trailing slash, which the server expects by default.
     pub fn path(mut self, path: impl Into<String>) -> Self {
         self.path = path.into();
         self
     }
 
-    /// Override the HTTP client used for polling.
+    /// Sets the HTTP client for polling. Closing a polling session waits for
+    /// the server to answer the Close request, up to 30 seconds.
     pub fn http_client(mut self, client: reqwest::Client) -> Self {
-        self.http_client = Some(client);
+        self.http = client;
         self
     }
 
-    /// Override the WebSocket connector used for transport upgrade.
-    ///
-    /// Pass any type implementing [`WebSocketConnector`], including async closures.
-    ///
-    /// ```rust,no_run
-    /// # async fn run() -> sioc::error::Result<()> {
-    /// use sioc::prelude::*;
-    /// use url::Url;
-    ///
-    /// // Example: wrap the default connector to add logging.
-    /// let client = ClientBuilder::new(Url::parse("http://localhost:3000").unwrap())
-    ///     .websocket_connector(|url| async move {
-    ///         // add custom logging or TLS config here
-    ///         ().connect(url).await
-    ///     })
-    ///     .open()?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn websocket_connector<C2>(self, connector: C2) -> ClientBuilder<C2>
-    where
-        C2: WebSocketConnector,
-    {
+    /// Sets how WebSocket connections open, for example with custom TLS.
+    pub fn websocket_connector<C2: WebSocketConnector>(self, connector: C2) -> ClientBuilder<C2> {
         ClientBuilder {
             url: self.url,
             path: self.path,
-            http_client: self.http_client,
-            websocket_connector: connector,
-            transport_strategy: self.transport_strategy,
+            http: self.http,
+            connector,
+            transport: self.transport,
             channels: self.channels,
+            reconnection: self.reconnection,
+            timeout: self.timeout,
         }
     }
 
-    /// Override the initial transport strategy (default: HTTP long-polling with WebSocket upgrade).
-    pub fn transport(mut self, strategy: TransportStrategy) -> Self {
-        self.transport_strategy = strategy;
+    /// Sets the first transport (default: polling, upgraded to WebSocket).
+    pub fn transport(mut self, transport: Transport) -> Self {
+        self.transport = transport;
         self
     }
 
-    /// Override the channel buffer capacities (default: 32 for all channels).
-    ///
-    /// Accepts `()` for defaults, a `usize` for uniform sizing, or a [`ChannelConfig`] for
-    /// per-channel control.
-    pub fn channels(mut self, config: impl Into<ChannelConfig>) -> Self {
-        self.channels = config.into();
+    /// Sets the queue capacities, which must be positive (default: 32 each).
+    pub fn channels(mut self, channels: impl Into<ChannelConfig>) -> Self {
+        self.channels = channels.into();
         self
     }
 
-    /// Connects to the Engine.IO server and returns a [`Client`].
-    ///
-    /// Spawns the manager task, which drives the engine and transport concurrently.
+    /// Sets reconnection, or `None` to end every namespace when the
+    /// connection drops (default: [`ReconnectionConfig::default`]).
+    pub fn reconnection(mut self, reconnection: Option<ReconnectionConfig>) -> Self {
+        self.reconnection = reconnection;
+        self
+    }
+
+    /// Limits each Engine.IO handshake, or `None` for no limit, like the
+    /// `timeout` option (default: 20 seconds). A timeout counts as a failed
+    /// attempt.
+    pub fn timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Starts the client's task. The connection opens with the first
+    /// namespace.
     ///
     /// # Errors
     ///
-    /// Returns an error if the URL is invalid.
-    #[must_use = "dropping the Client stops the background tasks"]
-    pub fn open(self) -> Result<Client, ClientBuilderError> {
-        let http_client = self.http_client.unwrap_or_default();
-        let websocket_connector = self.websocket_connector;
-        let url = self.url.join(&self.path)?;
-
-        let (manager_tx, manager_rx) = mpsc::channel::<ManagerAction>(self.channels.manager);
-
-        let (engine_tx, engine_rx) = mpsc::channel(self.channels.engine);
-
-        let frame_tx = FrameSender(engine_tx.clone());
-
-        let message_tx = MessageSender(engine_tx);
-
-        let manager = Manager::new(manager_rx);
-
-        let sio_future = manager.socket_io(message_tx);
-
-        let eio_future = eioc::engine::connect(
-            url,
-            http_client,
-            websocket_connector,
-            self.transport_strategy,
-            message_sink(manager_tx.clone()),
-            engine_rx,
-            frame_tx,
-            self.channels.transport,
+    /// Returns an error if the path does not join the URL.
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a Tokio runtime or if a capacity is zero.
+    pub fn open(self) -> Result<Client, url::ParseError> {
+        let ChannelConfig {
+            engine,
+            sender,
+            receiver,
+        } = self.channels;
+        assert!(
+            engine > 0 && sender > 0 && receiver > 0,
+            "channel capacities must be positive"
         );
+        let mut url = self.url.join(&self.path)?;
+        // The query of the base URL goes to every request.
+        url.set_query(self.url.query());
 
-        let eio_future = eio_future.map_err(ManagerError::Engine);
-
-        let handle = tokio::spawn(async {
-            tokio::try_join!(sio_future, eio_future)?;
-            Ok(())
+        let config = Arc::new(engine::Config {
+            url,
+            http: self.http,
+            connector: self.connector,
+            transport: self.transport,
+            capacity: engine,
         });
-
-        Ok(Client {
-            tx: DirectiveSender::new(manager_tx),
-            handle,
-            socket_capacity: self.channels.socket,
-        })
+        let timeout = self.timeout;
+        let open = move || {
+            let handshake = engine::open(Arc::clone(&config));
+            async move {
+                match timeout {
+                    Some(timeout) => tokio::time::timeout(timeout, handshake)
+                        .await
+                        .unwrap_or(Err(TerminalError::HandshakeTimeout.into())),
+                    None => handshake.await,
+                }
+            }
+        };
+        let backoff = self
+            .reconnection
+            .map(|config| Backoff::new(config, fastrand::Rng::new()));
+        Ok(Client::start(open, backoff, self.channels))
     }
 }
 
-/// A connected Socket.IO client.
+/// A connection to one server that its namespaces share, like
+/// socket.io-client's `Manager`. Open a separate client for a namespace that
+/// must not share the connection.
 #[derive(Debug)]
 pub struct Client {
-    tx: DirectiveSender,
-    handle: JoinHandle<Result<(), ManagerError>>,
-    socket_capacity: usize,
+    shared: ClientHandle,
+    task: JoinHandle<()>,
+    channels: ChannelConfig,
+}
+
+/// Lets the task end with the last namespace once the client drops.
+#[derive(Debug)]
+struct ClientHandle(Arc<Shared>);
+
+impl Drop for ClientHandle {
+    fn drop(&mut self) {
+        self.0.with(crate::manager::Core::drop_client);
+    }
 }
 
 impl Client {
-    /// Returns a [`ClientBuilder`] targeting `url`.
-    pub fn builder(url: impl Into<Url>) -> ClientBuilder {
-        ClientBuilder::new(url)
-    }
-
-    /// Opens a namespace and returns a sender/receiver pair.
-    ///
-    /// The namespace is not confirmed until a [`Signal::Connect`] arrives on the [`SocketReceiver`].
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the manager channel is closed.
-    pub async fn connect<S>(&self, ns: S) -> Result<(SocketSender, SocketReceiver), SocketError>
+    /// Spawns the manager, which opens each engine with `open`.
+    pub(crate) fn start<C, F>(open: C, backoff: Option<Backoff>, channels: ChannelConfig) -> Self
     where
-        S: Into<ByteString>,
+        C: FnMut() -> F + Send + 'static,
+        F: Future<Output = Result<engine::Engine, ConnectionError>> + Send + 'static,
     {
-        self.connect_with(ns, ByteString::new()).await
+        let shared = Arc::new(Shared::new());
+        let guard = crate::manager::ShutdownGuard(Arc::clone(&shared));
+        let task = tokio::spawn(crate::manager::run(guard, open, backoff));
+        Self {
+            shared: ClientHandle(shared),
+            task,
+            channels,
+        }
     }
 
-    /// Opens a namespace with a connection payload.
+    /// Configures namespace `ns`, like `Manager.socket`. Use `/` for the root.
+    /// Names start with `/` and cannot contain a comma or U+001E.
+    pub fn socket(&self, ns: impl Into<ByteString>) -> SocketBuilder<'_> {
+        SocketBuilder {
+            client: self,
+            ns: ns.into(),
+            auth: Ok(ByteString::new()),
+        }
+    }
+
+    /// Connects to namespace `ns` without an auth payload.
     ///
     /// # Errors
     ///
-    /// Returns an error if the manager channel is closed.
-    pub async fn connect_with<S, B>(
+    /// Returns any error of [`SocketBuilder::connect`].
+    pub fn connect(
         &self,
-        ns: S,
-        payload: B,
-    ) -> Result<(SocketSender, SocketReceiver), SocketError>
-    where
-        S: Into<ByteString>,
-        B: Into<ByteString>,
-    {
-        let (tx, rx) = mpsc::channel(self.socket_capacity);
-
-        let socket_tx = SocketSender::new(ns.into(), self.tx.clone());
-
-        let socket_rx = SocketReceiver { rx };
-
-        let directive = Directive::Connect {
-            tx,
-            payload: payload.into(),
-        };
-        socket_tx.0.send(directive).await?;
-
-        Ok((socket_tx, socket_rx))
+        ns: impl Into<ByteString>,
+    ) -> Result<(SocketSender, SocketReceiver), SocketError> {
+        self.socket(ns).connect()
     }
 
-    /// Awaits the background manager task.
+    /// Drops the client and waits until its last namespace closes and its
+    /// connection ends. Dropping the client without this call leaves the
+    /// task running in the background until then.
     ///
-    /// The [`SocketSender`] must be dropped or explicitly disconnected before calling this.
-    /// The manager exits only when the sender is dropped.
+    /// # Panics
     ///
-    /// # Errors
-    ///
-    /// Returns an error if the manager task fails or panics.
-    pub async fn join(self) -> Result<(), ClientError> {
-        drop(self.tx);
-        self.handle.await??;
-        Ok(())
-    }
-}
-
-#[derive(Debug)]
-struct SocketSenderInner {
-    ns: ByteString,
-    tx: DirectiveSender,
-    disconnected: AtomicBool,
-}
-
-impl SocketSenderInner {
-    async fn send(&self, directive: Directive) -> Result<(), SocketError> {
-        self.tx
-            .send(self.ns.clone(), directive)
-            .await
-            .map_err(SocketError::Send)
-    }
-}
-
-impl Drop for SocketSenderInner {
-    fn drop(&mut self) {
-        if !self.disconnected.swap(true, Ordering::Relaxed) {
-            let _ = self.tx.try_send(self.ns.clone(), Directive::Dropped);
+    /// Resumes a panic of the client's task.
+    pub async fn join(self) {
+        let Self { shared, task, .. } = self;
+        drop(shared);
+        if let Err(error) = task.await
+            && error.is_panic()
+        {
+            std::panic::resume_unwind(error.into_panic());
         }
     }
 }
 
-/// Sender for a Socket.IO namespace.
+/// Configures one namespace, like socket.io-client's `SocketOptions`.
 ///
-/// Cloning is cheap — all clones share the same connection. The disconnect
-/// packet is sent automatically when the last clone is dropped.
-#[derive(Clone, Debug)]
-pub struct SocketSender(Arc<SocketSenderInner>);
+/// ```rust,no_run
+/// # fn run(client: sioc::prelude::Client) -> sioc::error::Result<()> {
+/// let auth = serde_json::json!({ "token": "secret" });
+/// let (tx, mut rx) = client.socket("/chat").auth(&auth).connect()?;
+/// # Ok(())
+/// # }
+/// ```
+#[must_use = "call connect() to connect to the namespace"]
+pub struct SocketBuilder<'a> {
+    client: &'a Client,
+    ns: ByteString,
+    /// The encoded payload, or the error that `connect` reports.
+    auth: Result<ByteString, SocketError>,
+}
 
-impl SocketSender {
-    fn new(ns: ByteString, tx: DirectiveSender) -> Self {
-        Self(Arc::new(SocketSenderInner {
-            ns,
-            tx,
-            disconnected: AtomicBool::new(false),
-        }))
+impl std::fmt::Debug for SocketBuilder<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The auth payload often holds a secret.
+        f.debug_struct("SocketBuilder")
+            .field("ns", &self.ns)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SocketBuilder<'_> {
+    /// Sets the CONNECT payload, like the `auth` option, which the client
+    /// sends again on every reconnection. It must serialize to a JSON object.
+    pub fn auth<T: serde::Serialize>(mut self, auth: &T) -> Self {
+        self.auth = crate::payload::to_json(auth)
+            .map_err(SocketError::from)
+            // serde_json writes an object, and only an object, starting
+            // with a brace.
+            .and_then(|json| match json.starts_with('{') {
+                true => Ok(json.into()),
+                false => Err(SocketError::Auth),
+            });
+        self
     }
 
-    /// Emits an event; returns `()` or an [`AckHandle`](crate::ack::AckHandle) depending on the ack policy.
+    /// Connects to the namespace, like `Socket.connect`. The server's answer
+    /// arrives on the receiver, and events emitted before it wait in the
+    /// send buffer. Keep a [`SocketSender`] alive, because dropping the last
+    /// one disconnects the namespace. If an earlier CONNECT for this name
+    /// is still pending, the new CONNECT waits for its answer or session loss.
     ///
     /// # Errors
     ///
-    /// Returns an error if serialization fails or the manager channel is closed.
+    /// Returns an error if the namespace or auth payload is invalid, the
+    /// namespace is already open, or the client's task has ended.
+    pub fn connect(self) -> Result<(SocketSender, SocketReceiver), SocketError> {
+        let ns = self.ns;
+        if !ns.starts_with('/') || ns.contains([',', '\x1e']) {
+            return Err(SocketError::InvalidNamespace);
+        }
+        let ChannelConfig {
+            sender, receiver, ..
+        } = self.client.channels;
+        let capacity = Arc::new(Semaphore::new(sender));
+        let closed = CancellationToken::new();
+        let (packet_tx, packet_rx) = mpsc::channel(receiver);
+        let (end_tx, end_rx) = oneshot::channel();
+        let handles = Handles {
+            auth: self.auth?,
+            capacity: Arc::clone(&capacity),
+            closed: closed.clone(),
+            packet_tx,
+            end_tx,
+        };
+        let shared = &self.client.shared.0;
+        shared
+            .with(|core| core.connect(ns.clone(), handles))
+            .ok_or(SocketError::Closed)??;
+        let sender = SocketSender {
+            inner: Arc::new(Inner {
+                shared: Arc::clone(shared),
+                ns,
+                capacity,
+                closed,
+            }),
+        };
+        let receiver = SocketReceiver {
+            packet_rx,
+            end_rx,
+            terminal_error: None,
+        };
+        Ok((sender, receiver))
+    }
+}
+
+/// Sends to one namespace, like `Socket.emit`. Clones share the namespace,
+/// and dropping the last one disconnects it.
+///
+/// See [Typed events and acks](../index.html#typed-events-and-acks).
+#[derive(Clone, Debug)]
+pub struct SocketSender {
+    inner: Arc<Inner>,
+}
+
+#[derive(Debug)]
+struct Inner {
+    shared: Arc<Shared>,
+    ns: ByteString,
+    capacity: Arc<Semaphore>,
+    closed: CancellationToken,
+}
+
+impl Inner {
+    fn disconnect(&self) {
+        self.shared
+            .with(|core| core.disconnect(&self.ns, &self.capacity));
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.disconnect();
+    }
+}
+
+impl SocketSender {
+    /// Sends a packet that [`emit`](Self::emit) or
+    /// [`acknowledge`](Self::acknowledge) built. Waits while the send buffer
+    /// is full.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SocketError::AttachmentCount`] for an invalid number of
+    /// attachments and [`SocketError::InvalidBinaryPayload`] for a malformed
+    /// binary header or placeholder. [`SocketError::Closed`] means the
+    /// namespace ended or the reply belongs to a connection that ended.
+    pub async fn send(&self, packet: ClientPacket) -> Result<(), SocketError> {
+        let Inner {
+            shared,
+            ns,
+            capacity,
+            ..
+        } = &*self.inner;
+        let (payload, attachments) = match &packet {
+            ClientPacket::Event {
+                payload,
+                attachments,
+                ..
+            }
+            | ClientPacket::Ack {
+                payload,
+                attachments,
+                ..
+            } => (payload, attachments),
+        };
+        if let Some(attachments) = attachments {
+            let count = attachments.len();
+            if !(1..=crate::binary::MAX_ATTACHMENTS).contains(&count) {
+                return Err(SocketError::AttachmentCount { count });
+            }
+            crate::parser::check_binary(
+                payload,
+                count,
+                matches!(packet, ClientPacket::Event { .. }),
+            )
+            .map_err(|_| SocketError::InvalidBinaryPayload)?;
+        }
+        let slot = Arc::clone(capacity).acquire_owned();
+        let permit = if let ClientPacket::Ack { id, .. } = &packet {
+            let connection = id.connection.as_ref().ok_or(SocketError::Closed)?;
+            if !shared.with(|core| core.can_reply(ns, id)).unwrap_or(false) {
+                return Err(SocketError::Closed);
+            }
+            tokio::select! {
+                () = connection.cancelled() => return Err(SocketError::Closed),
+                permit = slot => permit,
+            }
+        } else {
+            slot.await
+        }
+        .map_err(|_| SocketError::Closed)?;
+        shared
+            .with(|core| core.send(ns, packet, permit))
+            .ok_or(SocketError::Closed)?
+    }
+
+    /// Emits an event and returns `()`, or an
+    /// [`AckHandle`](crate::ack::AckHandle) when the event expects an ack.
+    /// Success means the client accepted the event, which waits for the
+    /// namespace's confirmation, also across reconnections.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the payload fails to serialize, or any error of
+    /// [`send`](Self::send).
     pub async fn emit<E, A, B>(&self, event: E) -> Result<E::Output, SocketError>
     where
         E: Emit<A, B>,
         A: AckMarker,
         B: BinaryMarker,
     {
-        let (directive, output) = event.prepare()?;
-        self.0.send(directive).await?;
+        let (packet, output) = event.prepare()?;
+        self.send(packet).await?;
         Ok(output)
     }
 
-    /// Acknowledges a received event.
+    /// Replies to a received event. The reply goes only to the connection
+    /// that delivered the event, so after a reconnection it fails with
+    /// [`SocketError::Closed`], unlike socket.io-client, whose callback
+    /// writes to whatever connection is current.
     ///
     /// # Errors
     ///
-    /// Returns an error if serialization fails or the manager channel is closed.
-    pub async fn acknowledge<T, A, B>(&self, id: AckId<A>, payload: T) -> Result<(), SocketError>
+    /// Returns an error if the payload fails to serialize, or any error of
+    /// [`send`](Self::send).
+    pub async fn acknowledge<T, A, B>(&self, id: AckId<A>, ack: T) -> Result<(), SocketError>
     where
         T: Acknowledge<A, B>,
         A: AckType,
         B: BinaryMarker,
     {
-        let directive = payload.into_directive(id.get())?;
-        self.0.send(directive).await
+        self.send(ack.into_client_packet(id)?).await
     }
 
-    /// Sends a graceful disconnect packet and marks this sender as disconnected.
-    ///
-    /// Idempotent: subsequent calls and calls made after a server-initiated disconnect
-    /// both return immediately. Prefer this over dropping when you need a guaranteed
-    /// async send rather than the fire-and-forget `try_send` in `Drop`.
-    pub async fn disconnect(&self) {
-        if !self.0.disconnected.swap(true, Ordering::Relaxed) {
-            // Ignore SendError: a closed channel means the manager already handled
-            // the disconnect (server-initiated), so we are already disconnected.
-            let _ = self.0.send(Directive::Disconnect).await;
-        }
+    /// Disconnects the namespace for every clone, like `Socket.disconnect`.
+    /// A confirmed namespace sends the packets accepted before the call, then
+    /// DISCONNECT. An unconfirmed one drops its buffer.
+    pub fn disconnect(&self) {
+        self.inner.disconnect();
+    }
+
+    /// Waits until the namespace stops accepting packets: after a disconnect
+    /// by either side, a refused CONNECT, or the end of reconnection. A
+    /// reconnection does not end it.
+    pub async fn closed(&self) {
+        self.inner.closed.cancelled().await;
     }
 }
 
-/// Receiver for a Socket.IO namespace.
+/// Receives from one namespace. When a packet cannot fit in the receiver,
+/// delivery stalls for every namespace. A ping trapped behind unread data
+/// can then expire the heartbeat. Drain receivers continuously.
+///
+/// It yields what the server sends, so a reconnection shows up as another
+/// [`ServerPacket::Connect`]. It ends after a server
+/// [`ServerPacket::Disconnect`] or [`ServerPacket::ConnectError`], a client
+/// disconnect, or the end of reconnection. Dropping it does not disconnect
+/// the namespace. When the engine ends, packets that no longer fit in the
+/// receiver are lost.
+///
+/// See [Typed events and acks](../index.html#typed-events-and-acks).
 #[derive(Debug)]
 pub struct SocketReceiver {
-    rx: mpsc::Receiver<Signal>,
+    packet_rx: mpsc::Receiver<ServerPacket>,
+    end_rx: oneshot::Receiver<Result<ServerPacket, TerminalError>>,
+    terminal_error: Option<TerminalError>,
 }
 
 impl SocketReceiver {
-    /// Returns the next application event. [`Signal::Connect`], [`Signal::Disconnect`], and
-    /// [`Signal::ConnectError`] are silently dropped; they do not close the receiver.
-    /// Returns `None` only when the channel closes (router shut down).
-    ///
-    /// Cancel safe: the only suspend point is `recv`; skipped protocol signals have no
-    /// suspend point after consumption, so no events are lost on cancellation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the event cannot be converted into `E`.
-    pub async fn listen<E>(&mut self) -> Result<Option<E>, E::Error>
-    where
-        E: TryFrom<DynEvent>,
-    {
-        loop {
-            match self.rx.recv().await {
-                None => return Ok(None),
-                Some(Signal::Event(e)) => return E::try_from(e).map(Some),
-                Some(_) => {}
+    /// Returns the last connection failure after [`recv`](Self::recv) or
+    /// [`listen`](Self::listen) returns `None`, or [`try_recv`](Self::try_recv)
+    /// reports disconnection. Returns `None` before then, on local disconnect,
+    /// or when the server ended just this namespace.
+    #[must_use]
+    pub fn terminal_error(&self) -> Option<TerminalError> {
+        self.terminal_error
+    }
+
+    // Handles::end sends the final result before dropping the packet sender.
+    // Once the queue drains, the oneshot is ready or closed.
+    fn finish(&mut self) -> Option<ServerPacket> {
+        match self.end_rx.try_recv().ok()? {
+            Ok(packet) => Some(packet),
+            Err(error) => {
+                self.terminal_error = Some(error);
+                None
             }
         }
     }
-}
 
-impl std::ops::Deref for SocketReceiver {
-    type Target = mpsc::Receiver<Signal>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.rx
+    /// Receives the next packet, or `None` at the end. Cancel safe.
+    pub async fn recv(&mut self) -> Option<ServerPacket> {
+        if let Some(packet) = self.packet_rx.recv().await {
+            return Some(packet);
+        }
+        self.finish()
     }
-}
 
-impl std::ops::DerefMut for SocketReceiver {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.rx
-    }
-}
+    /// Receives the next packet without waiting.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Empty` while no packet is ready, or `Disconnected` at the
+    /// end.
+    pub fn try_recv(&mut self) -> Result<ServerPacket, mpsc::error::TryRecvError> {
+        use mpsc::error::TryRecvError;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::error::PayloadError;
-    use crate::manager::ManagerAction;
-    use crate::marker::{HasAck, NoAck, NoBinary};
-    use crate::packet::{Connect, ConnectError, Directive, DynEvent, Ns, Signal};
-    use eioc::transport::TransportStrategy;
-    use serde_json::Map;
-    use tokio::sync::mpsc;
-    use url::Url;
-
-    struct TestEmit;
-
-    impl Emit<NoAck, NoBinary> for TestEmit {
-        type Output = ();
-
-        fn prepare(self) -> Result<(Directive, ()), PayloadError> {
-            Ok((
-                Directive::Event {
-                    payload: r#"["test"]"#.into(),
-                    tx: None,
-                    attachments: None,
-                },
-                (),
-            ))
+        match self.packet_rx.try_recv() {
+            Err(TryRecvError::Disconnected) => self.finish().ok_or(TryRecvError::Disconnected),
+            result => result,
         }
     }
 
-    fn make_directive_sender() -> (DirectiveSender, mpsc::Receiver<ManagerAction>) {
-        let (tx, rx) = mpsc::channel(8);
-        (DirectiveSender::new(tx), rx)
-    }
-
-    struct Pass(DynEvent);
-
-    impl From<DynEvent> for Pass {
-        fn from(e: DynEvent) -> Self {
-            Self(e)
+    /// Receives the next event as `E`, skipping other packets, or `None` at
+    /// the end. Cancel safe.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the event does not convert into `E`.
+    pub async fn listen<E: TryFrom<DynEvent>>(&mut self) -> Result<Option<E>, E::Error> {
+        loop {
+            match self.recv().await {
+                None => return Ok(None),
+                Some(ServerPacket::Event(event)) => return E::try_from(event).map(Some),
+                Some(_) => {}
+            }
         }
-    }
-
-    #[test]
-    fn channel_config_default_is_32() {
-        let c = ChannelConfig::default();
-        assert_eq!(
-            (c.engine, c.transport, c.manager, c.socket),
-            (32, 32, 32, 32)
-        );
-    }
-
-    #[test]
-    fn channel_config_from_unit_matches_default() {
-        let c = ChannelConfig::from(());
-        assert_eq!(
-            (c.engine, c.transport, c.manager, c.socket),
-            (32, 32, 32, 32)
-        );
-    }
-
-    #[test]
-    fn channel_config_from_usize_uniform() {
-        let c = ChannelConfig::from(8_usize);
-        assert_eq!((c.engine, c.transport, c.manager, c.socket), (8, 8, 8, 8));
-    }
-
-    #[tokio::test]
-    async fn listen_skips_protocol_signals() {
-        let (tx, rx) = mpsc::channel(8);
-        let mut receiver = SocketReceiver { rx };
-        tx.send(Signal::Connect(Connect {
-            sid: ByteString::default(),
-            extra: Map::default(),
-        }))
-        .await
-        .unwrap();
-        tx.send(Signal::Disconnect).await.unwrap();
-        tx.send(Signal::ConnectError(ConnectError {
-            message: "err".into(),
-            extra: Map::default(),
-        }))
-        .await
-        .unwrap();
-        tx.send(Signal::Event(DynEvent::new(r#"["hi"]"#, None)))
-            .await
-            .unwrap();
-        let Pass(event) = receiver.listen::<Pass>().await.unwrap().unwrap();
-        assert_eq!(event.payload, r#"["hi"]"#);
-    }
-
-    #[tokio::test]
-    async fn listen_returns_none_on_closed_channel() {
-        let (tx, rx) = mpsc::channel::<Signal>(4);
-        let mut receiver = SocketReceiver { rx };
-        drop(tx);
-        assert!(receiver.listen::<Pass>().await.unwrap().is_none());
-    }
-
-    #[test]
-    fn drop_sends_dropped_when_not_disconnected() {
-        let (directive_tx, mut rx) = make_directive_sender();
-        let sender = SocketSender::new("ns".into(), directive_tx);
-        drop(sender);
-        assert!(matches!(
-            rx.try_recv().unwrap(),
-            ManagerAction::Socket(Ns(_, Directive::Dropped))
-        ));
-    }
-
-    #[tokio::test]
-    async fn drop_is_no_op_after_disconnect() {
-        let (directive_tx, mut rx) = make_directive_sender();
-        let sender = SocketSender::new("ns".into(), directive_tx);
-        sender.disconnect().await;
-        drop(sender);
-        assert!(matches!(
-            rx.try_recv().unwrap(),
-            ManagerAction::Socket(Ns(_, Directive::Disconnect))
-        ));
-        rx.try_recv().unwrap_err();
-    }
-
-    #[tokio::test]
-    async fn disconnect_sends_disconnect_directive() {
-        let (directive_tx, mut rx) = make_directive_sender();
-        let sender = SocketSender::new("ns".into(), directive_tx);
-        sender.disconnect().await;
-        assert!(matches!(
-            rx.try_recv().unwrap(),
-            ManagerAction::Socket(Ns(_, Directive::Disconnect))
-        ));
-    }
-
-    #[tokio::test]
-    async fn disconnect_is_idempotent() {
-        let (directive_tx, mut rx) = make_directive_sender();
-        let sender = SocketSender::new("ns".into(), directive_tx);
-        sender.disconnect().await;
-        sender.disconnect().await;
-        rx.try_recv().unwrap();
-        rx.try_recv().unwrap_err();
-    }
-
-    #[tokio::test]
-    async fn open_returns_client() {
-        let url = Url::parse("http://localhost:9999/").unwrap();
-        ClientBuilder::new(url).open().unwrap();
-    }
-
-    #[tokio::test]
-    async fn client_builder_alias() {
-        let url = Url::parse("http://localhost:9999/").unwrap();
-        Client::builder(url).open().unwrap();
-    }
-
-    #[tokio::test]
-    async fn builder_path_channels_transport() {
-        let url = Url::parse("http://localhost:9999/").unwrap();
-        let result = ClientBuilder::new(url)
-            .path("socket.io/")
-            .channels(16_usize)
-            .transport(TransportStrategy::WebSocket)
-            .open();
-        result.unwrap();
-    }
-
-    #[tokio::test]
-    async fn builder_http_client() {
-        let url = Url::parse("http://localhost:9999/").unwrap();
-        let result = ClientBuilder::new(url)
-            .http_client(reqwest::Client::new())
-            .open();
-        result.unwrap();
-    }
-
-    #[tokio::test]
-    async fn emit_sends_event_directive() {
-        let (directive_tx, mut rx) = make_directive_sender();
-        let sender = SocketSender::new("ns".into(), directive_tx);
-        sender.emit(TestEmit).await.unwrap();
-        assert!(matches!(
-            rx.try_recv().unwrap(),
-            ManagerAction::Socket(Ns(_, Directive::Event { .. }))
-        ));
-    }
-
-    #[tokio::test]
-    async fn emit_returns_error_on_closed_channel() {
-        let (directive_tx, rx) = make_directive_sender();
-        drop(rx);
-        let sender = SocketSender::new("ns".into(), directive_tx);
-        assert!(sender.emit(TestEmit).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn acknowledge_sends_ack_directive_with_correct_id() {
-        let (directive_tx, mut rx) = make_directive_sender();
-        let sender = SocketSender::new("ns".into(), directive_tx);
-        let id = HasAck::<()>::parse(Some(5)).unwrap();
-        sender.acknowledge(id, ()).await.unwrap();
-        let ManagerAction::Socket(Ns(_, Directive::Ack { id, .. })) = rx.try_recv().unwrap() else {
-            panic!("expected Ack directive");
-        };
-        assert_eq!(id, 5);
-    }
-
-    #[test]
-    fn socket_receiver_deref_gives_inner_receiver() {
-        let (_tx, rx) = mpsc::channel::<Signal>(4);
-        let receiver = SocketReceiver { rx };
-        let _ = &*receiver;
     }
 }

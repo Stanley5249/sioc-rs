@@ -1,145 +1,36 @@
-//! Typed Socket.IO events: the primary way to send and receive data.
+//! Typed events. On the wire an event is a JSON array of its name and
+//! arguments, like `["chat", "alice", "hello"]`, and [`EventType`] maps a
+//! struct to it.
 //!
-//! In Socket.IO, every message is an **event**: a named JSON array where the
-//! first element is the event name and the rest are the payload fields:
-//!
-//! ```json
-//! ["chat_message", "alice", "hello world"]
-//! ```
-//!
-//! The [`EventType`] trait (derived with `#[derive(EventType)]`) maps a Rust
-//! struct to this wire format.  [`Event`] wraps an inbound event with
-//! compile-time policy markers for ack and binary handling.  The [`EventHandler`]
-//! trait constructs typed events from raw parts and powers the `EventRouter`
-//! derive macro for multi-event dispatch enums.
-//!
-//! Outbound events are sent directly via [`SocketSender::emit`](crate::client::SocketSender::emit);
-//! blanket [`Emit`] impls handle serialization automatically for both
-//! plain events and binary closures.
-//!
-//! The generic parameters `A` ([`AckMarker`]) and `B` ([`BinaryMarker`])
-//! let the type system enforce whether a packet carries binary attachments
-//! or expects an acknowledgement; no runtime checks needed.
+//! [`SocketSender::emit`](crate::client::SocketSender::emit) takes an event,
+//! or for one with attachments, a closure that builds it from an
+//! [`AttachmentsBuilder`]. Received events convert from [`DynEvent`] into
+//! [`Event`] or an `EventRouter` enum.
 
-use crate::ack::{AckHandle, AckType};
-use crate::binary::AttachmentsBuilder;
-use crate::client::Emit;
-use crate::error::{EventError, PayloadError};
-use crate::marker::{AckMarker, BinaryMarker, HasAck, HasBinary, NoAck, NoBinary};
-use crate::packet::{Directive, DynEvent};
-use crate::payload::{DeserializePayload, SerializePayload, event_from_json, event_to_json};
 use bytes::Bytes;
 use tokio::sync::oneshot;
 
-/// Maps a Rust struct to a Socket.IO event name and compile-time policies.
-///
-/// Prefer `#[derive(EventType)]` over a manual implementation.  The derive
-/// generates `NAME` and the associated types.  Add `#[derive(SerializePayload)]`
-/// for emit and `#[derive(DeserializePayload)]` for recv.
-pub trait EventType: Sized {
-    /// The Socket.IO event name used as the first element of the wire array.
-    const NAME: &'static str;
+use crate::ack::AckHandle;
+use crate::binary::AttachmentsBuilder;
+use crate::error::{EventError, PayloadError};
+use crate::marker::{
+    AckMarker, AckType, BinaryMarker, EventType, HasAck, HasBinary, NoAck, NoBinary,
+};
+use crate::packet::{ClientPacket, DynAckId, DynEvent};
+use crate::payload::{DeserializePayload, SerializePayload, event_from_json, event_to_json};
 
-    /// Ack policy: [`NoAck`] or [`HasAck<A>`](crate::marker::HasAck).
-    type Ack: AckMarker;
+/// Builds the packet of an emit. `Output` is `()`, or an [`AckHandle`] when
+/// the event expects an ack. The markers only keep the blanket impls apart.
+pub trait Emit<A: AckMarker, B: BinaryMarker> {
+    /// What [`emit`](crate::client::SocketSender::emit) returns.
+    type Output;
 
-    /// Binary policy: [`NoBinary`] or [`HasBinary`].
-    type Binary: BinaryMarker;
-}
-
-/// A typed inbound event with compile-time ack and binary policy markers.
-///
-/// Construct via [`TryFrom<DynEvent>`] after receiving a [`DynEvent`]
-/// from the namespace channel. The ack and binary policies are determined
-/// by the associated types on `E`.
-pub struct Event<E>
-where
-    E: EventType,
-{
-    /// The deserialized event payload.
-    pub payload: E,
-    /// Ack ID (populated only when `E::Ack` = [`HasAck`]).
-    pub id: <E::Ack as AckMarker>::Id,
-    /// Binary attachments (populated only when `E::Binary` = [`HasBinary`]).
-    pub attachments: <E::Binary as BinaryMarker>::Attachments,
-}
-
-impl<E> std::fmt::Debug for Event<E>
-where
-    E: std::fmt::Debug + EventType,
-{
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut map = f.debug_map();
-        map.entry(&"payload", &self.payload);
-        E::Ack::format(&self.id, &mut map);
-        E::Binary::format(&self.attachments, &mut map);
-        map.finish()
-    }
-}
-
-impl<E> TryFrom<DynEvent> for Event<E>
-where
-    E: EventType + DeserializePayload,
-{
-    type Error = EventError;
-
-    fn try_from(value: DynEvent) -> Result<Self, EventError> {
-        let payload = event_from_json(&value.payload)?;
-        let id = E::Ack::parse(value.id)?;
-        let attachments = E::Binary::parse(value.attachments)?;
-        Ok(Self {
-            payload,
-            id,
-            attachments,
-        })
-    }
-}
-
-/// Constructs a typed event from raw parts; used by the `EventRouter` derive macro.
-pub trait EventHandler: Sized {
-    /// The event type this handler processes.
-    type Payload: EventType;
-
-    /// Builds `Self` from a deserialized payload, raw ack ID, and raw attachments.
+    /// Serializes the event.
     ///
     /// # Errors
     ///
-    /// Returns an error if the ack ID or attachment policy is violated, or deserialization fails.
-    fn handle(
-        payload: Self::Payload,
-        id: Option<u64>,
-        attachments: Option<Vec<Bytes>>,
-    ) -> Result<Self, EventError>;
-}
-
-/// Supertrait for enums generated by `#[derive(EventRouter)]`.
-///
-/// Combines `TryFrom<DynEvent>` with a `name()` method that returns the
-/// Socket.IO event name of the matched variant.
-pub trait EventRouter: TryFrom<DynEvent, Error = EventError> {
-    /// Returns the Socket.IO event name of the matched variant.
-    fn name(&self) -> &'static str;
-}
-
-impl<E> EventHandler for Event<E>
-where
-    E: EventType + DeserializePayload,
-{
-    type Payload = E;
-
-    fn handle(
-        payload: Self::Payload,
-        id: Option<u64>,
-        attachments: Option<Vec<Bytes>>,
-    ) -> Result<Self, EventError> {
-        let id = E::Ack::parse(id)?;
-        let attachments = E::Binary::parse(attachments)?;
-        Ok(Self {
-            payload,
-            id,
-            attachments,
-        })
-    }
+    /// Returns an error if the payload fails to serialize.
+    fn prepare(self) -> Result<(ClientPacket, Self::Output), PayloadError>;
 }
 
 impl<E> Emit<NoAck, NoBinary> for E
@@ -148,17 +39,8 @@ where
 {
     type Output = ();
 
-    fn prepare(self) -> Result<(Directive, ()), PayloadError> {
-        let payload = event_to_json(&self)?;
-
-        Ok((
-            Directive::Event {
-                payload: payload.into(),
-                tx: None,
-                attachments: None,
-            },
-            (),
-        ))
+    fn prepare(self) -> Result<(ClientPacket, ()), PayloadError> {
+        Ok((packet(&self, None, None)?, ()))
     }
 }
 
@@ -169,17 +51,9 @@ where
 {
     type Output = AckHandle<A>;
 
-    fn prepare(self) -> Result<(Directive, AckHandle<A>), PayloadError> {
+    fn prepare(self) -> Result<(ClientPacket, AckHandle<A>), PayloadError> {
         let (tx, rx) = oneshot::channel();
-        let payload = event_to_json(&self)?.into();
-        Ok((
-            Directive::Event {
-                payload,
-                tx: Some(tx),
-                attachments: None,
-            },
-            AckHandle::new(rx),
-        ))
+        Ok((packet(&self, Some(tx), None)?, AckHandle::new(rx)))
     }
 }
 
@@ -190,17 +64,10 @@ where
 {
     type Output = ();
 
-    fn prepare(self) -> Result<(Directive, ()), PayloadError> {
+    fn prepare(self) -> Result<(ClientPacket, ()), PayloadError> {
         let mut builder = AttachmentsBuilder::new();
-        let payload = event_to_json(&self(&mut builder))?.into();
-        Ok((
-            Directive::Event {
-                payload,
-                tx: None,
-                attachments: Some(builder.finish()),
-            },
-            (),
-        ))
+        let event = self(&mut builder);
+        Ok((packet(&event, None, Some(builder.finish()))?, ()))
     }
 }
 
@@ -212,262 +79,109 @@ where
 {
     type Output = AckHandle<A>;
 
-    fn prepare(self) -> Result<(Directive, AckHandle<A>), PayloadError> {
+    fn prepare(self) -> Result<(ClientPacket, AckHandle<A>), PayloadError> {
         let (tx, rx) = oneshot::channel();
         let mut builder = AttachmentsBuilder::new();
-        let payload = event_to_json(&self(&mut builder))?.into();
-        Ok((
-            Directive::Event {
-                payload,
-                tx: Some(tx),
-                attachments: Some(builder.finish()),
-            },
-            AckHandle::new(rx),
-        ))
+        let event = self(&mut builder);
+        let packet = packet(&event, Some(tx), Some(builder.finish()))?;
+        Ok((packet, AckHandle::new(rx)))
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::binary::AttachmentsBuilder;
-    use crate::client::Emit;
-    use crate::error::{AckIdError, AttachmentsError, EventError};
-    use crate::marker::{HasAck, HasBinary, NoAck, NoBinary};
-    use crate::packet::DynEvent;
-    use crate::payload::{DeserializePayload, SerializePayload};
-    use bytes::Bytes;
-    use bytestring::ByteString;
+fn packet<E: EventType + SerializePayload>(
+    event: &E,
+    ack_tx: Option<oneshot::Sender<crate::packet::DynAck>>,
+    attachments: Option<Vec<Bytes>>,
+) -> Result<ClientPacket, PayloadError> {
+    Ok(ClientPacket::Event {
+        payload: event_to_json(event)?.into(),
+        ack_tx,
+        attachments,
+    })
+}
 
-    fn bss(s: &'static str) -> ByteString {
-        ByteString::from_static(s)
+/// A received event of type `E`, with the ack id and attachments its
+/// policies call for.
+pub struct Event<E: EventType> {
+    /// The arguments.
+    pub payload: E,
+    /// An [`AckId`](crate::marker::AckId) with [`HasAck`], else `()`.
+    pub id: <E::Ack as AckMarker>::Id,
+    /// A `Vec<Bytes>` with [`HasBinary`], else `()`.
+    pub attachments: <E::Binary as BinaryMarker>::Attachments,
+}
+
+impl<E: EventType + std::fmt::Debug> std::fmt::Debug for Event<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Event")
+            .field("payload", &self.payload)
+            .field("id", &self.id)
+            .field("attachments", &self.attachments)
+            .finish()
     }
+}
 
-    // Proc-macro paths resolve as `::sioc::` and don't work inside this crate,
-    // so test event types are defined with a declarative macro instead.
-    macro_rules! test_event {
-        ($name:ident, ack = $ack:ty, binary = $binary:ty) => {
-            #[derive(Debug, PartialEq)]
-            struct $name;
-            impl EventType for $name {
-                const NAME: &'static str = "ping";
-                type Ack = $ack;
-                type Binary = $binary;
-            }
-            impl DeserializePayload for $name {
-                fn deserialize_payload<'de, S>(seq: &mut S) -> Result<Self, S::Error>
-                where
-                    S: serde::de::SeqAccess<'de>,
-                {
-                    while let Some(serde::de::IgnoredAny) = seq.next_element()? {}
-                    Ok($name)
-                }
-            }
-            impl SerializePayload for $name {
-                fn serialize_payload<S>(&self, _seq: &mut S) -> Result<(), S::Error>
-                where
-                    S: serde::ser::SerializeSeq,
-                {
-                    Ok(())
-                }
-            }
-        };
+impl<E: EventType + DeserializePayload> TryFrom<DynEvent> for Event<E> {
+    type Error = EventError;
+
+    fn try_from(event: DynEvent) -> Result<Self, EventError> {
+        Self::from_event(event)
     }
+}
 
-    test_event!(Ping, ack = NoAck, binary = NoBinary);
-    test_event!(PingWithAck, ack = HasAck<()>, binary = NoBinary);
-    test_event!(PingWithBinary, ack = NoAck, binary = HasBinary);
-    test_event!(PingWithAckAndBinary, ack = HasAck<()>, binary = HasBinary);
+/// Builds a router variant from its parsed arguments. The `EventRouter`
+/// derive uses it, so a variant may hold an [`Event`] or a custom type.
+pub trait EventHandler: Sized {
+    /// The event type the variant receives.
+    type Payload: EventType;
 
-    fn ping_event(id: Option<u64>, attachments: Option<Vec<Bytes>>) -> DynEvent {
-        DynEvent {
-            payload: bss(r#"["ping"]"#),
-            id,
-            attachments,
-        }
+    /// Checks the ack id and attachments and builds `Self`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if they do not match the payload's policies.
+    fn handle(
+        payload: Self::Payload,
+        id: Option<DynAckId>,
+        attachments: Option<Vec<Bytes>>,
+    ) -> Result<Self, EventError>;
+
+    /// Deserializes the payload of `event` and builds `Self`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the payload fails to deserialize or does not
+    /// match the policies.
+    fn from_event(event: DynEvent) -> Result<Self, EventError>
+    where
+        Self::Payload: DeserializePayload,
+    {
+        let payload = event_from_json(&event.payload)?;
+        Self::handle(payload, event.id, event.attachments)
     }
+}
 
-    #[test]
-    fn try_from_with_ack_and_binary_succeeds() {
-        let att = vec![Bytes::from_static(b"\xFF")];
-        let ev: Event<PingWithAckAndBinary> = DynEvent {
-            payload: bss(r#"["ping"]"#),
-            id: Some(1),
-            attachments: Some(att),
-        }
-        .try_into()
-        .unwrap();
-        assert_eq!(ev.id.get(), 1);
-    }
+impl<E: EventType> EventHandler for Event<E> {
+    type Payload = E;
 
-    #[test]
-    fn try_from_basic_event_succeeds() {
-        let ev: Event<Ping> = ping_event(None, None).try_into().unwrap();
-        assert_eq!(ev.payload, Ping);
-    }
-
-    #[test]
-    fn try_from_wrong_name_fails() {
-        let dyn_ev = DynEvent {
-            payload: bss(r#"["pong"]"#),
-            id: None,
-            attachments: None,
-        };
-        assert!(matches!(
-            Event::<Ping>::try_from(dyn_ev),
-            Err(EventError::Payload(_))
-        ));
-    }
-
-    #[test]
-    fn try_from_unexpected_ack_id_fails() {
-        assert!(matches!(
-            Event::<Ping>::try_from(ping_event(Some(1), None)),
-            Err(EventError::AckId(AckIdError::Unexpected))
-        ));
-    }
-
-    #[test]
-    fn try_from_missing_ack_id_fails() {
-        assert!(matches!(
-            Event::<PingWithAck>::try_from(ping_event(None, None)),
-            Err(EventError::AckId(AckIdError::Missing))
-        ));
-    }
-
-    #[test]
-    fn try_from_with_ack_id_succeeds() {
-        let ev: Event<PingWithAck> = ping_event(Some(5), None).try_into().unwrap();
-        assert_eq!(ev.id.get(), 5);
-    }
-
-    #[test]
-    fn try_from_unexpected_attachments_fails() {
-        assert!(matches!(
-            Event::<Ping>::try_from(ping_event(None, Some(vec![Bytes::from_static(b"x")]))),
-            Err(EventError::Attachments(AttachmentsError::Unexpected))
-        ));
-    }
-
-    #[test]
-    fn try_from_missing_attachments_fails() {
-        assert!(matches!(
-            Event::<PingWithBinary>::try_from(ping_event(None, None)),
-            Err(EventError::Attachments(AttachmentsError::Missing))
-        ));
-    }
-
-    #[test]
-    fn try_from_with_attachments_succeeds() {
-        let att = vec![Bytes::from_static(b"\xFF")];
-        let ev: Event<PingWithBinary> = ping_event(None, Some(att)).try_into().unwrap();
-        assert_eq!(ev.attachments.len(), 1);
-    }
-
-    #[test]
-    fn event_handler_handle_succeeds() {
-        let ev = Event::<Ping>::handle(Ping, None, None).unwrap();
-        assert_eq!(ev.payload, Ping);
-    }
-
-    #[test]
-    fn event_handler_handle_bad_ack_fails() {
-        Event::<Ping>::handle(Ping, Some(1), None).unwrap_err();
-    }
-
-    #[test]
-    fn emit_no_ack_no_binary_prepare() {
-        let (directive, ()) = Ping.prepare().unwrap();
-        let Directive::Event {
+    fn handle(
+        payload: E,
+        id: Option<DynAckId>,
+        attachments: Option<Vec<Bytes>>,
+    ) -> Result<Self, EventError> {
+        Ok(Self {
             payload,
-            tx,
-            attachments,
-        } = directive
-        else {
-            panic!("expected Event directive");
-        };
-        assert_eq!(&payload[..], r#"["ping"]"#);
-        assert!(tx.is_none());
-        assert!(attachments.is_none());
+            id: E::Ack::parse(id)?,
+            attachments: E::Binary::parse(attachments)?,
+        })
     }
+}
 
-    #[test]
-    fn emit_has_ack_no_binary_prepare() {
-        let (directive, _handle) = PingWithAck.prepare().unwrap();
-        let Directive::Event {
-            payload,
-            tx,
-            attachments,
-        } = directive
-        else {
-            panic!("expected Event directive");
-        };
-        assert_eq!(&payload[..], r#"["ping"]"#);
-        assert!(tx.is_some());
-        assert!(attachments.is_none());
-    }
-
-    #[test]
-    fn emit_no_ack_has_binary_prepare() {
-        let closure = |builder: &mut AttachmentsBuilder| {
-            let _p = builder.attach(Bytes::from_static(b"\xFF"));
-            PingWithBinary
-        };
-        let (directive, ()) = closure.prepare().unwrap();
-        let Directive::Event {
-            payload,
-            tx,
-            attachments,
-        } = directive
-        else {
-            panic!("expected Event directive");
-        };
-        assert_eq!(&payload[..], r#"["ping"]"#);
-        assert!(tx.is_none());
-        let att = attachments.expect("expected attachments");
-        assert_eq!(att.len(), 1);
-    }
-
-    #[test]
-    fn debug_no_ack_no_binary() {
-        let ev: Event<Ping> = ping_event(None, None).try_into().unwrap();
-        let s = format!("{ev:?}");
-        assert!(s.contains("payload"));
-    }
-
-    #[test]
-    fn debug_has_ack_no_binary() {
-        let ev: Event<PingWithAck> = ping_event(Some(3), None).try_into().unwrap();
-        let s = format!("{ev:?}");
-        assert!(s.contains("id"));
-    }
-
-    #[test]
-    fn debug_no_ack_has_binary() {
-        let att = vec![Bytes::from_static(b"\xFF")];
-        let ev: Event<PingWithBinary> = ping_event(None, Some(att)).try_into().unwrap();
-        let s = format!("{ev:?}");
-        assert!(s.contains("count"));
-    }
-
-    #[test]
-    fn emit_has_ack_has_binary_prepare() {
-        let closure = |builder: &mut AttachmentsBuilder| {
-            let _p = builder.attach(Bytes::from_static(b"\xFF"));
-            PingWithAckAndBinary
-        };
-        let (directive, _handle) = closure.prepare().unwrap();
-        let Directive::Event {
-            payload,
-            tx,
-            attachments,
-        } = directive
-        else {
-            panic!("expected Event directive");
-        };
-        assert_eq!(&payload[..], r#"["ping"]"#);
-        assert!(tx.is_some());
-        let att = attachments.expect("expected attachments");
-        assert_eq!(att.len(), 1);
-    }
+/// An enum of events that `#[derive(EventRouter)]` dispatches by name. Each
+/// variant holds one [`EventHandler`], such as an [`Event`].
+///
+/// See [Typed events and acks](../index.html#typed-events-and-acks).
+pub trait EventRouter: TryFrom<DynEvent, Error = EventError> {
+    /// The event name of the variant.
+    fn name(&self) -> &'static str;
 }

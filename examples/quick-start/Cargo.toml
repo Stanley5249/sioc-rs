@@ -1,16 +1,22 @@
 [package]
-rust-version.workspace = true
 name = "quick-start"
 version = "0.1.0"
-edition = "2024"
-license = "MIT OR Apache-2.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
 
 [dependencies]
 bytes.workspace = true
-miette = { workspace = true, features = ["fancy"] }
-serde.workspace = true
 sioc.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 url.workspace = true
+
+[[example]]
+name = "quick_start"
+path = "client.rs"
+
+[lints]
+workspace = true

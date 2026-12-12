@@ -1,349 +1,266 @@
-//! Payload serialization and deserialization traits and helpers.
+//! JSON arrays of payload fields, which events and acks use on the wire.
 
-use crate::ack::AckType;
-use crate::error::PayloadError;
-use crate::event::EventType;
-use serde::ser::SerializeSeq;
+use std::fmt;
 use std::marker::PhantomData;
 
-/// Serializes `payload` to JSON, returning the encoded string.
-///
-/// # Errors
-///
-/// Returns an error if serialization fails.
-pub fn to_json<T>(payload: &T) -> Result<String, PayloadError>
-where
-    T: serde::Serialize,
-{
-    let mut buffer = String::new();
+use serde::de::{self, DeserializeSeed, SeqAccess, Visitor};
+use serde::ser::{SerializeSeq, Serializer};
 
-    // SAFETY: serde_json always produces valid UTF-8.
-    let mut ser = serde_json::Serializer::new(unsafe { buffer.as_mut_vec() });
+use crate::error::PayloadError;
+use crate::marker::{AckType, EventType};
 
-    match serde_path_to_error::serialize(payload, &mut ser) {
-        Ok(()) => Ok(buffer),
-        Err(e) => Err(PayloadError::new::<T>(e)),
-    }
-}
-
-/// Deserializes a JSON string slice into `T`.
-///
-/// # Errors
-///
-/// Returns an error if deserialization fails.
-pub fn from_json<'de, T>(payload: &'de str) -> Result<T, PayloadError>
-where
-    T: serde::Deserialize<'de>,
-{
-    let mut de = serde_json::Deserializer::from_str(payload);
-    match serde_path_to_error::deserialize(&mut de) {
-        Ok(payload) => Ok(payload),
-        Err(e) => Err(PayloadError::new::<T>(e)),
-    }
-}
-
-/// Serializes an [`EventType`] + [`SerializePayload`] value into its wire-format string representation.
-///
-/// # Errors
-///
-/// Returns an error if serialization fails.
-pub fn event_to_json<E>(event: &E) -> Result<String, PayloadError>
-where
-    E: EventType + SerializePayload,
-{
-    to_json(&EventPayload(event))
-}
-
-/// Deserializes a wire-format string into a typed [`EventType`] + [`DeserializePayload`] value.
-///
-/// # Errors
-///
-/// Returns an error if deserialization fails.
-pub fn event_from_json<E>(payload: &str) -> Result<E, PayloadError>
-where
-    E: EventType + DeserializePayload,
-{
-    let EventPayload(event) = from_json(payload)?;
-    Ok(event)
-}
-
-/// Serializes an [`AckType`] + [`SerializePayload`] value into its wire-format string representation.
-///
-/// # Errors
-///
-/// Returns an error if serialization fails.
-pub fn ack_to_json<A>(payload: &A) -> Result<String, PayloadError>
-where
-    A: AckType + SerializePayload,
-{
-    to_json(&AckPayload(payload))
-}
-
-/// Deserializes a wire-format string into a typed [`AckType`] + [`DeserializePayload`] value.
-///
-/// # Errors
-///
-/// Returns an error if deserialization fails.
-pub fn ack_from_json<A>(payload: &str) -> Result<A, PayloadError>
-where
-    A: AckType + DeserializePayload,
-{
-    let AckPayload(ack) = from_json(payload)?;
-    Ok(ack)
-}
-
-/// Serializes a struct's fields as sequential elements of a JSON array.
+/// Serializes a struct's fields as consecutive array elements. Derive it with
+/// `#[derive(SerializePayload)]`.
 pub trait SerializePayload {
-    /// Appends each field to `seq` in declaration order.
+    /// Appends each field to `seq` in order.
     ///
     /// # Errors
     ///
-    /// Returns an error if the underlying serializer fails.
-    fn serialize_payload<S>(&self, seq: &mut S) -> std::result::Result<(), S::Error>
-    where
-        S: serde::ser::SerializeSeq;
+    /// Returns an error if a field fails to serialize.
+    fn serialize_payload<S: SerializeSeq>(&self, seq: &mut S) -> Result<(), S::Error>;
 }
 
-/// Deserializes a struct's fields from sequential elements of a JSON array.
+/// Deserializes a struct's fields from consecutive array elements. Derive it
+/// with `#[derive(DeserializePayload)]`.
 pub trait DeserializePayload: Sized {
-    /// Reads each field from `seq` in declaration order.
+    /// Reads each field from `seq` in order.
     ///
     /// # Errors
     ///
-    /// Returns an error if the sequence is malformed or a field fails to deserialize.
-    fn deserialize_payload<'de, S>(seq: &mut S) -> std::result::Result<Self, S::Error>
-    where
-        S: serde::de::SeqAccess<'de>;
+    /// Returns an error if the sequence is short or a field fails to
+    /// deserialize.
+    fn deserialize_payload<'de, S: SeqAccess<'de>>(seq: &mut S) -> Result<Self, S::Error>;
 }
 
 impl SerializePayload for () {
-    fn serialize_payload<S>(&self, _: &mut S) -> std::result::Result<(), S::Error>
-    where
-        S: serde::ser::SerializeSeq,
-    {
+    fn serialize_payload<S: SerializeSeq>(&self, _: &mut S) -> Result<(), S::Error> {
         Ok(())
     }
 }
 
 impl DeserializePayload for () {
-    fn deserialize_payload<'de, S>(seq: &mut S) -> std::result::Result<Self, S::Error>
-    where
-        S: serde::de::SeqAccess<'de>,
-    {
-        while let Some(serde::de::IgnoredAny) = seq.next_element()? {}
+    fn deserialize_payload<'de, S: SeqAccess<'de>>(seq: &mut S) -> Result<(), S::Error> {
+        while seq.next_element::<de::IgnoredAny>()?.is_some() {}
         Ok(())
     }
 }
 
-struct EventPayload<T>(pub T);
-
-impl<E> serde::Serialize for EventPayload<&E>
-where
-    E: EventType + SerializePayload,
-{
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        let mut seq = serializer.serialize_seq(None)?;
-        seq.serialize_element(E::NAME)?;
-        self.0.serialize_payload(&mut seq)?;
-        seq.end()
-    }
+/// Encodes an event as `[name, ...fields]`.
+///
+/// # Errors
+///
+/// Returns an error if a field fails to serialize.
+pub fn event_to_json<E: EventType + SerializePayload>(event: &E) -> Result<String, PayloadError> {
+    to_json(&Array(Some(E::NAME), event))
 }
 
-impl<'de, E> serde::Deserialize<'de> for EventPayload<E>
-where
-    E: EventType + DeserializePayload,
-{
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        deserializer.deserialize_seq(EventVisitor(PhantomData))
-    }
+/// Decodes an event from `[name, ...fields]` and checks the name.
+///
+/// # Errors
+///
+/// Returns an error if the name differs or a field fails to deserialize.
+pub fn event_from_json<E: EventType + DeserializePayload>(json: &str) -> Result<E, PayloadError> {
+    from_json_seed(json, Fields(Some(E::NAME), PhantomData))
 }
 
-struct EventVisitor<E>(PhantomData<E>);
+/// Encodes an ack as `[...fields]`.
+///
+/// # Errors
+///
+/// Returns an error if a field fails to serialize.
+pub fn ack_to_json<A: AckType + SerializePayload>(ack: &A) -> Result<String, PayloadError> {
+    to_json(&Array(None, ack))
+}
 
-impl<'de, E> serde::de::Visitor<'de> for EventVisitor<EventPayload<E>>
-where
-    E: EventType + DeserializePayload,
-{
-    type Value = EventPayload<E>;
+/// Decodes an ack from `[...fields]`.
+///
+/// # Errors
+///
+/// Returns an error if a field fails to deserialize.
+pub fn ack_from_json<A: AckType + DeserializePayload>(json: &str) -> Result<A, PayloadError> {
+    from_json_seed(json, Fields(None, PhantomData))
+}
 
-    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-        formatter.write_str("a Socket.IO event payload")
-    }
+/// Reads the name of an event, which an `EventRouter` dispatches on.
+///
+/// # Errors
+///
+/// Returns an error if the payload is not an array that starts with a
+/// string.
+pub fn event_name(json: &str) -> Result<String, PayloadError> {
+    struct First;
 
-    fn visit_seq<V>(self, mut seq: V) -> std::result::Result<Self::Value, V::Error>
-    where
-        V: serde::de::SeqAccess<'de>,
-    {
-        let name: &'de str = seq
-            .next_element()?
-            .ok_or_else(|| serde::de::Error::invalid_length(0, &E::NAME))?;
+    impl<'de> Visitor<'de> for First {
+        type Value = String;
 
-        if name != E::NAME {
-            return Err(serde::de::Error::invalid_value(
-                serde::de::Unexpected::Str(name),
-                &E::NAME,
-            ));
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an event array")
         }
 
-        E::deserialize_payload(&mut seq).map(EventPayload)
+        fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<String, S::Error> {
+            let name = seq
+                .next_element()?
+                .ok_or_else(|| de::Error::invalid_length(0, &"an event name"))?;
+            while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+            Ok(name)
+        }
     }
+
+    impl<'de> DeserializeSeed<'de> for First {
+        type Value = String;
+
+        fn deserialize<D: de::Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<String, D::Error> {
+            deserializer.deserialize_seq(self)
+        }
+    }
+
+    from_json_seed(json, First)
 }
 
-struct AckPayload<T>(pub T);
+pub(crate) fn to_json<T: serde::Serialize>(value: &T) -> Result<String, PayloadError> {
+    let mut buffer = Vec::new();
+    let mut serializer = serde_json::Serializer::new(&mut buffer);
+    serde_path_to_error::serialize(value, &mut serializer).map_err(PayloadError::new::<T>)?;
+    // SAFETY: serde_json writes UTF-8.
+    Ok(unsafe { String::from_utf8_unchecked(buffer) })
+}
 
-impl<A> serde::Serialize for AckPayload<&A>
-where
-    A: AckType + SerializePayload,
-{
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
+fn from_json_seed<'de, S: DeserializeSeed<'de>>(
+    json: &'de str,
+    seed: S,
+) -> Result<S::Value, PayloadError> {
+    let mut deserializer = serde_json::Deserializer::from_str(json);
+    let mut track = serde_path_to_error::Track::new();
+    let tracked = serde_path_to_error::Deserializer::new(&mut deserializer, &mut track);
+    seed.deserialize(tracked)
+        .and_then(|value| deserializer.end().map(|()| value))
+        .map_err(|error| {
+            let error = serde_path_to_error::Error::new(track.path(), error);
+            PayloadError::new::<S::Value>(error)
+        })
+}
+
+/// A payload as a JSON array, after an event name if any.
+struct Array<'a, T>(Option<&'static str>, &'a T);
+
+impl<T: SerializePayload> serde::Serialize for Array<'_, T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut seq = serializer.serialize_seq(None)?;
-        self.0.serialize_payload(&mut seq)?;
+        if let Some(name) = self.0 {
+            seq.serialize_element(name)?;
+        }
+        self.1.serialize_payload(&mut seq)?;
         seq.end()
     }
 }
 
-impl<'de, A> serde::Deserialize<'de> for AckPayload<A>
-where
-    A: AckType + DeserializePayload,
-{
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        deserializer.deserialize_seq(AckVisitor(PhantomData))
+/// Reads [`Array`] back and checks the event name in place, so a name with
+/// JSON escapes works without an allocation.
+struct Fields<T>(Option<&'static str>, PhantomData<T>);
+
+impl<'de, T: DeserializePayload> DeserializeSeed<'de> for Fields<T> {
+    type Value = T;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
+        deserializer.deserialize_seq(self)
     }
 }
 
-struct AckVisitor<T>(PhantomData<T>);
+impl<'de, T: DeserializePayload> Visitor<'de> for Fields<T> {
+    type Value = T;
 
-impl<'de, A> serde::de::Visitor<'de> for AckVisitor<A>
-where
-    A: AckType + DeserializePayload,
-{
-    type Value = AckPayload<A>;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-        formatter.write_str("a Socket.IO ack payload")
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a Socket.IO payload array")
     }
 
-    fn visit_seq<V>(self, mut seq: V) -> std::result::Result<Self::Value, V::Error>
-    where
-        V: serde::de::SeqAccess<'de>,
-    {
-        A::deserialize_payload(&mut seq).map(AckPayload)
+    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<T, S::Error> {
+        if let Some(name) = self.0 {
+            seq.next_element_seed(Name(name))?
+                .ok_or_else(|| de::Error::invalid_length(0, &name))?;
+        }
+        T::deserialize_payload(&mut seq)
+    }
+}
+
+struct Name(&'static str);
+
+impl<'de> DeserializeSeed<'de> for Name {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for Name {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the event name {:?}", self.0)
+    }
+
+    fn visit_str<E: de::Error>(self, name: &str) -> Result<(), E> {
+        if name == self.0 {
+            Ok(())
+        } else {
+            Err(E::invalid_value(de::Unexpected::Str(name), &self.0))
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::marker::NoBinary;
+    use crate::marker::{NoAck, NoBinary};
 
-    struct TestEvent;
+    struct Ping;
 
-    impl EventType for TestEvent {
-        const NAME: &'static str = "test";
-        type Ack = crate::marker::NoAck;
+    impl EventType for Ping {
+        const NAME: &'static str = "ping";
+        type Ack = NoAck;
         type Binary = NoBinary;
     }
 
-    impl DeserializePayload for TestEvent {
-        fn deserialize_payload<'de, S>(seq: &mut S) -> Result<Self, S::Error>
-        where
-            S: serde::de::SeqAccess<'de>,
-        {
-            while let Some(serde::de::IgnoredAny) = seq.next_element()? {}
-            Ok(TestEvent)
+    impl DeserializePayload for Ping {
+        fn deserialize_payload<'de, S: SeqAccess<'de>>(seq: &mut S) -> Result<Self, S::Error> {
+            <()>::deserialize_payload(seq).map(|()| Ping)
         }
     }
 
-    impl SerializePayload for TestEvent {
-        fn serialize_payload<S>(&self, _seq: &mut S) -> Result<(), S::Error>
-        where
-            S: serde::ser::SerializeSeq,
-        {
+    impl SerializePayload for Ping {
+        fn serialize_payload<S: SerializeSeq>(&self, _: &mut S) -> Result<(), S::Error> {
             Ok(())
         }
     }
 
-    struct TestAck;
-
-    impl AckType for TestAck {
-        type Binary = NoBinary;
-    }
-
-    impl DeserializePayload for TestAck {
-        fn deserialize_payload<'de, S>(seq: &mut S) -> Result<Self, S::Error>
-        where
-            S: serde::de::SeqAccess<'de>,
-        {
-            while let Some(serde::de::IgnoredAny) = seq.next_element()? {}
-            Ok(TestAck)
+    #[test]
+    fn events_check_the_name_and_the_whole_input() {
+        assert_eq!(event_to_json(&Ping).unwrap(), r#"["ping"]"#);
+        event_from_json::<Ping>(r#"["ping", 1]"#).unwrap();
+        for json in [r#"["pong"]"#, "[]", "42", r#"["ping"] []"#] {
+            assert!(event_from_json::<Ping>(json).is_err(), "{json}");
         }
     }
 
     #[test]
-    fn serializes_to_json() {
-        assert_eq!(to_json(&42u32).unwrap(), "42");
-    }
-
-    #[test]
-    fn deserializes_from_json() {
-        let value: u32 = from_json("42").unwrap();
-        assert_eq!(value, 42u32);
-    }
-
-    #[test]
-    fn from_json_invalid_fails() {
-        from_json::<u32>("not_a_number").unwrap_err();
-    }
-
-    #[test]
-    fn event_to_json_roundtrip() {
-        assert_eq!(event_to_json(&TestEvent).unwrap(), r#"["test"]"#);
-    }
-
-    #[test]
-    fn event_from_json_non_array_fails() {
-        assert!(event_from_json::<TestEvent>("42").is_err());
-    }
-
-    #[test]
-    fn ack_to_json_roundtrip() {
+    fn acks_are_bare_arrays() {
         assert_eq!(ack_to_json(&()).unwrap(), "[]");
+        ack_from_json::<()>("[1, 2]").unwrap();
+        assert!(ack_from_json::<()>("42").is_err());
     }
 
     #[test]
-    fn ack_from_json_non_array_fails() {
-        assert!(ack_from_json::<TestAck>("42").is_err());
-    }
-
-    #[test]
-    fn event_from_json_roundtrip() {
-        event_from_json::<TestEvent>(r#"["test"]"#).unwrap();
-    }
-
-    #[test]
-    fn event_from_json_wrong_name_fails() {
-        assert!(event_from_json::<TestEvent>(r#"["other"]"#).is_err());
-    }
-
-    #[test]
-    fn event_from_json_empty_array_fails() {
-        assert!(event_from_json::<TestEvent>("[]").is_err());
-    }
-
-    #[test]
-    fn deserialize_unit_ignores_extra_elements() {
-        assert_eq!(ack_from_json::<()>("[1,2,3]").unwrap(), ());
+    fn errors_name_the_type_and_the_path() {
+        let error = to_json(&std::collections::BTreeMap::from([(vec![1u8], 0)]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("BTreeMap") && error.contains("key must be a string"));
+        let error = from_json_seed(r#"[1,"x"]"#, PhantomData::<Vec<u32>>)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("[1]"), "{error}");
     }
 }

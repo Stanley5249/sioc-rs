@@ -1,34 +1,45 @@
-//! Error types for the `sioc` crate.
+//! Error types. Each fallible call returns its own type, and [`enum@Error`]
+//! gathers them for applications that want one.
 //!
-//! Each fallible operation returns a specific error type.  [`enum@Error`] is a
-//! top-level convenience wrapper that aggregates all of them via [`From`] impls,
-//! intended for application-level code that wants a single error type.
+//! The client logs connection attempts. After the receiver ends, inspect
+//! [`SocketReceiver::terminal_error`](crate::client::SocketReceiver::terminal_error).
 
-use crate::manager::ManagerAction;
-use crate::packet::{DynAck, Signal};
-use bytes::Bytes;
 use bytestring::ByteString;
-use eioc::engine::EngineAction;
-use miette::Diagnostic;
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinError;
+use tokio::sync::oneshot;
 use tokio::time::error::Elapsed;
+use tokio_tungstenite::tungstenite;
 
-/// JSON serialization or deserialization failure.
-#[derive(Debug, Error, Diagnostic)]
-#[error("payload error for `{type_name}`: {source}")]
-#[diagnostic(code(sioc::payload))]
+/// Shorthand result type defaulting to [`enum@Error`].
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Any error of the public API.
+#[derive(Debug, Error)]
+#[error(transparent)]
+#[non_exhaustive]
+pub enum Error {
+    /// From [`ClientBuilder::open`](crate::client::ClientBuilder::open).
+    Url(#[from] url::ParseError),
+    /// From a [`SocketSender`](crate::client::SocketSender) or
+    /// [`SocketBuilder`](crate::client::SocketBuilder).
+    Socket(#[from] SocketError),
+    /// From converting a [`DynEvent`](crate::packet::DynEvent).
+    Event(#[from] EventError),
+    /// From waiting for an acknowledgement.
+    Ack(#[from] AckError),
+}
+
+/// A payload that failed to serialize or deserialize, with the path to the
+/// failing field.
+#[derive(Debug, Error)]
+#[error("invalid payload for `{type_name}`: {source}")]
 pub struct PayloadError {
     type_name: &'static str,
-    #[source]
     source: serde_path_to_error::Error<serde_json::Error>,
 }
 
 impl PayloadError {
-    /// Creates a `PayloadError` for type `T`.
-    #[must_use]
-    pub fn new<T>(source: serde_path_to_error::Error<serde_json::Error>) -> Self {
+    pub(crate) fn new<T>(source: serde_path_to_error::Error<serde_json::Error>) -> Self {
         Self {
             type_name: std::any::type_name::<T>(),
             source,
@@ -36,299 +47,189 @@ impl PayloadError {
     }
 }
 
-/// Shorthand result type defaulting to the top-level [`enum@Error`].
-pub type Result<T, E = Error> = std::result::Result<T, E>;
-
-/// Top-level error aggregator for the `sioc` public API.
-#[derive(Debug, Error, Diagnostic)]
-#[error(transparent)]
-#[diagnostic(transparent)]
-pub enum Error {
-    /// Error from [`ClientBuilder::open`](crate::client::ClientBuilder::open).
-    Builder(#[from] ClientBuilderError),
-    /// Error from [`Client::join`](crate::client::Client::join).
-    Client(#[from] ClientError),
-    /// Error from a [`SocketSender`](crate::client::SocketSender) operation.
-    Socket(#[from] SocketError),
-    /// Error converting a [`DynEvent`](crate::packet::DynEvent) into a typed event.
-    Event(#[from] EventError),
-    /// Error receiving or parsing an acknowledgement.
-    Ack(#[from] AckError),
-}
-
-/// Error returned by [`ClientBuilder::open`](crate::client::ClientBuilder::open).
-#[derive(Debug, Error, Diagnostic)]
-pub enum ClientBuilderError {
-    /// URL construction failed.
-    #[error("invalid URL")]
-    #[diagnostic(code(sioc::builder::url))]
-    Url(#[from] url::ParseError),
-}
-
-/// Error returned by [`Client::join`](crate::client::Client::join).
-#[derive(Debug, Error, Diagnostic)]
-pub enum ClientError {
-    /// Error propagated from the socket manager.
-    #[error(transparent)]
-    #[diagnostic(transparent)]
-    Manager(#[from] ManagerError),
-
-    /// Background manager task panicked or was cancelled.
-    #[error("failed to join socket manager task")]
-    #[diagnostic(code(sioc::client::join))]
-    Join(#[from] JoinError),
-}
-
-/// Error returned by [`SocketSender`](crate::client::SocketSender) operations.
-#[derive(Debug, Error, Diagnostic)]
+/// An error from opening or using a namespace.
+#[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum SocketError {
-    /// Directive channel to the socket manager is closed.
-    #[error("failed to send directive to socket manager")]
-    #[diagnostic(code(sioc::socket::send))]
-    Send(#[from] mpsc::error::SendError<ManagerAction>),
-
-    /// Event payload serialization failed.
-    #[error("failed to serialize payload")]
-    #[diagnostic(code(sioc::socket::payload))]
-    Payload(#[from] PayloadError),
-}
-
-/// Error converting a [`DynEvent`](crate::packet::DynEvent) into a typed [`Event`](crate::event::Event).
-#[derive(Debug, Error, Diagnostic)]
-pub enum EventError {
-    /// Event payload deserialization failed.
-    #[error("failed to deserialize event payload")]
-    #[diagnostic(code(sioc::event::payload))]
-    Payload(#[from] PayloadError),
-
-    /// Ack ID presence did not match the event type's policy.
-    #[error("invalid ack ID for the event type")]
-    #[diagnostic(code(sioc::event::ack_id))]
-    AckId(#[from] AckIdError),
-
-    /// Attachment presence did not match the event type's policy.
-    #[error("invalid attachments for the event type")]
-    #[diagnostic(code(sioc::event::attachments))]
-    Attachments(#[from] AttachmentsError),
-}
-
-/// Error returned when receiving or parsing a typed acknowledgement.
-#[derive(Debug, Error, Diagnostic)]
-pub enum AckError {
-    /// Server dropped the ack channel before responding.
-    #[error("failed to receive ack")]
-    #[diagnostic(
-        code(sioc::ack::recv),
-        help("the ack sender was dropped before responding; the connection may have been lost")
-    )]
-    Recv(#[from] oneshot::error::RecvError),
-
-    /// Ack payload deserialization failed.
-    #[error("failed to parse ack payload")]
-    #[diagnostic(code(sioc::ack::payload))]
-    Payload(#[from] PayloadError),
-
-    /// Attachment presence did not match the ack type's policy.
-    #[error("invalid attachments for the ack type")]
-    #[diagnostic(code(sioc::ack::attachments))]
-    Attachments(#[from] AttachmentsError),
-
-    /// The deadline elapsed before the server responded.
-    #[error("ack timed out")]
-    #[diagnostic(code(sioc::ack::timeout))]
-    Timeout(#[from] Elapsed),
-}
-
-/// Ack ID presence mismatch between the inbound packet and the event type's policy.
-#[derive(Debug, Error, Diagnostic)]
-pub enum AckIdError {
-    /// Event declares `HasAck` but the server sent no ack ID.
-    #[error("ack ID was missing")]
-    #[diagnostic(
-        code(sioc::ack_id::missing),
-        help(
-            "event type declares `HasAck` but the server sent no ack ID; verify the server's protocol"
-        )
-    )]
-    Missing,
-
-    /// Event declares `NoAck` but the server sent an ack ID.
-    #[error("ack ID was unexpected")]
-    #[diagnostic(
-        code(sioc::ack_id::unexpected),
-        help(
-            "event type declares `NoAck` but the server sent an ack ID; consider using `HasAck<A>`"
-        )
-    )]
-    Unexpected,
-}
-
-/// Attachment presence mismatch between the inbound packet and the type's binary policy.
-#[derive(Debug, Error, Diagnostic)]
-pub enum AttachmentsError {
-    /// Type declares `HasBinary` but no attachments were in the packet.
-    #[error("attachments were missing")]
-    #[diagnostic(
-        code(sioc::attachments::missing),
-        help(
-            "type declares `HasBinary` but no attachments were in the packet; verify the server's protocol"
-        )
-    )]
-    Missing,
-
-    /// Type declares `NoBinary` but the packet contained attachments.
-    #[error("attachments were unexpected")]
-    #[diagnostic(
-        code(sioc::attachments::unexpected),
-        help(
-            "type declares `NoBinary` but the packet contained attachments; consider using `HasBinary`"
-        )
-    )]
-    Unexpected,
-}
-
-/// Errors from decoding a raw Socket.IO packet.
-///
-/// Callers receive this wrapped in [`ManagerError::Packet`].
-#[derive(Debug, Error, Diagnostic)]
-#[allow(missing_docs)]
-pub enum PacketError {
-    /// JSON payload in the packet is malformed.
-    #[error(transparent)]
-    #[diagnostic(code(sioc::parse::json))]
-    Json(#[from] serde_json::Error),
-
-    /// Packet bytes are not valid UTF-8.
-    #[error("invalid UTF-8 in packet")]
-    #[diagnostic(code(sioc::parse::utf8))]
-    Utf8(#[from] std::str::Utf8Error),
-
-    /// No bytes were available to read.
-    #[error("packet is empty")]
-    #[diagnostic(code(sioc::parse::empty_packet))]
-    Empty,
-
-    /// First byte does not map to any known packet type.
-    #[error("unknown packet type {id}")]
-    #[diagnostic(code(sioc::parse::unknown_packet_type))]
-    InvalidId { id: char },
-
-    /// Binary packet header has no attachment count before the `-` separator.
-    #[error("binary packet missing attachment count prefix")]
-    #[diagnostic(code(sioc::parse::missing_attachment_count))]
-    MissingAttachmentCount,
-
-    /// Text event packet carries a non-zero attachment count.
-    #[error("text event packet has unexpected attachment count ({count})")]
-    #[diagnostic(code(sioc::parse::unexpected_attachments))]
-    UnexpectedAttachments { count: usize },
-
-    /// Attachment count prefix is present but not a valid integer.
-    #[error("attachment count is not a valid integer")]
-    #[diagnostic(code(sioc::parse::invalid_attachment_count))]
-    InvalidAttachmentCount(#[source] std::num::ParseIntError),
-
-    /// Non-default namespace is missing the `,` delimiter after the path.
-    #[error("namespace missing trailing `,` delimiter")]
-    #[diagnostic(code(sioc::parse::missing_namespace_delimiter))]
-    MissingNamespaceDelimiter,
-
-    /// Ack packet has no numeric ID field.
-    #[error("ack packet missing numeric ID")]
-    #[diagnostic(code(sioc::parse::missing_ack_id))]
-    MissingAckId,
-
-    /// Ack ID field is present but not a valid integer.
-    #[error("packet ID is not a valid integer")]
-    #[diagnostic(code(sioc::parse::invalid_ack_id))]
-    InvalidAckId(#[source] std::num::ParseIntError),
-}
-
-/// The top-level error type for Socket.IO manager operations.
-#[derive(Debug, Error, Diagnostic)]
-#[allow(missing_docs)]
-pub enum ManagerError {
-    /// Error propagated from the Engine.IO transport layer.
-    #[error(transparent)]
-    #[diagnostic(transparent)]
-    Engine(#[from] eioc::error::Error),
-
-    /// Wraps a [`PacketError`] from packet decoding.
-    #[error(transparent)]
-    #[diagnostic(transparent)]
-    Packet(#[from] PacketError),
-
-    /// Sending an action to the engine layer failed because the channel is closed.
-    #[error("engine action channel closed")]
-    #[diagnostic(
-        code(sioc::manager::send_engine),
-        help("the receiver was dropped; the socket is probably shut down")
-    )]
-    SendEngine(#[from] mpsc::error::SendError<EngineAction>),
-
-    /// Inbound packet delivery to a namespace channel failed.
-    #[error("manager send failed for namespace `{ns}`")]
-    #[diagnostic(
-        code(sioc::manager::send_socket),
-        help("the receiver was dropped; the socket is probably shut down")
-    )]
-    SendSocket {
+    /// The namespace or the client has closed, or the connection that
+    /// delivered the event an ack replies to has ended.
+    #[error("socket closed")]
+    Closed,
+    /// A namespace must start with `/` and contain neither a comma nor
+    /// the Engine.IO polling separator U+001E.
+    #[error("invalid namespace")]
+    InvalidNamespace,
+    /// Live handles already hold this namespace.
+    #[error("namespace `{ns}` is already open")]
+    NamespaceConflict {
+        /// The namespace.
         ns: ByteString,
-        #[source]
-        source: mpsc::error::SendError<Signal>,
     },
+    /// The auth payload is not a JSON object, which the server would answer
+    /// by closing the whole connection.
+    #[error("auth payload is not a JSON object")]
+    Auth,
+    /// A binary packet has a malformed payload or an invalid placeholder.
+    #[error("invalid binary payload or attachment index")]
+    InvalidBinaryPayload,
+    /// A binary packet has no attachments or more than
+    /// [`MAX_ATTACHMENTS`](crate::binary::MAX_ATTACHMENTS).
+    #[error("invalid attachment count: {count}")]
+    AttachmentCount {
+        /// The number of attachments.
+        count: usize,
+    },
+    /// A payload failed to serialize.
+    #[error(transparent)]
+    Payload(#[from] PayloadError),
+}
 
-    /// Server ack arrived but the caller's receiver was already dropped.
-    #[error("ack channel closed for namespace `{ns}`")]
-    #[diagnostic(
-        code(sioc::manager::send_ack),
-        help("the ack receiver was dropped; the namespace may have disconnected")
-    )]
-    SendAck { ns: ByteString, ack: DynAck },
+/// An event that does not match the typed event it converts into.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum EventError {
+    /// The payload failed to deserialize.
+    #[error(transparent)]
+    Payload(#[from] PayloadError),
+    /// No variant of a router takes an event of this name.
+    #[error("unknown event `{0}`")]
+    UnknownEvent(String),
+    /// The type expects an ack, but the server sent no ack id.
+    #[error("ack id is missing")]
+    MissingAckId,
+    /// The type expects no ack, but the server sent an ack id.
+    #[error("ack id is unexpected")]
+    UnexpectedAckId,
+    /// The attachments do not match the type's binary policy.
+    #[error(transparent)]
+    Attachments(#[from] AttachmentsError),
+}
 
-    /// Received a text frame while a binary reassembly was in progress.
-    #[error("unexpected text frame: {0:?}")]
-    #[diagnostic(
-        code(sioc::manager::unexpected_text),
-        help(
-            "the server sent a text frame while binary reassembly was in progress; likely a server protocol bug"
-        )
-    )]
-    UnexpectedText(ByteString),
+/// An error from waiting for an acknowledgement.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum AckError {
+    /// The namespace closed or the connection dropped before the server
+    /// answered.
+    #[error("socket closed before the ack arrived")]
+    Closed(#[from] oneshot::error::RecvError),
+    /// The deadline passed before the server answered.
+    #[error("ack timed out")]
+    Timeout(#[from] Elapsed),
+    /// The payload failed to deserialize.
+    #[error(transparent)]
+    Payload(#[from] PayloadError),
+    /// The attachments do not match the type's binary policy.
+    #[error(transparent)]
+    Attachments(#[from] AttachmentsError),
+}
 
-    /// Received a binary frame with no pending reassembly.
-    #[error("unexpected binary frame: {0:?}")]
-    #[diagnostic(
-        code(sioc::manager::unexpected_binary),
-        help(
-            "the server sent a binary frame while no reassembly was pending; likely a server protocol bug"
-        )
-    )]
-    UnexpectedBinary(Bytes),
+/// Attachments that do not match a type's binary policy.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum AttachmentsError {
+    /// The type expects attachments, but the packet has none.
+    #[error("attachments are missing")]
+    Missing,
+    /// The type expects no attachments, but the packet has some.
+    #[error("attachments are unexpected")]
+    Unexpected,
+    /// A placeholder points past the attachments.
+    #[error("attachment slot {slot} is outside {count} attachments")]
+    InvalidSlot {
+        /// The zero-based slot.
+        slot: usize,
+        /// The number of attachments.
+        count: usize,
+    },
+}
 
-    /// Operation on a namespace that is not open.
-    #[error("unknown namespace `{ns}`")]
-    #[diagnostic(
-        code(sioc::manager::unknown_namespace),
-        help("connect the namespace before sending or receiving on it")
-    )]
-    UnknownNamespace { ns: ByteString },
+/// The last connection failure when retries were disabled or exhausted.
+/// A namespace refusal arrives separately as [`ServerPacket::ConnectError`](crate::packet::ServerPacket::ConnectError).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+#[non_exhaustive]
+pub enum TerminalError {
+    /// HTTP status from polling or the WebSocket handshake.
+    #[error("HTTP status {0}")]
+    HttpStatus(u16),
+    /// The connection could not be established or the transport failed.
+    #[error("transport failure")]
+    Transport,
+    /// The peer sent an invalid packet or frame.
+    #[error("protocol error")]
+    Protocol,
+    /// The Engine.IO handshake exceeded the configured timeout.
+    #[error("handshake timed out")]
+    HandshakeTimeout,
+    /// The server missed its ping deadline.
+    #[error("heartbeat timed out")]
+    HeartbeatTimeout,
+    /// The peer ended the session.
+    #[error("the server closed the session")]
+    PeerClosed,
+}
 
-    /// Ack ID in a server response has no registered handler.
-    #[error("ack for unknown ID {id} in namespace `{ns}`")]
-    #[diagnostic(
-        code(sioc::manager::unknown_ack_id),
-        help(
-            "the server sent an ack for an unregistered ID; the server may be replying to an already-acknowledged event"
-        )
-    )]
-    UnknownAckId { ns: ByteString, id: u64 },
+/// Only static protocol details and sanitized failures reach the manager.
+/// Backend errors can include URLs, headers or fragments of a payload.
+#[derive(Debug, Error)]
+pub(crate) enum ConnectionError {
+    #[error(transparent)]
+    Failure(#[from] TerminalError),
+    #[error("protocol error: {0}")]
+    Protocol(&'static str),
+}
 
-    /// Attempted to open a namespace that is already open.
-    #[error("namespace conflict: `{ns}`")]
-    #[diagnostic(
-        code(sioc::manager::namespace_conflict),
-        help("the namespace is already open; drop the existing handle before reconnecting")
-    )]
-    NamespaceConflict { ns: ByteString },
+impl ConnectionError {
+    pub(crate) fn summary(&self) -> TerminalError {
+        match self {
+            Self::Failure(error) => *error,
+            Self::Protocol(_) => TerminalError::Protocol,
+        }
+    }
+}
+
+impl From<tungstenite::Error> for ConnectionError {
+    fn from(error: tungstenite::Error) -> Self {
+        match error {
+            tungstenite::Error::Http(response) => {
+                TerminalError::HttpStatus(response.status().as_u16())
+            }
+            tungstenite::Error::Protocol(_) | tungstenite::Error::Utf8(_) => {
+                TerminalError::Protocol
+            }
+            _ => TerminalError::Transport,
+        }
+        .into()
+    }
+}
+
+impl From<reqwest::Error> for ConnectionError {
+    fn from(error: reqwest::Error) -> Self {
+        error
+            .status()
+            .map_or(TerminalError::Transport, |status| {
+                TerminalError::HttpStatus(status.as_u16())
+            })
+            .into()
+    }
+}
+
+impl From<serde_json::Error> for ConnectionError {
+    fn from(_: serde_json::Error) -> Self {
+        Self::Protocol("invalid packet JSON")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ConnectionError;
+
+    #[test]
+    fn connection_errors_discard_backend_data_before_logging() {
+        let json = serde_json::from_str::<u32>(r#""secret""#).unwrap_err();
+        let ws = tokio_tungstenite::tungstenite::Error::Io(std::io::Error::other("secret"));
+        for error in [ConnectionError::from(json), ConnectionError::from(ws)] {
+            assert!(!format!("{error} {error:?}").contains("secret"));
+        }
+    }
 }

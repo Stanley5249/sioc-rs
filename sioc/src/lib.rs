@@ -1,34 +1,46 @@
 #![doc = include_str!("../README.md")]
-#![warn(missing_docs)]
-#![warn(clippy::pedantic)]
-#![warn(clippy::assertions_on_result_states)]
 
 pub mod ack;
 pub mod binary;
 pub mod client;
 pub mod error;
 pub mod event;
-pub mod manager;
 pub mod marker;
 pub mod packet;
 pub mod payload;
 
-/// Convenience re-exports for common usage.
+mod engine;
+mod manager;
+mod parser;
+
+/// The Socket.IO protocol revision this crate speaks, over Engine.IO
+/// revision 4.
+pub const SOCKET_IO_VERSION: &str = "5";
+
+/// Paths for the derive macros, so their output needs no `serde`
+/// dependency in the user's crate.
+#[doc(hidden)]
+pub mod __private {
+    pub use serde;
+}
+
+/// The common imports.
 pub mod prelude {
-    pub use crate::ack::{Ack, AckHandle, AckType};
-    pub use crate::binary::{AttachmentsBuilder, Placeholder};
+    pub use sioc_macros::{AckType, DeserializePayload, EventRouter, EventType, SerializePayload};
+
+    pub use crate::ack::{Ack, AckHandle, Acknowledge};
+    pub use crate::binary::{AttachmentsBuilder, MAX_ATTACHMENTS, Placeholder};
     pub use crate::client::{
-        Acknowledge, ChannelConfig, Client, ClientBuilder, Emit, SocketReceiver, SocketSender,
+        ChannelConfig, Client, ClientBuilder, ReconnectionConfig, SocketBuilder, SocketReceiver,
+        SocketSender, Transport, WebSocketConnector, WebSocketStream,
     };
-    pub use crate::event::{Event, EventHandler, EventRouter, EventType};
-    pub use crate::marker::{AckId, AckMarker, BinaryMarker, HasAck, HasBinary, NoAck, NoBinary};
-    pub use crate::packet::{Connect, ConnectError, DynAck, DynEvent, Ns, Signal};
+    pub use crate::event::{Emit, Event, EventHandler, EventRouter};
+    pub use crate::marker::{
+        AckId, AckMarker, AckType, BinaryMarker, EventType, HasAck, HasBinary, NoAck, NoBinary,
+    };
+    pub use crate::packet::{Connect, ConnectError, DynAck, DynAckId, DynEvent, ServerPacket};
     pub use crate::payload::{
         DeserializePayload, SerializePayload, ack_from_json, ack_to_json, event_from_json,
         event_to_json,
     };
-
-    pub use eioc::prelude::{TransportStrategy, WebSocketConnector, WebSocketStream};
-
-    pub use sioc_macros::{AckType, DeserializePayload, EventRouter, EventType, SerializePayload};
 }
