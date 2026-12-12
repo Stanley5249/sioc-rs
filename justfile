@@ -20,7 +20,7 @@ mod examples
 
 # rustfmt.toml uses nightly-only options, so formatting pins one nightly.
 # Keep the CI and Zed toolchain pins in sync with this value.
-rustfmt_toolchain := "nightly-2026-07-20"
+rustfmt_toolchain := "nightly-2026-12-10"
 
 # Set up the pinned nightly formatter for basic Rust development.
 [group("installation")]

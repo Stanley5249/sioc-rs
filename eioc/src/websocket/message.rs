@@ -12,7 +12,8 @@ use crate::packet::{Frame, Packet};
 /// Converts a WebSocket text frame from the server into a [`ByteString`]
 /// without copying.
 pub fn bytestring_from_utf8_bytes(utf8: Utf8Bytes) -> ByteString {
-    // SAFETY: `tungstenite::Utf8Bytes` guarantees the inner `Bytes` is valid UTF-8.
+    // SAFETY: `tungstenite::Utf8Bytes` guarantees the inner `Bytes` is valid
+    // UTF-8.
     unsafe { ByteString::from_bytes_unchecked(utf8.into()) }
 }
 

@@ -71,7 +71,7 @@
         },
         // rustfmt.toml requires nightly; keep this pin in sync with justfile.
         "rustfmt": {
-          "overrideCommand": ["rustfmt", "+nightly-2026-07-20", "--edition", "2024"]
+          "overrideCommand": ["rustfmt", "+nightly-2026-12-10", "--edition", "2024"]
         }
       }
     }

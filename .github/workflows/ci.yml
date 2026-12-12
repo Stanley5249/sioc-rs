@@ -33,7 +33,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: just, cargo-deny
-      - run: rustup toolchain install nightly-2026-07-20 --profile minimal --component rustfmt
+      - run: rustup toolchain install nightly-2026-12-10 --profile minimal --component rustfmt
       - run: bun install --frozen-lockfile
       - run: uv sync --locked
       # just runs independent checks together and reports their timing.
