@@ -23,12 +23,17 @@ interface ServerToClient {
   blob: (data: Buffer) => void;
   gone: () => void;
   question: (n: number, ack: (answer: number) => void) => void;
+  upgraded: () => void;
 }
+
+// `--upgrades` lets polling sessions upgrade to WebSocket and reports the
+// WebSocket transport to each socket with an `upgraded` event.
+const upgrades = process.argv.includes("--upgrades");
 
 const app = createServer();
 const sio = new Server<ClientToServer, ServerToClient>(app, {
   maxHttpBufferSize: 256,
-  allowUpgrades: false,
+  allowUpgrades: upgrades,
 });
 
 sio.of("/denied").use((_socket, next) => {
@@ -51,6 +56,14 @@ const observers = sio.of("/observe");
 
 sio.on("connection", (socket) => {
   let seen = 0;
+
+  if (upgrades) {
+    if (socket.conn.transport.name === "websocket") {
+      socket.emit("upgraded");
+    } else {
+      socket.conn.once("upgrade", () => socket.emit("upgraded"));
+    }
+  }
 
   socket.on("flood", (count) => {
     for (let seq = 0; seq < count; seq++) {

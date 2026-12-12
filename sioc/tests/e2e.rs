@@ -1,8 +1,14 @@
 //! End-to-end tests against the TypeScript reference server, run through
-//! `just test-e2e`.
+//! `just test-e2e`. They need Bun and the packages from `bun install`.
 //!
 //! Each test starts its own server and runs its scenario over every transport
-//! and channel capacity.
+//! and channel capacity. A failing or hung case names its transport and
+//! capacity. To rerun one test with wire logs:
+//!
+//! ```text
+//! RUST_LOG=sioc=trace cargo nextest run --workspace --run-ignored only \
+//!     --no-capture -E 'binary(e2e) and test(flood_and_count)'
+//! ```
 
 use std::path::Path;
 use std::process::Stdio;
@@ -15,6 +21,9 @@ use tokio::process::{Child, Command};
 use url::Url;
 
 const FLOOD: u32 = 2_000;
+/// Every case takes well under a second, so this only turns a hang into a
+/// failure that names the case.
+const CASE_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, EventType, SerializePayload)]
 struct Flood(u32);
@@ -52,11 +61,14 @@ struct CloseEngine;
 #[derive(Debug, EventType, SerializePayload)]
 #[sioc(event(ack = "Total"))]
 struct HangUp;
+#[derive(Debug, EventType, DeserializePayload)]
+struct Upgraded;
 #[derive(Debug, EventRouter)]
 enum Received {
     Item(Event<Item>),
     Blob(Event<IncomingBlob>),
     Question(Event<Question>),
+    Upgraded(Event<Upgraded>),
 }
 
 /// Owns a reference server child, which exits once its stdin closes.
@@ -66,10 +78,12 @@ struct Server {
 }
 
 impl Server {
-    async fn start() -> Self {
+    /// Starts the server with `args`, such as `--upgrades`.
+    async fn start(args: &[&str]) -> Self {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let mut child = Command::new("bun")
             .arg("sioc/tests/fixtures/server.ts")
+            .args(args)
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -118,13 +132,36 @@ const ORDINARY: [usize; 1] = [4];
 
 /// Runs `scenario` against its own server over every transport and capacity.
 async fn run(capacities: &[usize], scenario: impl AsyncFn(&Server, TransportStrategy, usize)) {
-    let server = Server::start().await;
+    run_with(&[], capacities, scenario).await;
+}
+
+/// Like [`run`], with `args` for the server.
+async fn run_with(
+    args: &[&str],
+    capacities: &[usize],
+    scenario: impl AsyncFn(&Server, TransportStrategy, usize),
+) {
+    let server = Server::start(args).await;
     for &capacity in capacities {
         for transport in [TransportStrategy::WebSocket, TransportStrategy::Polling] {
-            scenario(&server, transport, capacity).await;
+            let case = format!("{transport:?} transport, capacity {capacity}");
+            let guard = CaseGuard(&case);
+            tokio::time::timeout(CASE_TIMEOUT, scenario(&server, transport, capacity))
+                .await
+                .unwrap_or_else(|_| panic!("{case}: hung for {CASE_TIMEOUT:?}"));
+            std::mem::forget(guard);
         }
     }
     server.stop().await;
+}
+
+/// Names the case whose assertion is unwinding through it.
+struct CaseGuard<'a>(&'a str);
+
+impl Drop for CaseGuard<'_> {
+    fn drop(&mut self) {
+        eprintln!("failed case: {}", self.0);
+    }
 }
 
 async fn connected(client: &Client, ns: &str) -> (SocketSender, SocketReceiver) {
@@ -390,5 +427,30 @@ async fn pending_ack_fails_on_drop() {
         next_connect(&mut rx).await;
         finish(client, tx, rx).await;
     })
+    .await;
+}
+
+/// A polling session upgrades to WebSocket when the server allows it, and
+/// the namespace keeps working over the new transport.
+#[tokio::test]
+#[ignore = "requires bun; run just test-e2e"]
+async fn polling_upgrades_to_websocket() {
+    run_with(
+        &["--upgrades"],
+        &ORDINARY,
+        async |server: &Server, transport, capacity| {
+            let client = server.client(transport, capacity);
+            let (tx, mut rx) = connected(&client, "/").await;
+            let Some(Received::Upgraded(_)) = rx.listen::<Received>().await.unwrap() else {
+                panic!("expected the server to report the WebSocket transport");
+            };
+            tx.emit(Echo(1)).await.unwrap();
+            let Some(Received::Item(event)) = rx.listen::<Received>().await.unwrap() else {
+                panic!("expected the echo over WebSocket");
+            };
+            assert_eq!(event.payload.0, 1);
+            finish(client, tx, rx).await;
+        },
+    )
     .await;
 }
