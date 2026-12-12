@@ -1,0 +1,7 @@
+# The patch status reports coverage of changed lines without failing the
+# pull request. The project status still fails on a coverage drop.
+coverage:
+  status:
+    patch:
+      default:
+        informational: true

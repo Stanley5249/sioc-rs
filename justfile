@@ -1,91 +1,150 @@
+# Unsuffixed recipes cover Rust and the justfiles. The -all variants add
+# Python, TypeScript, Oxfmt-managed files, and the Bun-backed E2E tests.
+# Public recipes take no arguments. Each private helper runs one tool and
+# passes its arguments through, such as `just _nextest -E 'test(ack)'`.
+
 [windows]
 set shell := ["pwsh", "-NoLogo", "-NoProfile", "-Command"]
 
 set default-list
 
-quick_start := "cargo run --locked -p quick-start --example quick_start"
+# Example recipes, such as `just examples::quick-start`.
+mod examples
 
-# Run the local merge gate.
-ci: fmt-check lint lint-py lint-js test smoke doc deny
+# rustfmt.toml uses nightly-only options, so formatting pins one nightly.
+# Keep CI and .zed/settings.json in sync with this value.
+rustfmt_toolchain := "nightly-2026-12-10"
 
-# Format all sources.
-fmt: fmt-rs fmt-py fmt-js
+# Keep rust-version in Cargo.toml and CI in sync with this value.
+msrv := "1.89"
 
-# Format Rust sources and this justfile.
-fmt-rs:
-    cargo fmt --all
-    just --fmt
+# Cargo fails on lint warnings, including clippy and rustdoc, as in CI.
+export CARGO_BUILD_WARNINGS := "deny"
 
-# Format Python test servers.
-fmt-py:
-    uv run --locked ruff format -q
+# Set up the pinned nightly formatter for basic Rust development.
+[group("installation")]
+install: install-rustfmt
 
-# Format JS, TS, JSON, YAML, and Markdown.
-fmt-js:
-    bunx oxfmt
+# Set up Rust formatting and all JavaScript and Python dependencies.
+[group("installation")]
+install-all: install _bun-install _uv-sync
 
-# Check formatting of all sources without rewriting them.
-fmt-check: fmt-check-rs fmt-check-py fmt-check-js
+# Install the minimal nightly toolchain with rustfmt.
+[group("installation")]
+install-rustfmt:
+    rustup toolchain install "{{ rustfmt_toolchain }}" --profile minimal --component rustfmt
 
-# Check Rust and justfile formatting.
-fmt-check-rs:
-    cargo fmt --all --check
-    just --fmt --check
+# Check Rust and justfile formatting, and lint Rust targets.
+[group("checks")]
+[parallel]
+check: (_rustfmt "--check") (_just-fmt "--check") lint
 
-# Check Python formatting.
-fmt-check-py:
-    uv run --locked ruff format --check -q
+# Run format, lint, and type checks for every language.
+[group("checks")]
+[parallel]
+check-all: check (_ruff-format "--check") _ruff _pyrefly (_oxfmt "--check") _oxlint
 
-# Check JS, TS, JSON, YAML, and Markdown formatting.
-fmt-check-js:
-    bunx oxfmt --check
+# Lint libraries, examples, and tests, and sioc without rustls.
+[group("checks")]
+lint: _clippy (_clippy "--all-features") _clippy-sioc (_clippy-sioc "--features native-tls")
 
-# Lint libraries, examples, and tests with warnings denied.
-lint:
-    cargo clippy --locked --workspace --all-targets -- -D warnings
+# Format Rust sources and the justfiles.
+[group("formatting")]
+[parallel]
+fmt: _rustfmt _just-fmt
 
-# Lint and type-check Python test servers.
-lint-py:
-    uv run --locked ruff check -q
-    uv run --locked pyrefly check --summary=none
+# Format Rust, Python, Oxfmt-managed files, and the justfiles.
+[group("formatting")]
+[parallel]
+fmt-all: fmt _ruff-format _oxfmt
 
-# Lint TypeScript test servers with type-aware rules.
-lint-js:
-    bunx oxlint
+# Run Rust unit and integration tests, then documentation examples.
+[group("tests")]
+test: (_nextest "-E 'not kind(bench)'") _doctest
 
-# Run all targets and documentation examples.
-test:
-    cargo test --locked --workspace --all-targets
-    cargo test --locked --workspace --doc
+# Review new ignored tests before adding them, because this enables every one.
+[doc("Run regular and E2E tests in one pass, then documentation examples.")]
+[group("tests")]
+test-all: (_nextest "--run-ignored all") _doctest
 
-# Run every smoke test against a real Socket.IO server.
-smoke: smoke-py smoke-js
+# Run the end-to-end tests against the TypeScript reference server.
+[group("tests")]
+test-e2e: (_nextest "--run-ignored all -E 'test(/^e2e::/) | binary(pipelined_acks)'")
 
-# Run the quick-start client against the python-socketio server.
-smoke-py: _build-quick-start
-    uv run --locked python examples/quick-start/server.py --client "{{ quick_start }}"
+# Build the documentation.
+[group("docs")]
+doc: _rustdoc
 
-# Run the quick-start client against the reference socket.io server.
-smoke-js: _build-quick-start
-    bun examples/quick-start/server.ts --client {{ quick_start }}
+# Run the Rust merge gate, including doctests and documentation.
+[group("ci")]
+ci: check test doc
 
-# Build the client first so the server's startup does not wait on cargo.
-_build-quick-start:
-    cargo build --locked -p quick-start --example quick_start
-
-# Check documentation with warnings denied.
-[env("RUSTDOCFLAGS", "-D warnings")]
-doc:
-    cargo doc --locked --no-deps --workspace --examples
+# Run the full-project merge gate, including Bun-backed E2E tests.
+[group("ci")]
+ci-all: check-all test-all doc
 
 # Check dependency advisories, licenses, bans, and sources.
-deny:
-    cargo deny --locked check
+[group("extra")]
+deny: _deny
 
-# Check the minimum supported compiler; dev targets use stable Rust.
-msrv toolchain="1.88":
-    cargo +{{ toolchain }} check --locked --workspace
+# Check every target with the minimum supported Rust version.
+[group("extra")]
+msrv: _msrv
 
-# Generate an LCOV report; requires cargo-llvm-cov and llvm-tools-preview.
-coverage:
-    cargo llvm-cov --locked --workspace --all-targets --lcov --output-path lcov.info
+# Include Bun E2Es in coverage. Only trybuild runs in uninstrumented child processes.
+[group("extra")]
+coverage: (_llvm-cov "--run-ignored all -E 'not test(misused_derives_point_at_the_mistake)'")
+
+_bun-install *args:
+    bun install --quiet {{ args }}
+
+_uv-sync *args:
+    uv sync --quiet {{ args }}
+
+_rustfmt *args:
+    cargo +{{ rustfmt_toolchain }} fmt --all {{ args }}
+
+_just-fmt *args:
+    just --fmt {{ args }}
+    just --fmt --justfile examples/justfile {{ args }}
+
+_clippy *args:
+    cargo clippy --quiet --workspace --all-targets {{ args }}
+
+_clippy-sioc *args:
+    cargo clippy --quiet -p sioc --all-targets --no-default-features {{ args }}
+
+_nextest *args:
+    cargo nextest run --workspace --all-targets {{ args }}
+
+_doctest *args:
+    cargo test --quiet --workspace --doc {{ args }}
+
+_rustdoc *args:
+    cargo doc --quiet --no-deps --workspace --lib --examples {{ args }}
+
+_deny *args:
+    cargo deny check --hide-inclusion-graph {{ args }}
+
+_msrv *args:
+    cargo +{{ msrv }} check --quiet --workspace --all-targets {{ args }}
+
+_llvm-cov *args:
+    cargo llvm-cov nextest --workspace --all-targets {{ args }}
+
+_ruff *args:
+    uv run ruff check -q {{ args }}
+
+_ruff-format *args:
+    uv run ruff format -q {{ args }}
+
+# pyrefly warnings fail too.
+_pyrefly *args:
+    uv run pyrefly check --summary=none --min-severity warn {{ args }}
+
+# .oxlintrc.json enables type-aware rules and denies warnings.
+_oxlint *args:
+    bun run oxlint {{ args }}
+
+_oxfmt *args:
+    bun run oxfmt {{ args }}
