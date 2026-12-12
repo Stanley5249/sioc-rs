@@ -1,6 +1,6 @@
 # Quick start
 
-A chat client that joins a room, talks to a bot, and shares an image, using every feature of the main README. Use `server.ts` with the reference JavaScript server, which needs [Bun](https://bun.sh/docs/installation), or `server.py` with `python-socketio`, which needs [uv](https://docs.astral.sh/uv/getting-started/installation/). The bot stands in for other room members, so one client still sees broadcasts.
+The [chat client](client.rs) joins a room, talks to a bot and shares an image. Use [`server.ts`](server.ts) with the reference JavaScript server, which needs [Bun](https://bun.sh/docs/installation), or [`server.py`](server.py) with `python-socketio`, which needs [uv](https://docs.astral.sh/uv/getting-started/installation/). The bot stands in for other room members, so one client still sees broadcasts.
 
 From the workspace root, start one server, which listens on `127.0.0.1:3000`:
 
