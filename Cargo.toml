@@ -66,5 +66,8 @@ syn = { version = "3", features = ["full"] }
 # Utilities
 fastrand = "2"
 
+# Testing
+trybuild = "1"
+
 [workspace.metadata.docs.rs]
 all-features = true

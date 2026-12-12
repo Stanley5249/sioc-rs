@@ -37,4 +37,5 @@ url.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full", "test-util"] }
+trybuild.workspace = true
 url.workspace = true
