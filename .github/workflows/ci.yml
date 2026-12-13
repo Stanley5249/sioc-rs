@@ -31,7 +31,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       # Keep the nightly pin in sync with rustfmt_toolchain in the justfile.
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           toolchain: nightly-2026-12-10
           components: rustfmt
@@ -48,7 +48,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           cache-save-if: ${{ env.CACHE_SAVE }}
       - uses: taiki-e/install-action@v2
@@ -99,7 +99,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       # Keep in sync with rust-version in Cargo.toml and msrv in the justfile.
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           toolchain: "1.89"
           cache-save-if: ${{ env.CACHE_SAVE }}
@@ -124,7 +124,7 @@ jobs:
             filter: -E 'not test(misused_derives_point_at_the_mistake)'
     steps:
       - uses: actions/checkout@v7
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           cache-save-if: ${{ env.CACHE_SAVE }}
       - uses: oven-sh/setup-bun@v2
@@ -142,7 +142,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           components: llvm-tools-preview
           cache-save-if: ${{ env.CACHE_SAVE }}
@@ -171,7 +171,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           cache-save-if: false
       - uses: orhun/git-cliff-action@v4
