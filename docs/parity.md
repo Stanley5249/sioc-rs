@@ -59,4 +59,5 @@ Not implemented: WebTransport, `rememberUpgrade`, and `tryAllTransports`.
 | A ping while a pong is unsent | Writes a pong for each ping | Keeps the one unsent pong | The server needs one pong per window |
 | A stalled manager | Never stalls | A manager that takes no message for a whole ping window times the session out | Bounded channels between the layers |
 | Closing a polling session | Sends Close without waiting | Waits for the answer | The request is a future the session owns |
+| Closing after a connection loss | `ws` sends a close frame and waits for the answer | Sends or answers a close frame only if the socket takes it at once | The session ends with the loss, so the manager can reconnect at once |
 | A close that cannot finish | `ws` destroys the socket after 30 seconds | Both transports are aborted after 30 seconds | One bound for both transports |

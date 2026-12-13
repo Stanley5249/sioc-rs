@@ -285,3 +285,22 @@ async fn close_drains_unread_frames_so_the_server_gets_every_packet() {
     );
     close.await.unwrap();
 }
+
+#[tokio::test]
+async fn a_session_that_ends_otherwise_still_sends_a_close_frame() {
+    for close in [Frame::Close(None), Frame::text("1")] {
+        let (engine, mut server) = serve(handshake_packet(60_000, 60_000)).await;
+        server.send(close).await.unwrap();
+        assert!(matches!(engine.unwrap().task.await, Ok(Ok(()))));
+        assert!(matches!(next(&mut server).await, Frame::Close(_)));
+    }
+
+    let (engine, mut server) = serve(handshake_packet(20, 20)).await;
+    assert!(matches!(
+        engine.unwrap().task.await,
+        Ok(Err(ConnectionError::Failure(
+            TerminalError::HeartbeatTimeout
+        )))
+    ));
+    assert!(matches!(next(&mut server).await, Frame::Close(_)));
+}
