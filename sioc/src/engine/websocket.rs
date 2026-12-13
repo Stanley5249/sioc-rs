@@ -106,7 +106,12 @@ pub(super) async fn probe<C: WebSocketConnector>(
 
 /// Runs the session until either direction ends. After a polling upgrade,
 /// sends Upgrade first. When the manager hangs up, sends Close and a close
-/// frame without waiting for the server's, like `WebSocket.close`.
+/// frame, then discards frames until the server answers, like `ws`.
+/// Dropping the socket with unread frames makes the OS reset the connection,
+/// and the server may then lose what was just sent. [`Engine::close`]
+/// bounds the wait.
+///
+/// [`Engine::close`]: super::Engine::close
 pub(super) async fn run(
     mut stream: WebSocketStream,
     upgraded: bool,
@@ -128,6 +133,7 @@ pub(super) async fn run(
         }
         Ok(())
     };
+    // Returns whether the connection is still open after the close frame.
     let write = async {
         while let Some(first) = writer.next().await {
             // Never wait to fill a batch. Flush after a pong or a large
@@ -142,7 +148,7 @@ pub(super) async fn run(
                     let frame = frame(packet);
                     bytes += frame.len();
                     if closed(sink.feed(frame).await)? {
-                        return Ok(());
+                        return Ok(false);
                     }
                 }
                 if pong || bytes >= 64 * 1024 {
@@ -150,18 +156,24 @@ pub(super) async fn run(
                 }
             }
             if closed(sink.flush().await)? {
-                return Ok(());
+                return Ok(false);
             }
         }
-        if !closed(sink.send(frame(Packet::Close)).await)? {
-            closed(sink.close().await)?;
+        if closed(sink.send(frame(Packet::Close)).await)? {
+            return Ok(false);
         }
-        Ok(())
+        Ok::<_, ConnectionError>(!closed(sink.close().await)?)
     };
-    tokio::select! {
-        result = read => result,
-        result = write => result,
+    let open = tokio::select! {
+        result = read => return result,
+        result = write => result?,
+    };
+    if open {
+        while let Some(Ok(frame)) = stream.next().await
+            && !frame.is_close()
+        {}
     }
+    Ok(())
 }
 
 async fn open<C: WebSocketConnector>(

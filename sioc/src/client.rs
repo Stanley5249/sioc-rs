@@ -295,8 +295,9 @@ impl Client {
     }
 
     /// Drops the client and waits until its last namespace closes and its
-    /// connection ends. Dropping the client without this call leaves the
-    /// task running in the background until then.
+    /// connection ends. Ending a connection waits for the server to answer
+    /// the close, up to 30 seconds. Dropping the client without this call
+    /// leaves the task running in the background until then.
     ///
     /// # Panics
     ///

@@ -1,9 +1,9 @@
 //! The engine over a local WebSocket server. Polling and the upgrade run in
 //! the end-to-end tests against the reference server.
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, Stream, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio_tungstenite::tungstenite::Message as Frame;
+use tokio_tungstenite::tungstenite::{self, Message as Frame};
 
 use super::*;
 
@@ -35,12 +35,19 @@ async fn serve(first: String) -> (Result<Engine, ConnectionError>, Server) {
     tokio::join!(open(config), server)
 }
 
-async fn next(server: &mut Server) -> Frame {
+async fn next(server: &mut (impl Stream<Item = tungstenite::Result<Frame>> + Unpin)) -> Frame {
     tokio::time::timeout(Duration::from_secs(5), server.next())
         .await
         .expect("the client sends a frame")
         .unwrap()
         .unwrap()
+}
+
+/// Reads the close frame and answers it, because the client waits for that.
+async fn expect_close(server: &mut (impl Stream<Item = tungstenite::Result<Frame>> + Unpin)) {
+    assert!(matches!(next(server).await, Frame::Close(_)));
+    let end = tokio::time::timeout(Duration::from_secs(5), server.next()).await;
+    assert!(matches!(end, Ok(None)));
 }
 
 #[tokio::test]
@@ -71,7 +78,7 @@ async fn messages_pings_and_close_cross_the_websocket() {
 
     let close = tokio::spawn(engine.close());
     assert_eq!(next(&mut server).await, Frame::text("1"));
-    assert!(matches!(next(&mut server).await, Frame::Close(_)));
+    expect_close(&mut server).await;
     close.await.unwrap();
 }
 
@@ -189,6 +196,7 @@ async fn websocket_batches_keep_binary_groups_in_order_and_flush_before_close() 
             }
         }
         assert_eq!(next(&mut server).await, Frame::text("1"));
+        expect_close(&mut server).await;
     };
     tokio::join!(send, receive);
 }
@@ -241,4 +249,39 @@ fn polling_and_upgrade_share_security_and_replace_protocol_parameters() {
             format!("{ws}://host:8443/path/?a=1&a=2&EIO=4&transport=websocket&sid=s%2B1")
         );
     }
+}
+
+#[tokio::test]
+async fn close_drains_unread_frames_so_the_server_gets_every_packet() {
+    let (engine, server) = serve(handshake_packet(60_000, 60_000)).await;
+    let engine = engine.unwrap();
+    let (mut sink, mut stream) = server.split();
+    // Never read by the client, so the reader stalls and frames pile up
+    // unread in the socket.
+    let flood = tokio::spawn(async move {
+        let frame = Frame::text(format!("4{}", "y".repeat(16 * 1024)));
+        loop {
+            if let Err(error) = sink.send(frame.clone()).await {
+                return error;
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let message = ClientMessage {
+        text: "x".into(),
+        attachments: Vec::new(),
+    };
+    engine.client_tx.send(message).await.unwrap();
+    let close = tokio::spawn(engine.close());
+    // Let a reset, if any, arrive before the server reads.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(next(&mut stream).await, Frame::text("4x"));
+    assert_eq!(next(&mut stream).await, Frame::text("1"));
+    expect_close(&mut stream).await;
+    let error = flood.await.unwrap();
+    assert!(
+        !matches!(error, tungstenite::Error::Io(_)),
+        "the client should close without a reset: {error}"
+    );
+    close.await.unwrap();
 }

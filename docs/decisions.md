@@ -22,6 +22,7 @@ This repository records the current decisions. The cited issues, pull requests a
 - A loop never awaits a send while it has other inputs to serve. One loop that served both directions stalled the heartbeat, and the engine and the manager deadlocked once both inboxes filled.
 - Every channel the server can fill is bounded. An unbounded control channel let a server grow it with repeated CONNECT or DISCONNECT packets.
 - Closing an engine drops its channels and aborts the session after 30 seconds, like the `closeTimeout` of `ws`. The writer used to enforce the deadline, so a full transport channel hid the hang-up and a peer that stopped reading held `Client::join` open.
+- After its close frame, the WebSocket session reads until the server's close frame, like `ws`. Dropping a socket with unread frames makes the OS reset the connection, and the server then lost packets sent just before, such as DISCONNECT.
 - Process packets batched after Open in the polling reader. Processing them before starting the writer let a full manager channel block every POST, including Close.
 - The driver's shutdown guard exists before its first poll and ends every handle when the task drops or panics. Cleanup inside the async body left handles open if the task was aborted before it started.
 
