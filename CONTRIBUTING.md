@@ -31,6 +31,8 @@ Use a Conventional Commit subject of the form `type(scope): verb object`. Aim fo
 
 Omit the scope for a repository-wide change. Otherwise use a stable package or directory name such as `sioc`, `sioc-macros`, `engine`, `manager` or `examples`. Use `deps` for dependency updates and `agents` for agent instructions.
 
+Include the lowercase word `security` in the subject of a security fix or a `build(deps)` security update.
+
 Skip the body when the subject is enough. Otherwise leave a blank line and explain the problem, the decision and any consequence a reviewer needs to know. Wrap body and footer lines at 72 characters.
 
 Mark a breaking change with both `!` and a `BREAKING CHANGE:` footer. Describe how callers migrate. Include incompatible changes to dependency types exposed by the public API.
@@ -52,19 +54,32 @@ BREAKING CHANGE: Retries are unlimited by default. Use
 - Use relative links for repository files and explicit links for external resources. In a breaking change footer, write docs/migration.md as plain text. Git-cliff turns that path into a link.
 - Keep explicit links in generated release notes. Show seven characters for each commit and link to the full hash. Link files at the release tag.
 
-## Release notes
+## Releases
 
-Preview the next release with `git cliff --unreleased --tag v0.6.0`, substituting the target version. The command only labels the preview. Compare the notes with the public API and defaults at the previous tag.
+### Setup
 
-[`cliff.toml`](cliff.toml) includes breaking changes of any type, features, fixes, performance improvements and reverts. Use the lowercase word `security` in the subject of a security fix or a `build(deps)` security update. Routine dependency updates, example changes and internal work stay out of the notes.
+Configure [Trusted Publishing] on crates.io for both `sioc` and `sioc-macros`. Use this repository, the [workflow](.github/workflows/ci.yml) filename and the environment from the `release` job. Restrict that environment to release tags on GitHub.
 
-## Release checks
+### Prepare a release
 
-Keep the workspace version and the `sioc` and `sioc-macros` dependency versions in [`Cargo.toml`](Cargo.toml) in sync. Refresh [`Cargo.lock`](Cargo.lock) and check the [migration guide](docs/migration.md). Before tagging, preview the notes and run `cargo publish --locked --dry-run -p sioc-macros -p sioc` from a clean checkout.
+Update the workspace version and both local dependency requirements in [`Cargo.toml`](Cargo.toml). Refresh [`Cargo.lock`](Cargo.lock) and review the [migration guide](docs/migration.md).
 
-The [release job](.github/workflows/ci.yml) requires a `vX.Y.Z` tag matching both crates. It generates the notes and verifies both packages before uploading either. Coverage runs independently.
+Preview the release notes with `git cliff --unreleased --tag v0.6.0`, substituting the target version. Compare the notes with the public API and defaults at the previous tag. See [`cliff.toml`](cliff.toml) for the commit filters and grouping rules.
 
-If publication stops partway through, check crates.io and GitHub before retrying. From a clean checkout of the same tag, publish only the missing crate with `cargo publish --locked -p <crate>`. Once both versions are available, use the workflow's git-cliff and GitHub CLI commands to create the release if it is missing.
+To check both packages locally, run the following command from a clean checkout.
+
+```sh
+cargo publish --locked --dry-run -p sioc-macros -p sioc
+```
+
+Push a `vX.Y.Z` tag matching the workspace version to publish the release.
+
+### Recover from a failed release
+
+Check crates.io and GitHub before retrying. If only one crate is missing, run `cargo publish --locked -p <crate>` for that crate from a clean checkout of the same tag.
+
+If both crates are available but the GitHub release is missing, follow the `release` job to generate the notes and create the release.
 
 [a0d9a07]: https://github.com/Stanley5249/sioc-rs/commit/a0d9a07
 [#38]: https://github.com/Stanley5249/sioc-rs/issues/38
+[Trusted Publishing]: https://crates.io/docs/trusted-publishing
