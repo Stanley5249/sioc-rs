@@ -613,6 +613,21 @@ impl SocketReceiver {
         }
     }
 
+    /// Returns how many packets wait in the queue that
+    /// [`ChannelConfig::receiver`] bounds. A final `Disconnect` or
+    /// `ConnectError` waits outside it.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.packet_rx.len()
+    }
+
+    /// Returns whether no packet waits in the queue, as [`len`](Self::len)
+    /// counts.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.packet_rx.is_empty()
+    }
+
     /// Receives the next event as `E`, skipping other packets, or `None` at
     /// the end. Cancel safe.
     ///

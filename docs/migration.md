@@ -11,7 +11,7 @@ Use Rust 1.89 or later and depend on `sioc = "0.6"`. Remove the `eioc` dependenc
 - In 0.5, a lost connection ended the receiver. Now the receiver stays open while the client reconnects, and the server sees a new session. If your state belongs to one server session, such as a joined room, set `.reconnection(None)` or treat each later `Connect` as a fresh start.
 - If the server disconnects or refuses a namespace, the receiver ends. Call `connect` again for new handles. Use `rx.recv()` to see `Disconnect` and `ConnectError`. The `listen()` loop skips both. Check `rx.terminal_error()` after EOF for the last connection failure.
 - Keep a sender alive while receiving. Drop all senders or disconnect before calling `client.join().await`. Remove the trailing `?` because `join` returns `()`. The connection failure that `join` used to return is now `rx.terminal_error()`.
-- `SocketReceiver` no longer exposes Tokio's receiver, so `capacity`, `len` and `close` are gone. `try_recv` returns `sioc::error::TryRecvError`, which has the same variants as Tokio's.
+- `SocketReceiver` no longer exposes Tokio's receiver. `len` and `is_empty` remain, and `capacity` and `close` are gone. Read the capacity from `ChannelConfig::receiver`. `try_recv` returns `sioc::error::TryRecvError`, which has the same variants as Tokio's.
 
 ## Configuration and packets
 

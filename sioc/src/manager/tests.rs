@@ -301,12 +301,11 @@ async fn the_server_ends_a_namespace_with_disconnect_or_connect_error() {
     let (_b_tx, mut b_rx) = rig.client.connect("/b").unwrap();
     settle().await;
     session.send("1/a,").await;
-    assert!(matches!(
-        within(rx.recv()).await,
-        Some(ServerPacket::Disconnect)
-    ));
-    assert!(rx.recv().await.is_none());
     within(tx.closed()).await;
+    // The final packet waits outside the bounded queue.
+    assert!(rx.is_empty());
+    assert!(matches!(rx.recv().await, Some(ServerPacket::Disconnect)));
+    assert!(rx.recv().await.is_none());
     assert!(matches!(
         tx.send(event("[]")).await,
         Err(SocketError::Closed)
@@ -779,7 +778,9 @@ async fn terminal_failure_follows_buffered_packets_on_every_receiver() {
     session.send("9").await;
     within(tx.closed()).await;
     assert_eq!(a.terminal_error(), None);
+    assert_eq!(a.len(), 1);
     assert_eq!(next_event(&mut a).await.payload, "[1]");
+    assert!(a.is_empty());
     assert!(matches!(a.try_recv(), Err(TryRecvError::Disconnected)));
     assert_eq!(a.terminal_error(), Some(TerminalError::Protocol));
     assert!(b.recv().await.is_none());
