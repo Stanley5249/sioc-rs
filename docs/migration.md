@@ -8,8 +8,10 @@ Use Rust 1.89 or later and depend on `sioc = "0.6"`. Remove the `eioc` dependenc
 - Remove `.await` from `client.connect(ns)` and `tx.disconnect()`. Replace `connect_with` with `client.socket(ns).auth(&value).connect()`. Auth must serialize to a JSON object.
 - Namespace names must start with `/` and cannot contain a comma or U+001E. Trying to open a namespace twice returns `SocketError::NamespaceConflict`.
 - Each handshake has a 20-second timeout. The client retries connection failures indefinitely with backoff. Use `.timeout(None)` to disable the deadline or `.reconnection(None)` to disable retries. A new `ServerPacket::Connect` confirms each reconnection.
+- In 0.5, a lost connection ended the receiver. Now the receiver stays open while the client reconnects, and the server sees a new session. If your state belongs to one server session, such as a joined room, set `.reconnection(None)` or treat each later `Connect` as a fresh start.
 - If the server disconnects or refuses a namespace, the receiver ends. Call `connect` again for new handles. Use `rx.recv()` to see `Disconnect` and `ConnectError`. The `listen()` loop skips both. Check `rx.terminal_error()` after EOF for the last connection failure.
-- Keep a sender alive while receiving. Drop all senders or disconnect before calling `client.join().await`. Remove the trailing `?` because `join` returns `()`.
+- Keep a sender alive while receiving. Drop all senders or disconnect before calling `client.join().await`. Remove the trailing `?` because `join` returns `()`. The connection failure that `join` used to return is now `rx.terminal_error()`.
+- `SocketReceiver` no longer exposes Tokio's receiver, so `capacity`, `len` and `close` are gone. `try_recv` still returns Tokio's `TryRecvError`.
 
 ## Configuration and packets
 
@@ -24,6 +26,9 @@ Use Rust 1.89 or later and depend on `sioc = "0.6"`. Remove the `eioc` dependenc
 | Numeric ack ids in custom handlers | Pass `Option<DynAckId>` to `EventHandler::handle`. Implement `Acknowledge::into_client_packet` with the typed `AckId`. A reply on a different connection fails with `SocketError::Closed`. |
 | `handle.timeout_at(deadline)` | Use `handle.timeout(duration)` or `tokio::time::timeout_at(deadline, handle)` and handle the outer timeout separately. |
 | `payload::to_json` and `from_json` | Use `event_to_json`, `event_from_json`, `ack_to_json` or `ack_from_json`. |
-| `miette::Diagnostic` and manager errors | Match the non-exhaustive errors in `sioc::error`. `open()` returns `url::ParseError` on an invalid path. |
+| `miette::Diagnostic` and manager errors | Match the non-exhaustive errors in `sioc::error`. They no longer implement `Diagnostic`, so convert them with `miette::IntoDiagnostic` where you used `Report::new`. `open()` returns `url::ParseError` on an invalid path. |
+| `Display` for `Signal` | `ServerPacket` has no `Display`. Format the fields you log, such as `Connect::sid`. |
+
+Traces no longer include packet contents, session ids or namespaces. `sioc=trace` logs only kinds and lengths of WebSocket packets and polling payloads, so capture payloads in your application if you need them.
 
 Binary packets must carry 1 to `MAX_ATTACHMENTS` attachments with valid placeholder indices. After a connection loss, the client retries only events that still have live handles and never reached the engine. Retrying a submitted event yourself can duplicate it.
