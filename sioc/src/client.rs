@@ -13,7 +13,7 @@ use url::Url;
 use crate::ack::Acknowledge;
 use crate::engine;
 pub use crate::engine::{Transport, WebSocketConnector, WebSocketStream};
-use crate::error::{ConnectionError, SocketError, TerminalError};
+use crate::error::{ConnectionError, SocketError, TerminalError, TryRecvError};
 use crate::event::Emit;
 use crate::manager::{Backoff, Handles, Shared};
 use crate::marker::{AckId, AckMarker, AckType, BinaryMarker};
@@ -601,14 +601,15 @@ impl SocketReceiver {
     ///
     /// # Errors
     ///
-    /// Returns `Empty` while no packet is ready, or `Disconnected` at the
-    /// end.
-    pub fn try_recv(&mut self) -> Result<ServerPacket, mpsc::error::TryRecvError> {
-        use mpsc::error::TryRecvError;
-
+    /// Returns [`TryRecvError::Empty`] while no packet is ready, or
+    /// [`TryRecvError::Disconnected`] at the end.
+    pub fn try_recv(&mut self) -> Result<ServerPacket, TryRecvError> {
         match self.packet_rx.try_recv() {
-            Err(TryRecvError::Disconnected) => self.finish().ok_or(TryRecvError::Disconnected),
-            result => result,
+            Ok(packet) => Ok(packet),
+            Err(mpsc::error::TryRecvError::Empty) => Err(TryRecvError::Empty),
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                self.finish().ok_or(TryRecvError::Disconnected)
+            }
         }
     }
 

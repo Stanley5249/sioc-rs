@@ -169,6 +169,20 @@ pub enum TerminalError {
     PeerClosed,
 }
 
+/// Why [`SocketReceiver::try_recv`](crate::client::SocketReceiver::try_recv)
+/// returned no packet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+pub enum TryRecvError {
+    /// No packet is ready yet.
+    #[error("no packet is ready")]
+    Empty,
+    /// The receiver ended. Its
+    /// [`terminal_error`](crate::client::SocketReceiver::terminal_error)
+    /// tells whether a connection failure ended it.
+    #[error("the receiver ended")]
+    Disconnected,
+}
+
 /// Only static protocol details and sanitized failures reach the manager.
 /// Backend errors can include URLs, headers or fragments of a payload.
 #[derive(Debug, Error)]

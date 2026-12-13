@@ -16,7 +16,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::client::{ChannelConfig, Client, ReconnectionConfig, SocketReceiver, SocketSender};
 use crate::engine::{ClientMessage, Engine, ServerMessage};
-use crate::error::{ConnectionError, SocketError, TerminalError};
+use crate::error::{ConnectionError, SocketError, TerminalError, TryRecvError};
 use crate::manager::Backoff;
 use crate::packet::{ClientPacket, DynAck, ServerPacket};
 
@@ -502,10 +502,7 @@ fn dropping_an_unpolled_driver_closes_its_handles() {
     let (_tx, mut rx) = rig.client.connect("/").unwrap();
     drop(enter);
     drop(runtime);
-    assert!(matches!(
-        rx.try_recv(),
-        Err(mpsc::error::TryRecvError::Disconnected)
-    ));
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
 }
 
 #[tokio::test]
@@ -743,10 +740,7 @@ async fn cancelling_backoff_or_a_retry_restores_the_next_sessions_budget() {
                 .is_ok()
         );
         settle().await;
-        assert!(matches!(
-            rx.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
         rig.accept().await.expect("0/b,").await;
     }
 }
@@ -786,10 +780,7 @@ async fn terminal_failure_follows_buffered_packets_on_every_receiver() {
     within(tx.closed()).await;
     assert_eq!(a.terminal_error(), None);
     assert_eq!(next_event(&mut a).await.payload, "[1]");
-    assert!(matches!(
-        a.try_recv(),
-        Err(mpsc::error::TryRecvError::Disconnected)
-    ));
+    assert!(matches!(a.try_recv(), Err(TryRecvError::Disconnected)));
     assert_eq!(a.terminal_error(), Some(TerminalError::Protocol));
     assert!(b.recv().await.is_none());
     assert_eq!(b.terminal_error(), a.terminal_error());
