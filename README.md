@@ -18,17 +18,29 @@ After release, use `cargo add sioc@0.6`.
 
 ## Quick start
 
-Start the [JavaScript server](sioc/README.md#typed-events-and-acks). For a new Rust project, run `cargo add tokio --features macros,rt-multi-thread` and put the snippets below in an async main function with `#[tokio::main]`.
+Start the [JavaScript server](sioc/README.md#typed-events-and-acks). The examples below use Tokio and anyhow.
 
-The client connects to the default namespace `/`. You can clone `client_tx` to send events from other tasks.
+```sh
+cargo add tokio --features macros,rt-multi-thread
+cargo add anyhow
+```
 
 ```rust
 use sioc::prelude::*;
 
-let url = "http://localhost:3000".parse()?;
-let client = ClientBuilder::new(url).open()?;
-let (client_tx, mut server_rx) = client.socket().connect()?;
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let url = "http://localhost:3000".parse()?;
+    let client = ClientBuilder::new(url).open()?;
+    let (client_tx, mut server_rx) = client.socket().connect()?;
+
+    // Emit and listen here.
+
+    Ok(())
+}
 ```
+
+The default namespace is `/`. You can clone `client_tx` to send events from other tasks.
 
 ### Emit
 
@@ -80,26 +92,18 @@ println!("count: {}", reply.payload.0);
 
 ## Comparison
 
-See [protocol compatibility](docs/parity.md) for differences from the JavaScript client.
+[rust-socketio] registers async callbacks with `.on("item", callback)`. Each callback returns a boxed future. With `sioc`, you receive typed events in a loop and match on them. Each match arm can borrow local state.
 
-### rust-socketio
+[socketioxide] implements the server side of Socket.IO in Rust. A server registers a handler with `socket.on("echo", handler)`, and a `sioc` client sends the event with `client_tx.emit(Echo(42)).await?`.
 
-The [async rust-socketio client] registers callbacks with `.on("item", callback)`. Each callback returns a boxed future. In `sioc`, `server_rx.listen()` returns a typed event. You can match on it and update local variables in the same task.
+[rust-socketio]: https://github.com/1c3t3a/rust-socketio
+[socketioxide]: https://github.com/Totodore/socketioxide
 
-### socketioxide
+## Resources
 
-[socketioxide] implements the server side in Rust. Register a handler with `socket.on("echo", handler)` on the server and call `client_tx.emit(Echo(42))` on the `sioc` client.
-
-[async rust-socketio client]: https://docs.rs/rust_socketio/latest/rust_socketio/asynchronous/struct.ClientBuilder.html#method.on
-[socketioxide]: https://docs.rs/socketioxide/latest/socketioxide/
-
-## Examples
-
-[Run the chat example](examples/quick-start/README.md) to exchange messages, images and acknowledgements with a local server. The [examples guide](examples/README.md) covers the Python server and links to a larger Rust client.
-
-## Contributing
-
-See [Contributing](CONTRIBUTING.md) for development setup and tests.
+- [Examples](examples/README.md)
+- [Protocol compatibility](docs/parity.md)
+- [Contributing](CONTRIBUTING.md)
 
 ## Origin
 
