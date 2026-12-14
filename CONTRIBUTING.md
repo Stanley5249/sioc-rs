@@ -1,13 +1,47 @@
 # Contributing
 
+## Prerequisites
+
+Install [Rust with rustup](https://rustup.rs/), [just](https://just.systems/man/en/packages.html) and [cargo-nextest](https://nexte.st/docs/installation/pre-built-binaries/).
+
+Run `just install` from the repository root to install the pinned nightly formatter. The rest of the build uses stable Rust.
+
+For `just ci-all`, install [Bun](https://bun.sh/docs/installation) for the JavaScript server and [uv](https://docs.astral.sh/uv/getting-started/installation/) for the Python example. Run `just install-all` instead of `just install` to set up the formatter and both environments.
+
+## Check a change
+
+Run `just fmt` to format Rust and the justfiles. Use `just check` for a quick formatting and Clippy check. Run `just --list` to see all recipes. To run only tests with `ack` in the name, pass a filter to the nextest helper.
+
+```sh
+just _nextest -E 'test(ack)'
+```
+
+- `just ci` checks Rust, runs tests and doctests, and builds the API docs.
+- `just test-e2e` tests the client against the JavaScript server. Run `bun install` first if you skipped `just install-all`.
+- `just ci-all` also checks Python and TypeScript, checks Markdown formatting and runs the end-to-end tests. Use `just fmt-all` to format these files.
+
+### Optional checks
+
+- `just msrv` needs the Rust toolchain named by `msrv` in the [justfile](justfile).
+- `just deny` needs [cargo-deny](https://embarkstudios.github.io/cargo-deny/cli/index.html).
+- `just coverage` runs the Bun tests too. Install [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov#installation) and run `rustup component add llvm-tools-preview`.
+
+### WebSocket throughput
+
+Install [cargo-nextest 0.9.117 or newer](https://nexte.st/docs/features/benchmarks/) and run `bun install`. Then run the benchmarks on an idle machine.
+
+```sh
+cargo nextest bench --workspace --all-targets
+```
+
+Criterion counts acknowledgements from a local Bun server with one or 64 requests in flight. Compare runs on the same machine with the same window size. Timing excludes startup, the handshake and shutdown. CI runs one iteration per window without a timing threshold.
+
 ## Before you submit
 
+- Follow the [project conventions](docs/conventions.md#changes-that-go-together) when updating the API and its documentation.
 - Search the open and closed issues and pull requests for the same change, and link the related ones.
 - Read the issue you work on, including its comments, because later comments may replace earlier plans.
-
-## Titles
-
-Write issue and pull request titles as natural sentences that say what changes, such as "Reconnect after the server restarts".
+- Write issue and pull request titles as natural sentences that say what changes, such as "Reconnect after the server restarts".
 
 ## Commits
 
@@ -56,29 +90,11 @@ BREAKING CHANGE: Retries are unlimited by default. Use
 
 ## Releases
 
-### Setup
+The maintainer updates the workspace version and both local dependency requirements in [Cargo.toml](Cargo.toml), refreshes [Cargo.lock](Cargo.lock) and checks the [migration guide](docs/migration.md). Update the [installation instructions](README.md#installation) to use the new crates.io version.
 
-Configure [Trusted Publishing] on crates.io for both `sioc` and `sioc-macros`. Use this repository, the [workflow](.github/workflows/ci.yml) filename and the environment from the `release` job. Restrict that environment to release tags on GitHub.
+Preview the notes with `git cliff --unreleased --tag vX.Y.Z` and run `cargo publish --locked --dry-run -p sioc-macros -p sioc` from a clean checkout. Pushing the matching tag starts the [release job](.github/workflows/ci.yml), which publishes both crates through [Trusted Publishing] and creates the GitHub release.
 
-### Prepare a release
-
-Update the workspace version and both local dependency requirements in [`Cargo.toml`](Cargo.toml). Refresh [`Cargo.lock`](Cargo.lock) and review the [migration guide](docs/migration.md).
-
-Preview the release notes with `git cliff --unreleased --tag v0.6.0`, substituting the target version. Compare the notes with the public API and defaults at the previous tag. See [`cliff.toml`](cliff.toml) for the commit filters and grouping rules.
-
-To check both packages locally, run the following command from a clean checkout.
-
-```sh
-cargo publish --locked --dry-run -p sioc-macros -p sioc
-```
-
-Push a `vX.Y.Z` tag matching the workspace version to publish the release.
-
-### Recover from a failed release
-
-Check crates.io and GitHub before retrying. If only one crate is missing, run `cargo publish --locked -p <crate>` for that crate from a clean checkout of the same tag.
-
-If both crates are available but the GitHub release is missing, follow the `release` job to generate the notes and create the release.
+If the job fails, check crates.io and GitHub first. Retry only the missing step from the same tag.
 
 [a0d9a07]: https://github.com/Stanley5249/sioc-rs/commit/a0d9a07
 [#38]: https://github.com/Stanley5249/sioc-rs/issues/38

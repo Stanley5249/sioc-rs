@@ -6,9 +6,9 @@ A Socket.IO client for Rust. The crate READMEs describe each layer and its proto
 
 Each fact has one home. Read a file before the task it names.
 
-- [`README.md`](README.md): usage, compatibility, and development setup. Read before any task, with `just --list` or the [`justfile`](justfile) for commands.
-- [`sioc/README.md`](sioc/README.md): what the crate is and which protocol revisions it speaks.
-- [`CONTRIBUTING.md`](CONTRIBUTING.md): what to check before submitting, titles, and commit conventions. Read before writing a commit, an issue, or a pull request.
+- [`README.md`](README.md): installation, API preview, examples and comparison. Read before any task, with `just --list` or the [`justfile`](justfile) for commands.
+- [`sioc/README.md`](sioc/README.md): protocol compatibility and API examples. The crate includes this file as its rustdoc.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md): development setup, checks, commit conventions and releases. Read before writing a commit, an issue, or a pull request.
 - [`docs/conventions.md`](docs/conventions.md): how code, tests, and docs are written. Read before writing or reviewing them.
 - Module docs: how each part works now, and its invariants. Read the ones you touch.
 - [`docs/decisions.md`](docs/decisions.md): mistakes and rejected approaches, each with what replaced it. Read the section for an area before changing it.

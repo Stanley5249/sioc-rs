@@ -74,7 +74,7 @@ This repository records the current decisions. The cited issues, pull requests a
 
 ## Tooling
 
-- Use [Cargo benchmark targets](../README.md#websocket-throughput) for performance measurements. An environment switch inside an ignored test hid the workload from benchmark discovery and produced one timing per run. Criterion samples the same workload that CI runs once in test mode. Shared runners are too noisy for throughput thresholds.
+- Use [Cargo benchmark targets](../CONTRIBUTING.md#websocket-throughput) for performance measurements. An environment switch inside an ignored test hid the workload from benchmark discovery and produced one timing per run. Criterion samples the same workload that CI runs once in test mode. Shared runners are too noisy for throughput thresholds.
 - Recipes skip lockfile flags, and CI enforces every lockfile. Public recipes take no arguments, because a variadic recipe consumes the recipe names after it.
 - CI runs tools directly. Raw commands show exactly what runs, use annotated output, and split into parallel jobs without a Rust toolchain for the Python and JavaScript checks.
 - The MSRV job also checks the published crates against the latest dependency versions. The MSRV-aware lockfile kept an older `bytestring` and hid that a new dependent needed a newer Rust.

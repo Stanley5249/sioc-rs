@@ -36,7 +36,7 @@
 ## Changes that go together
 
 - Explain local invariants in the module. Record a rejected design in [`docs/decisions.md`](decisions.md) when the reason would otherwise be easy to lose. Keep deliberate JavaScript differences in [`docs/parity.md`](parity.md).
-- For public API changes, update the [examples](../README.md#quick-start) and doc tests. Explain breaking changes in the [migration guide](migration.md).
+- For public API changes, update the [Quick start](../README.md#quick-start), [examples](../examples/README.md) and doctests. Run the Quick start separately because rustdoc skips the root README. Explain breaking changes in the [migration guide](migration.md).
 - [`justfile`](../justfile) and [`.github/workflows/ci.yml`](../.github/workflows/ci.yml): the same tool versions, test filters, and coverage options.
 - The rustfmt nightly version: [`justfile`](../justfile), [`.github/workflows/ci.yml`](../.github/workflows/ci.yml), and [`.zed/settings.json`](../.zed/settings.json).
 - The MSRV: `rust-version` in [`Cargo.toml`](../Cargo.toml), `msrv` in [`justfile`](../justfile), [`.github/workflows/ci.yml`](../.github/workflows/ci.yml), and the [`README.md`](../README.md) badge.

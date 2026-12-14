@@ -2,16 +2,13 @@
 
 A type-safe, async [Socket.IO](https://socket.io/docs/v4/socket-io-protocol/) client for Rust.
 
-Socket.IO numbers its libraries and its protocols separately. `sioc` speaks Socket.IO protocol revision 5 over [Engine.IO](https://socket.io/docs/v4/engine-io-protocol/) protocol revision 4, which Socket.IO 3.x and 4.x servers use, and its behavior follows the JavaScript client, socket.io-client.
-
-- Namespaces share one connection, which opens with the first namespace and reconnects with backoff like the JavaScript client.
-- Derive macros type every event and ack, and events arrive in a match loop where the application state lives.
-- Binary attachments travel with events and acks.
-- Networking uses [`tokio`](https://docs.rs/tokio), [`reqwest`](https://docs.rs/reqwest), and [`tokio-tungstenite`](https://docs.rs/tokio-tungstenite), over HTTP long-polling or WebSocket.
+It connects to Socket.IO 3.x and 4.x servers over HTTP long-polling or WebSocket. Both versions use Socket.IO protocol revision 5 and [Engine.IO](https://socket.io/docs/v4/engine-io-protocol/) protocol revision 4.
 
 ## First connection
 
-Add `sioc`, `url` and `tokio` with Tokio's `macros` and `rt-multi-thread` features. Run this against a local Socket.IO server.
+This example uses `url` and `tokio` with Tokio's `macros` and `rt-multi-thread` features.
+
+`client.socket().connect()?` selects the default namespace `/`. Use `client.connect("/chat")?` for a named namespace. Namespaces share one connection. The client reconnects with backoff by default. This example disables retries so you can inspect a failed attempt.
 
 ```rust,no_run
 use sioc::prelude::*;
@@ -22,14 +19,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = ClientBuilder::new(Url::parse("http://localhost:3000")?)
         .reconnection(None)
         .open()?;
-    let (tx, mut rx) = client.socket().connect()?;
-    match rx.recv().await {
+    let (client_tx, mut server_rx) = client.socket().connect()?;
+    match server_rx.recv().await {
         Some(ServerPacket::Connect(info)) => println!("connected as {}", info.sid),
         Some(ServerPacket::ConnectError(error)) => eprintln!("refused: {error}"),
-        None => eprintln!("connection ended: {:?}", rx.terminal_error()),
+        None => eprintln!("connection ended: {:?}", server_rx.terminal_error()),
         _ => eprintln!("unexpected packet before confirmation"),
     }
-    drop(tx);
+    drop(client_tx);
     client.join().await;
     Ok(())
 }
@@ -45,7 +42,7 @@ Drain every receiver. Queue capacities count items, so applications must limit p
 
 ## Typed events and acks
 
-This Socket.IO server echoes each number and acknowledges a request for the total.
+This server echoes each number and acknowledges a request for the total. Save the code as `server.mjs`, run `bun add socket.io@4`, then start it with `bun server.mjs`.
 
 ```js
 import { Server } from "socket.io";
@@ -59,6 +56,8 @@ new Server(3000).on("connection", (socket) => {
   socket.on("count", (ack) => ack(seen));
 });
 ```
+
+`EventType` derives the event name `echo` from `Echo`. Each field becomes a separate argument in declaration order, so `client_tx.emit(Echo(42))` sends the equivalent of `socket.emit("echo", 42)`. `EventRouter` maps the server's `item` event to `ServerEvent::Item`.
 
 `EventType::Ack` determines what a successful emit returns. `Echo` uses the default `NoAck` and returns `()`. `Count` declares `Total` as its reply, so it returns an `AckHandle<Total>`.
 
@@ -81,18 +80,18 @@ struct Total(u32);
 struct Item(u32);
 
 #[derive(EventRouter)]
-enum Incoming {
+enum ServerEvent {
     Item(Event<Item>),
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = ClientBuilder::new("http://localhost:3000".parse()?).open()?;
-    let (tx, mut rx) = client.socket().connect()?;
-    tx.emit(Echo(42)).await?;
+    let (client_tx, mut server_rx) = client.socket().connect()?;
+    client_tx.emit(Echo(42)).await?;
     loop {
-        match rx.listen::<Incoming>().await {
-            Ok(Some(Incoming::Item(event))) => {
+        match server_rx.listen::<ServerEvent>().await {
+            Ok(Some(ServerEvent::Item(event))) => {
                 println!("echoed {}", event.payload.0);
                 break;
             }
@@ -101,15 +100,64 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(None) => return Ok(()),
         }
     }
-    let reply = tx.emit(Count).await?.timeout(Duration::from_secs(5)).await?;
+    let reply = client_tx.emit(Count).await?.timeout(Duration::from_secs(5)).await?;
     println!("server saw {} events", reply.payload.0);
-    drop(tx);
+    drop(client_tx);
     client.join().await;
     Ok(())
 }
 ```
 
 An ack timeout leaves the event queued if the client has yet to send it. Retrying may repeat the operation.
+
+### Reply to a server event
+
+When the server calls `socket.emit("ready", callback)`, the client receives an `Event<Ready>` with an `AckId<Answer>`. Pass that ID to `acknowledge` so the server can match the reply to the request.
+
+```rust,no_run
+use sioc::prelude::*;
+
+#[derive(EventType, DeserializePayload)]
+#[sioc(event(ack = "Answer"))]
+struct Ready;
+
+#[derive(AckType, SerializePayload)]
+struct Answer(bool);
+
+async fn reply(client_tx: &SocketSender, event: Event<Ready>) -> Result<(), sioc::error::SocketError> {
+    client_tx.acknowledge(event.id, Answer(true)).await
+}
+```
+
+## Binary attachments
+
+Mark the event as `binary` and use a `Placeholder` for each attachment. The server receives the file name and the bytes as separate arguments.
+
+```rust,no_run
+use sioc::prelude::*;
+
+#[derive(EventType, SerializePayload, DeserializePayload)]
+#[sioc(event(binary))]
+struct Image {
+    name: String,
+    data: Placeholder,
+}
+
+async fn send_image(client_tx: &SocketSender, png: Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
+    client_tx.emit(|files: &mut AttachmentsBuilder| Image {
+        name: "crab.png".into(),
+        data: files.attach(png.into()),
+    })
+    .await?;
+    Ok(())
+}
+
+fn show_image(event: Event<Image>) -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = event.payload.data.get(&event.attachments)?;
+    println!("{} ({} bytes)", event.payload.name, bytes.len());
+    Ok(())
+}
+```
 
 ## License
 
