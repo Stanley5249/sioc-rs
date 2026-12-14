@@ -1,259 +1,164 @@
-//! Compile-time markers that encode whether a packet carries binary attachments
-//! and/or expects an acknowledgement.
+//! Type-level policies for whether a packet expects an acknowledgement and
+//! whether it carries binary attachments.
 //!
-//! Socket.IO packets vary along two independent axes:
+//! | Axis        | Yes            | No           | Policy trait     |
+//! |-------------|----------------|--------------|------------------|
+//! | Ack         | [`HasAck<A>`]  | [`NoAck`]    | [`AckMarker`]    |
+//! | Attachments | [`HasBinary`]  | [`NoBinary`] | [`BinaryMarker`] |
 //!
-//! | Axis | "Yes" marker | "No" marker | Policy trait |
-//! |------|-------------|-------------|--------------|
-//! | Binary attachments | [`HasBinary`] | [`NoBinary`] | [`BinaryMarker`] |
-//! | Acknowledgement | [`HasAck`] | [`NoAck`] | [`AckMarker`] |
-//!
-//! Generic types like [`Event`](crate::event::Event) and
-//! [`Ack`](crate::ack::Ack) are parameterised over these markers
-//! so the compiler catches misuse (e.g. sending binary data where none is
-//! expected) at build time rather than at runtime.
+//! [`EventType`] and [`AckType`] pick the policies of each payload type, so
+//! the compiler rejects, for example, replying to an event that expects no
+//! ack.
 
-use crate::ack::AckType;
-use crate::error::{AckIdError, AttachmentsError};
-use bytes::Bytes;
-use std::fmt::DebugMap;
+use std::fmt::Debug;
 use std::marker::PhantomData;
 
-/// Determines how acknowledgement IDs are handled at the type level.
+use bytes::Bytes;
+
+use crate::error::{AttachmentsError, EventError};
+use crate::packet::DynAckId;
+
+/// Whether a received event carries an ack id.
 pub trait AckMarker {
     /// [`AckId`] when an ack is expected, `()` when not.
-    type Id: Sized;
+    type Id: Debug;
 
-    /// Validates and extracts an ack ID from the wire-level `Option`.
+    /// Checks the ack id of a received event against the policy.
     ///
     /// # Errors
     ///
-    /// Returns an error if the presence of an ID does not match the policy.
-    fn parse(id: Option<u64>) -> Result<Self::Id, AckIdError>;
-
-    /// Inserts the ack ID into `map` for debug output.
-    fn format(id: &Self::Id, map: &mut DebugMap<'_, '_>);
+    /// Returns an error if the id's presence does not match the policy.
+    fn parse(id: Option<DynAckId>) -> Result<Self::Id, EventError>;
 }
 
-/// Marker: this packet does **not** expect an acknowledgement.
+/// The packet expects no acknowledgement.
 #[derive(Debug)]
 pub struct NoAck;
 
 impl AckMarker for NoAck {
     type Id = ();
 
-    fn parse(id: Option<u64>) -> Result<Self::Id, AckIdError> {
+    fn parse(id: Option<DynAckId>) -> Result<(), EventError> {
         match id {
-            Some(_) => Err(AckIdError::Unexpected),
+            Some(_) => Err(EventError::UnexpectedAckId),
             None => Ok(()),
         }
     }
-
-    fn format(_id: &Self::Id, _map: &mut DebugMap<'_, '_>) {}
 }
 
-/// Marker: this packet expects an acknowledgement of type `A`.
+/// The packet expects an acknowledgement of type `A`.
 #[derive(Debug)]
 pub struct HasAck<A>(PhantomData<A>);
 
-impl<A> AckMarker for HasAck<A>
-where
-    A: AckType,
-{
+impl<A: AckType> AckMarker for HasAck<A> {
     type Id = AckId<A>;
 
-    fn parse(id: Option<u64>) -> Result<Self::Id, AckIdError> {
-        id.map(AckId::new).ok_or(AckIdError::Missing)
-    }
-
-    fn format(id: &Self::Id, map: &mut DebugMap<'_, '_>) {
-        map.entry(&"id", &id.0);
+    fn parse(id: Option<DynAckId>) -> Result<AckId<A>, EventError> {
+        let id = id.ok_or(EventError::MissingAckId)?;
+        Ok(AckId {
+            id,
+            marker: PhantomData,
+        })
     }
 }
 
-/// A raw ack ID wrapped with the expected ack payload type `A`.
-///
-/// This ensures that when you send an ack via [`SocketSender::acknowledge`](crate::client::SocketSender::acknowledge),
-/// the response type matches what the sender originally requested.
-#[must_use = "AckId must be used to acknowledge the event"]
-pub struct AckId<A>(u64, PhantomData<A>);
+/// The ack id of a received event, typed with the reply `A` that the event
+/// expects. A reply goes only to the namespace connection that delivered the
+/// event.
+#[must_use = "acknowledge the event with this id"]
+pub struct AckId<A> {
+    id: DynAckId,
+    marker: PhantomData<fn() -> A>,
+}
 
-impl<A> std::fmt::Debug for AckId<A> {
+impl<A> Debug for AckId<A> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("AckId").field(&self.0).finish()
+        f.debug_tuple("AckId").field(&self.id.get()).finish()
     }
 }
 
 impl<A> AckId<A> {
-    fn new(id: u64) -> Self {
-        Self(id, PhantomData)
+    /// Returns the id on the wire.
+    #[must_use]
+    pub fn get(&self) -> u64 {
+        self.id.get()
     }
 
-    /// Consumes the wrapper and returns the raw wire-level `u64` ID.
-    #[must_use]
-    pub fn get(self) -> u64 {
-        self.0
+    pub(crate) fn into_dyn(self) -> DynAckId {
+        self.id
     }
 }
 
-/// Determines how binary attachments are handled at the type level.
+/// Whether a packet carries binary attachments.
 pub trait BinaryMarker {
-    /// `Vec<Bytes>` when binary is present, `()` when absent.
-    type Attachments: Sized;
+    /// `Vec<Bytes>` with attachments, `()` without.
+    type Attachments: Debug;
 
-    /// Validates and extracts attachments from the wire-level `Option`.
+    /// Checks the attachments of a received packet against the policy.
     ///
     /// # Errors
     ///
-    /// Returns an error if attachment presence does not match the policy.
-    fn parse(attachment: Option<Vec<Bytes>>) -> Result<Self::Attachments, AttachmentsError>;
-
-    /// Converts typed attachments back into the wire-level `Option`.
-    fn get(attachments: Self::Attachments) -> Option<Vec<Bytes>>;
-
-    /// Inserts the attachment count into `map` for debug output.
-    fn format(attachments: &Self::Attachments, map: &mut DebugMap<'_, '_>);
+    /// Returns an error if their presence does not match the policy.
+    fn parse(attachments: Option<Vec<Bytes>>) -> Result<Self::Attachments, AttachmentsError>;
 }
 
-/// Marker: this packet carries binary attachments.
+/// The packet carries binary attachments.
 #[derive(Debug)]
 pub struct HasBinary;
 
-/// Marker: this packet has no binary attachments.
+impl BinaryMarker for HasBinary {
+    type Attachments = Vec<Bytes>;
+
+    fn parse(attachments: Option<Vec<Bytes>>) -> Result<Vec<Bytes>, AttachmentsError> {
+        attachments.ok_or(AttachmentsError::Missing)
+    }
+}
+
+/// The packet carries no binary attachments.
 #[derive(Debug)]
 pub struct NoBinary;
 
 impl BinaryMarker for NoBinary {
     type Attachments = ();
 
-    fn parse(attachment: Option<Vec<Bytes>>) -> Result<Self::Attachments, AttachmentsError> {
-        match attachment {
+    fn parse(attachments: Option<Vec<Bytes>>) -> Result<(), AttachmentsError> {
+        match attachments {
             Some(_) => Err(AttachmentsError::Unexpected),
             None => Ok(()),
         }
     }
-
-    fn get(_attachments: Self::Attachments) -> Option<Vec<Bytes>> {
-        None
-    }
-
-    fn format(_attachments: &Self::Attachments, _map: &mut DebugMap<'_, '_>) {}
 }
 
-impl BinaryMarker for HasBinary {
-    type Attachments = Vec<Bytes>;
-
-    fn parse(attachment: Option<Vec<Bytes>>) -> Result<Self::Attachments, AttachmentsError> {
-        attachment.ok_or(AttachmentsError::Missing)
-    }
-
-    fn get(attachments: Self::Attachments) -> Option<Vec<Bytes>> {
-        Some(attachments)
-    }
-
-    fn format(attachments: &Self::Attachments, map: &mut DebugMap<'_, '_>) {
-        map.entry(&"count", &attachments.len());
-    }
+/// An event's name and policies. Derive it with `#[derive(EventType)]`, and
+/// add `SerializePayload` to emit it or `DeserializePayload` to receive it.
+///
+/// See [Typed events and acks](../index.html#typed-events-and-acks).
+pub trait EventType: Sized {
+    /// The event name, the first element of the JSON array on the wire.
+    const NAME: &'static str;
+    /// [`NoAck`] or [`HasAck<A>`].
+    type Ack: AckMarker;
+    /// [`NoBinary`] or [`HasBinary`].
+    type Binary: BinaryMarker;
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// An acknowledgement's policy. Derive it with `#[derive(AckType)]`. Unlike
+/// an event, an ack array has no name, so the fields start at index 0.
+///
+/// ```rust
+/// use sioc::prelude::*;
+///
+/// #[derive(AckType, SerializePayload)]
+/// struct SaveAck { ok: bool, id: u64 }
+///
+/// assert_eq!(ack_to_json(&()).unwrap(), "[]");
+/// assert_eq!(ack_to_json(&SaveAck { ok: true, id: 7 }).unwrap(), "[true,7]");
+/// ```
+pub trait AckType: Sized {
+    /// [`NoBinary`] or [`HasBinary`].
+    type Binary: BinaryMarker;
+}
 
-    fn fmt_markers<F: Fn(&mut DebugMap)>(f: F) -> String {
-        struct W<F>(F);
-        impl<F: Fn(&mut DebugMap)> std::fmt::Debug for W<F> {
-            fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                let mut map = fmt.debug_map();
-                (self.0)(&mut map);
-                map.finish()
-            }
-        }
-        format!("{:?}", W(f))
-    }
-
-    #[test]
-    fn no_ack_format_is_empty() {
-        assert_eq!(fmt_markers(|m| NoAck::format(&(), m)), "{}");
-    }
-
-    #[test]
-    fn has_ack_format_inserts_id() {
-        let id = <HasAck<()>>::parse(Some(42)).unwrap();
-        assert_eq!(
-            fmt_markers(|m| HasAck::<()>::format(&id, m)),
-            r#"{"id": 42}"#
-        );
-    }
-
-    #[test]
-    fn no_binary_format_is_empty() {
-        assert_eq!(fmt_markers(|m| NoBinary::format(&(), m)), "{}");
-    }
-
-    #[test]
-    fn has_binary_format_inserts_count() {
-        let attachments = vec![Bytes::from_static(b"x"), Bytes::from_static(b"y")];
-        assert_eq!(
-            fmt_markers(|m| HasBinary::format(&attachments, m)),
-            r#"{"count": 2}"#
-        );
-    }
-
-    #[test]
-    fn no_binary_parse_none_succeeds() {
-        NoBinary::parse(None).unwrap();
-    }
-
-    #[test]
-    fn no_binary_parse_some_fails() {
-        let attachments = Some(vec![Bytes::from_static(b"data")]);
-        assert!(NoBinary::parse(attachments).is_err());
-    }
-
-    #[test]
-    fn no_binary_get_returns_none() {
-        assert!(NoBinary::get(()).is_none());
-    }
-
-    #[test]
-    fn has_binary_parse_some_succeeds() {
-        let input = vec![Bytes::from_static(b"a"), Bytes::from_static(b"b")];
-        let parsed = HasBinary::parse(Some(input.clone())).unwrap();
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0], input[0]);
-    }
-
-    #[test]
-    fn has_binary_parse_none_fails() {
-        HasBinary::parse(None).unwrap_err();
-    }
-
-    #[test]
-    fn has_binary_get_returns_some() {
-        let input = vec![Bytes::from_static(b"x")];
-        let result = HasBinary::get(input.clone());
-        assert_eq!(result.unwrap(), input);
-    }
-
-    #[test]
-    fn no_ack_parse_none_succeeds() {
-        NoAck::parse(None).unwrap();
-    }
-
-    #[test]
-    fn no_ack_parse_some_fails() {
-        assert!(NoAck::parse(Some(42)).is_err());
-    }
-
-    #[test]
-    fn has_ack_parse_some_succeeds() {
-        let id = <HasAck<()>>::parse(Some(7)).unwrap();
-        assert_eq!(id.get(), 7);
-    }
-
-    #[test]
-    fn has_ack_parse_none_fails() {
-        <HasAck<()>>::parse(None).unwrap_err();
-    }
+impl AckType for () {
+    type Binary = NoBinary;
 }

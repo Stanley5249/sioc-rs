@@ -1,0 +1,34 @@
+# Migrating from 0.5 to 0.6
+
+Use Rust 1.89 or later and depend on `sioc = "0.6"`. Remove the `eioc` dependency. Engine.IO is now private to `sioc`. The [first connection example](../sioc/README.md#first-connection) shows how to check the server's answer and shut down.
+
+## Connection lifecycle
+
+- Replace `Client::builder(url)` with `ClientBuilder::new(url)`. Pass a `url::Url`. The connection opens with the first namespace and closes when the last one disconnects.
+- Remove `.await` from `client.connect(ns)` and `tx.disconnect()`. Use `client.socket().connect()` for the root namespace. Replace `connect_with` with `client.socket().namespace(ns).auth(&value).connect()`. Auth must serialize to a JSON object.
+- Namespace names must start with `/` and cannot contain a comma or U+001E. Trying to open a namespace twice returns `SocketError::NamespaceConflict`.
+- Each handshake has a 20-second timeout. The client retries connection failures indefinitely with backoff. Use `.timeout(None)` to disable the deadline or `.reconnection(None)` to disable retries. A new `ServerPacket::Connect` confirms each reconnection.
+- In 0.5, a lost connection ended the receiver. Now the receiver stays open while the client reconnects, and the server sees a new session. If your state belongs to one server session, such as a joined room, set `.reconnection(None)` or treat each later `Connect` as a fresh start.
+- If the server disconnects or refuses a namespace, the receiver ends. Call `connect` again for new handles. Use `rx.recv()` to see `Disconnect` and `ConnectError`. The `listen()` loop skips both. Check `rx.terminal_error()` after EOF for the last connection failure.
+- Keep a sender alive while receiving. Drop all senders or disconnect before calling `client.join().await`. Remove the trailing `?` because `join` returns `()`. The connection failure that `join` used to return is now `rx.terminal_error()`.
+- `SocketReceiver` no longer exposes Tokio's receiver. `len` and `is_empty` remain, and `capacity` and `close` are gone. Read the capacity from `ChannelConfig::receiver`. `try_recv` returns `sioc::error::TryRecvError`, which has the same variants as Tokio's.
+
+## Configuration and packets
+
+| In 0.5 | In 0.6 |
+| --- | --- |
+| `TransportStrategy` and the `eioc` TLS features | Use `sioc::client::Transport`. For native TLS, disable default features on `sioc` and enable `native-tls`. The default is `rustls-tls`. |
+| One-shot WebSocket connector | Import `WebSocketConnector` and `WebSocketStream` from `sioc::client`. Implement `connect(&self, url)` or pass a reusable `Fn` that is `Send + Sync`. |
+| `ChannelConfig` struct literal | Start with `ChannelConfig::default()` and set `engine`, `sender` and `receiver`. All must be positive. The last two limits apply per namespace. |
+| `Signal` and direct access to Tokio's receiver | Match `ServerPacket` through `recv` or `try_recv`. Use `listen` for typed events. |
+| `Directive`, `Ns`, `Packet` and public manager internals | Use `sioc::packet::ClientPacket` with `tx.send()` for raw events and replies. The wire codec is private. |
+| `event::EventType`, `ack::AckType`, `client::Emit`, `client::Acknowledge` | Import both marker traits from `sioc::marker`, `Emit` from `sioc::event` and `Acknowledge` from `sioc::ack`, or use the prelude. |
+| Numeric ack ids in custom handlers | Pass `Option<DynAckId>` to `EventHandler::handle`. Implement `Acknowledge::into_client_packet` with the typed `AckId`. A reply on a different connection fails with `SocketError::Closed`. |
+| `handle.timeout_at(deadline)` | Use `handle.timeout(duration)` or `tokio::time::timeout_at(deadline, handle)` and handle the outer timeout separately. |
+| `payload::to_json` and `from_json` | Use `event_to_json`, `event_from_json`, `ack_to_json` or `ack_from_json`. |
+| `miette::Diagnostic` and manager errors | Match the non-exhaustive errors in `sioc::error`. They no longer implement `Diagnostic`, so convert them with `miette::IntoDiagnostic` where you used `Report::new`. `open()` returns `url::ParseError` on an invalid path. |
+| `Display` for `Signal` | `ServerPacket` has no `Display`. Format the fields you log, such as `Connect::sid`. |
+
+Traces no longer include packet contents, session ids or namespaces. `sioc=trace` logs only kinds and lengths of WebSocket packets and polling payloads, so capture payloads in your application if you need them.
+
+Binary packets must carry 1 to `MAX_ATTACHMENTS` attachments with valid placeholder indices. After a connection loss, the client retries only events that still have live handles and never reached the engine. Retrying a submitted event yourself can duplicate it.

@@ -1,8 +1,9 @@
-# Sioc Examples
+# sioc examples
 
-This directory contains examples for the sioc-rs Socket.IO client library.
+Run them from the workspace root. The Rust examples have recipes in [`justfile`](justfile), such as `just examples::quick-start`, and each README shows the direct commands.
 
 ## Examples
 
-- **quick-start/**: Chat client against Python and JavaScript servers, showcasing events, acks, binary attachments, and the EventRouter macro.
-- **generals-io/**: Game bot for [generals.io](https://generals.io) demonstrating real-world usage.
+The [chat client](quick-start/README.md) uses events, acknowledgements, binary attachments and the `EventRouter` macro. Run it with either the JavaScript or Python server.
+
+For a larger client, see [Shuai](https://github.com/Stanley5249/shuai), a generals.io bot built on sioc.

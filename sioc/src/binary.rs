@@ -1,40 +1,49 @@
-//! Binary attachment support for Socket.IO events and acknowledgements.
-//!
-//! Socket.IO sends binary data as separate frames *after* the JSON text frame.
-//! Binary data in the JSON payload is replaced by **placeholder** objects
-//! `{"_placeholder": true, "num": 0}` that references the frame by index.
-//!
-//! Use [`AttachmentsBuilder`] inside a binary emit/ack closure to register
-//! binary payloads and obtain [`Placeholder`]s to embed in your struct fields.
+//! Binary attachments. An event or ack sends its binary data as separate
+//! frames after the JSON, which refers to each by a placeholder
+//! `{"_placeholder":true,"num":<slot>}`.
 
 use bytes::Bytes;
-use serde::ser::{SerializeStruct, Serializer};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// A binary attachment placeholder serialised as
-/// `{"_placeholder": true, "num": <index>}`.
-///
-/// Obtained from [`AttachmentsBuilder::attach`]. Embed this in your event or
-/// ack struct wherever you would normally put a `Bytes` field; the manager
-/// sends the real binary data as a follow-up frame referenced by its slot index.
+use crate::error::AttachmentsError;
+
+/// The most attachments in one packet. The protocol sets no limit, but
+/// socket.io-parser's `maxAttachments` defaults to 10, so a JavaScript server
+/// refuses a larger packet. The limit also bounds reassembly.
+pub const MAX_ATTACHMENTS: usize = 10;
+
+/// A field that stands for an attachment, from [`AttachmentsBuilder::attach`]
+/// or a received payload.
 #[derive(Debug)]
 pub struct Placeholder {
     slot: usize,
 }
 
 impl Placeholder {
-    /// Consumes the placeholder and returns its zero-based attachment index.
+    /// Returns the zero-based attachment index.
     #[must_use]
     pub fn slot(self) -> usize {
         self.slot
     }
+
+    /// Returns the attachment this placeholder stands for.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the slot is outside `attachments`.
+    pub fn get(self, attachments: &[Bytes]) -> Result<&Bytes, AttachmentsError> {
+        attachments
+            .get(self.slot)
+            .ok_or(AttachmentsError::InvalidSlot {
+                slot: self.slot,
+                count: attachments.len(),
+            })
+    }
 }
 
 impl Serialize for Placeholder {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut s = serializer.serialize_struct("Placeholder", 2)?;
         s.serialize_field("_placeholder", &true)?;
         s.serialize_field("num", &self.slot)?;
@@ -42,34 +51,26 @@ impl Serialize for Placeholder {
     }
 }
 
-#[derive(Deserialize)]
-struct RawPlaceholder {
-    #[serde(rename = "_placeholder")]
-    placeholder: bool,
-    num: usize,
-}
-
 impl<'de> Deserialize<'de> for Placeholder {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let raw = RawPlaceholder::deserialize(deserializer)?;
-        if !raw.placeholder {
-            Err(serde::de::Error::custom(
-                "expected `_placeholder` to be true",
-            ))?;
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            #[serde(rename = "_placeholder")]
+            placeholder: bool,
+            num: usize,
         }
-        Ok(Placeholder { slot: raw.num })
+        match Raw::deserialize(deserializer)? {
+            Raw {
+                placeholder: true,
+                num,
+            } => Ok(Self { slot: num }),
+            Raw { .. } => Err(serde::de::Error::custom("`_placeholder` must be true")),
+        }
     }
 }
 
-/// Accumulates binary data and hands back a [`Placeholder`] for each item.
-///
-/// Passed into the builder closure when emitting binary events or acks via
-/// [`SocketSender::emit`](crate::client::SocketSender::emit) or
-/// [`SocketSender::acknowledge`](crate::client::SocketSender::acknowledge).
-#[derive(Default)]
+/// Collects attachments in an emit or ack closure.
+#[derive(Debug, Default)]
 pub struct AttachmentsBuilder {
     attachments: Vec<Bytes>,
 }
@@ -78,19 +79,18 @@ impl AttachmentsBuilder {
     /// Creates an empty builder.
     #[must_use]
     pub fn new() -> Self {
-        AttachmentsBuilder::default()
+        Self::default()
     }
 
-    /// Registers `data` as the next binary attachment and returns a
-    /// [`Placeholder`] to embed in the JSON payload.
+    /// Adds `data` as the next attachment and returns its placeholder.
     pub fn attach(&mut self, data: Bytes) -> Placeholder {
-        let len = self.attachments.len();
         self.attachments.push(data);
-        Placeholder { slot: len }
+        Placeholder {
+            slot: self.attachments.len() - 1,
+        }
     }
 
-    /// Consumes the builder and returns the accumulated binary data
-    /// in registration order.
+    /// Returns the attachments in the order they were added.
     #[must_use]
     pub fn finish(self) -> Vec<Bytes> {
         self.attachments
@@ -102,37 +102,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builder_assigns_sequential_indices() {
+    fn placeholders_round_trip_and_check_their_slot() {
         let mut builder = AttachmentsBuilder::new();
-        let p0 = builder.attach(Bytes::from_static(b"first"));
-        let p1 = builder.attach(Bytes::from_static(b"second"));
-        assert_eq!(p0.slot, 0);
-        assert_eq!(p1.slot, 1);
-
-        let buffers = builder.finish();
-        assert_eq!(buffers.len(), 2);
-        assert_eq!(buffers[0], Bytes::from_static(b"first"));
-        assert_eq!(buffers[1], Bytes::from_static(b"second"));
-    }
-
-    #[test]
-    fn placeholder_round_trips_through_json() {
-        let original = Placeholder { slot: 5 };
-        let json = serde_json::to_vec(&original).unwrap();
-        let decoded: Placeholder = serde_json::from_slice(&json).unwrap();
-        assert_eq!(decoded.slot, 5);
-    }
-
-    #[test]
-    fn placeholder_rejects_false_flag() {
-        let json = r#"{"_placeholder":false,"num":0}"#;
-        let result: Result<Placeholder, _> = serde_json::from_str(json);
-        result.unwrap_err();
-    }
-
-    #[test]
-    fn placeholder_slot_consumes_value() {
-        let p = Placeholder { slot: 42 };
-        assert_eq!(p.slot(), 42);
+        let placeholder = builder.attach(Bytes::from_static(b"a"));
+        let json = serde_json::to_string(&placeholder).unwrap();
+        assert_eq!(json, r#"{"_placeholder":true,"num":0}"#);
+        let attachments = builder.finish();
+        let decoded: Placeholder = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.get(&attachments).unwrap(), "a");
+        let outside: Placeholder =
+            serde_json::from_str(r#"{"_placeholder":true,"num":1}"#).unwrap();
+        assert!(matches!(
+            outside.get(&attachments),
+            Err(AttachmentsError::InvalidSlot { slot: 1, count: 1 })
+        ));
+        assert!(serde_json::from_str::<Placeholder>(r#"{"_placeholder":false,"num":0}"#).is_err());
     }
 }

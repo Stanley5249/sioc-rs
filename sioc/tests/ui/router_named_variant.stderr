@@ -1,0 +1,5 @@
+error: Unsupported shape `named fields`. Expected one unnamed field.
+ --> tests/ui/router_named_variant.rs:8:5
+  |
+8 |     Ping { event: Event<Ping> },
+  |     ^^^^

@@ -1,3 +1,4 @@
 {
-  "ignorePatterns": ["**/*.toml"]
+  "$schema": "./node_modules/oxfmt/configuration_schema.json",
+  "proseWrap": "never"
 }

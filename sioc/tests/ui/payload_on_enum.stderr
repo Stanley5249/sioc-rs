@@ -1,0 +1,5 @@
+error: Unsupported shape `enum`. Expected struct.
+ --> tests/ui/payload_on_enum.rs:4:6
+  |
+4 | enum Choice {
+  |      ^^^^^^

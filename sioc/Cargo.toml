@@ -1,38 +1,55 @@
 [package]
 name = "sioc"
 version.workspace = true
-edition = "2024"
+edition.workspace = true
 rust-version.workspace = true
 description = "Async Socket.IO client with type-safe event handling"
 documentation = "https://docs.rs/sioc"
 readme = "README.md"
-repository = "https://github.com/Stanley5249/sioc-rs"
-license = "MIT OR Apache-2.0"
+repository.workspace = true
+license.workspace = true
 keywords = ["async", "networking", "realtime", "socketio", "websocket"]
 categories = ["asynchronous", "network-programming", "web-programming"]
 
+[lints]
+workspace = true
+
+[features]
+default = ["rustls-tls"]
+native-tls = ["reqwest/native-tls", "tokio-tungstenite/native-tls"]
+rustls-tls = [
+  "dep:rustls",
+  "dep:rustls-platform-verifier",
+  "reqwest/rustls",
+  "tokio-tungstenite/rustls-tls-native-roots",
+]
+
 [dependencies]
-# Workspace dependencies
-eioc.workspace = true
 sioc-macros.workspace = true
 
+base64.workspace = true
 bytes.workspace = true
 bytestring.workspace = true
+fastrand.workspace = true
 futures-util.workspace = true
-miette.workspace = true
-pin-project.workspace = true
 reqwest.workspace = true
+rustls = { workspace = true, optional = true }
+rustls-platform-verifier = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
+tokio-tungstenite.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-axum = "0.8.9"
-socketioxide = "0.18.3"
-tokio = { workspace = true, features = ["full"] }
-url.workspace = true
+criterion.workspace = true
+tokio = { workspace = true, features = ["full", "test-util"] }
+trybuild.workspace = true
+
+[[bench]]
+name = "pipelined_acks"
+harness = false

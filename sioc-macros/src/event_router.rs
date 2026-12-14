@@ -1,138 +1,53 @@
-use crate::attrs::SiocInput;
 use darling::FromDeriveInput;
+use darling::util::{Shape, ShapeSet};
 use proc_macro2::TokenStream;
-use quote::{format_ident, quote};
+use quote::quote;
 
-struct ExpandData {
-    enum_ident: syn::Ident,
-    helper_ident: syn::Ident,
-    visitor_ident: syn::Ident,
-    variants: Vec<(syn::Ident, syn::Type)>,
-}
-
-fn parse_expand_data(input: SiocInput) -> darling::Result<ExpandData> {
-    let enum_ident = input.ident.clone();
-
-    let raw_variants = match input.data {
-        darling::ast::Data::Enum(v) => v,
-        darling::ast::Data::Struct(..) => {
-            return Err(
-                darling::Error::unsupported_shape_with_expected("struct", &"enum")
-                    .with_span(&enum_ident),
-            );
-        }
-    };
-
-    let shape = darling::util::ShapeSet::new([darling::util::Shape::Newtype]);
-    for variant in &raw_variants {
-        shape
-            .check(&variant.fields)
-            .map_err(|e| e.with_span(&variant.ident))?;
-    }
-
-    let variants = raw_variants
-        .into_iter()
-        .map(|v| {
-            let ty = v.fields.into_iter().next().unwrap().ty;
-            (v.ident, ty)
-        })
-        .collect();
-
-    let helper_ident = format_ident!("__{enum_ident}Helper");
-    let visitor_ident = format_ident!("__{enum_ident}Visitor");
-
-    Ok(ExpandData {
-        enum_ident,
-        helper_ident,
-        visitor_ident,
-        variants,
-    })
-}
+use crate::attrs::SiocInput;
 
 pub fn expand(input: &syn::DeriveInput) -> darling::Result<TokenStream> {
     let input = SiocInput::from_derive_input(input)?;
-    let ExpandData {
-        enum_ident,
-        helper_ident,
-        visitor_ident,
-        variants,
-    } = parse_expand_data(input)?;
+    let ident = &input.ident;
+    let darling::ast::Data::Enum(variants) = input.data else {
+        return Err(
+            darling::Error::unsupported_shape_with_expected("struct", &"enum").with_span(ident),
+        );
+    };
+    let shape = ShapeSet::new([Shape::Newtype]);
+    let mut errors = darling::Error::accumulator();
+    let variants: Vec<_> = variants
+        .into_iter()
+        .filter_map(|variant| {
+            errors.handle(
+                shape
+                    .check(&variant.fields)
+                    .map_err(|e| e.with_span(&variant.ident)),
+            )?;
+            let ty = variant.fields.fields.into_iter().next()?.ty;
+            Some((variant.ident, ty))
+        })
+        .collect();
+    errors.finish()?;
 
-    let helper_variants = variants.iter().map(|(vi, ty)| {
-        quote! { #vi(<#ty as ::sioc::prelude::EventHandler>::Payload) }
-    });
-
-    let visit_arms = variants.iter().map(|(vi, ty)| {
+    let handler = quote!(::sioc::prelude::EventHandler);
+    let name =
+        |ty: &syn::Type| quote!(<<#ty as #handler>::Payload as ::sioc::prelude::EventType>::NAME);
+    let try_arms = variants.iter().map(|(variant, ty)| {
+        let name = name(ty);
         quote! {
-            <#ty as ::sioc::prelude::EventHandler>::Payload::NAME => Self::Value::#vi(
-                <#ty as ::sioc::prelude::EventHandler>::Payload::deserialize_payload(&mut seq)?,
-            ),
-        }
-    });
-
-    let all_names = variants
-        .iter()
-        .map(|(_, ty)| quote! { <#ty as ::sioc::prelude::EventHandler>::Payload::NAME });
-
-    let name_arms = variants.iter().map(|(vi, ty)| {
-        quote! {
-            #enum_ident::#vi(_) => <#ty as ::sioc::prelude::EventHandler>::Payload::NAME,
-        }
-    });
-
-    let from_event_arms = variants.iter().map(|(vi, ty)| {
-        quote! {
-            #helper_ident::#vi(args) => {
-                #enum_ident::#vi(<#ty as ::sioc::prelude::EventHandler>::handle(
-                    args,
-                    event.id,
-                    event.attachments,
-                )?)
+            if event_name == #name {
+                return <#ty as #handler>::from_event(event).map(Self::#variant);
             }
         }
     });
+    let name_arms = variants.iter().map(|(variant, ty)| {
+        let name = name(ty);
+        quote!(Self::#variant(_) => #name,)
+    });
+    let (impl_generics, type_generics, where_clause) = input.generics.split_for_impl();
 
     Ok(quote! {
-        enum #helper_ident {
-            #(#helper_variants),*
-        }
-
-        impl<'de> ::serde::Deserialize<'de> for #helper_ident {
-            fn deserialize<D>(deserializer: D) -> ::std::result::Result<Self, D::Error>
-            where
-                D: ::serde::Deserializer<'de>,
-            {
-                deserializer.deserialize_seq(#visitor_ident)
-            }
-        }
-
-        struct #visitor_ident;
-
-        impl<'de> ::serde::de::Visitor<'de> for #visitor_ident {
-            type Value = #helper_ident;
-
-            fn expecting(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
-                f.write_str("a Socket.IO event payload")
-            }
-
-            fn visit_seq<V>(self, mut seq: V) -> ::std::result::Result<Self::Value, V::Error>
-            where
-                V: ::serde::de::SeqAccess<'de>,
-            {
-                let name: &str = seq
-                    .next_element()?
-                    .ok_or_else(|| ::serde::de::Error::invalid_length(0, &"event name"))?;
-
-                Ok(match name {
-                    #(#visit_arms)*
-                    _ => {
-                        return Err(::serde::de::Error::unknown_variant(name, &[#(#all_names),*]));
-                    }
-                })
-            }
-        }
-
-        impl ::sioc::prelude::EventRouter for #enum_ident {
+        impl #impl_generics ::sioc::prelude::EventRouter for #ident #type_generics #where_clause {
             fn name(&self) -> &'static str {
                 match self {
                     #(#name_arms)*
@@ -140,15 +55,13 @@ pub fn expand(input: &syn::DeriveInput) -> darling::Result<TokenStream> {
             }
         }
 
-        impl ::std::convert::TryFrom<::sioc::prelude::DynEvent> for #enum_ident {
+        impl #impl_generics ::std::convert::TryFrom<::sioc::prelude::DynEvent> for #ident #type_generics #where_clause {
             type Error = ::sioc::error::EventError;
 
-            fn try_from(event: ::sioc::prelude::DynEvent) -> ::std::result::Result<Self, Self::Error> {
-                let helper = ::sioc::payload::from_json::<#helper_ident>(&event.payload)?;
-
-                Ok(match helper {
-                    #(#from_event_arms)*
-                })
+            fn try_from(event: ::sioc::prelude::DynEvent) -> ::std::result::Result<Self, ::sioc::error::EventError> {
+                let event_name = ::sioc::payload::event_name(&event.payload)?;
+                #(#try_arms)*
+                ::std::result::Result::Err(::sioc::error::EventError::UnknownEvent(event_name))
             }
         }
     })
@@ -159,33 +72,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn struct_input_returns_error() {
-        let input: syn::DeriveInput = syn::parse_str("struct Foo { x: i32 }").unwrap();
-        expand(&input).unwrap_err();
-    }
-
-    #[test]
-    fn valid_newtype_enum_succeeds() {
-        let input: syn::DeriveInput =
-            syn::parse_str("enum MyRouter { Foo(FooEvent), Bar(BarEvent) }").unwrap();
-        expand(&input).unwrap();
-    }
-
-    #[test]
-    fn named_field_variant_returns_error() {
-        let input: syn::DeriveInput = syn::parse_str("enum MyRouter { Foo { x: i32 } }").unwrap();
-        expand(&input).unwrap_err();
-    }
-
-    #[test]
-    fn unit_variant_returns_error() {
-        let input: syn::DeriveInput = syn::parse_str("enum MyRouter { Foo }").unwrap();
-        expand(&input).unwrap_err();
-    }
-
-    #[test]
-    fn multi_field_tuple_variant_returns_error() {
-        let input: syn::DeriveInput = syn::parse_str("enum MyRouter { Foo(i32, String) }").unwrap();
-        expand(&input).unwrap_err();
+    fn accepts_only_enums_of_newtype_variants() {
+        let expand = |source| expand(&syn::parse_str(source).unwrap());
+        expand("enum Router { A(Event<A>), B(Event<B>) }").unwrap();
+        for source in [
+            "struct Router { a: i32 }",
+            "enum Router { A { a: i32 } }",
+            "enum Router { A }",
+            "enum Router { A(i32, i32) }",
+        ] {
+            expand(source).unwrap_err();
+        }
     }
 }

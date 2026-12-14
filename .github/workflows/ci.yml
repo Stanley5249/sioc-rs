@@ -1,10 +1,18 @@
 name: CI
 on:
   push:
-    branches: [main]
-    tags: ["v*"]
+    branches: [main, dev]
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
   pull_request:
   workflow_dispatch:
+
+# CI runs raw commands with full or GitHub-annotated output, and enforces
+# every lockfile. Keep tool versions, targets, and test filters in sync with
+# the justfile, whose recipes stay quiet.
+env:
+  NEXTEST_PROFILE: ci
+  # Only long-lived branches save Rust caches.
+  CACHE_SAVE: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}
 
 permissions:
   contents: read
@@ -13,162 +21,172 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
+# actions-rust-lang/setup-rust-toolchain reads rust-toolchain.toml, caches
+# with rust-cache, annotates cargo and rustfmt output, and sets
+# CARGO_BUILD_WARNINGS=deny, which fails clippy and rustdoc on warnings.
 jobs:
-  deny:
+  format:
     timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      # Keep the nightly pin in sync with rustfmt_toolchain in the justfile.
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: nightly-2026-12-10
+          components: rustfmt
+          cache: false
       - uses: taiki-e/install-action@v2
         with:
-          tool: just, cargo-deny
-      - run: just deny
+          tool: just
+      - run: cargo fmt --all --check
+      - if: ${{ !cancelled() }}
+        run: just --fmt --check && just --fmt --check --justfile examples/justfile
+
+  rust-lint:
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache-save-if: ${{ env.CACHE_SAVE }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - run: cargo clippy --locked --workspace --all-targets
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --locked --workspace --all-targets --all-features
+      # Each TLS feature has its own code.
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --locked -p sioc --all-targets --no-default-features
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --locked -p sioc --all-targets --no-default-features --features native-tls
+      - if: ${{ !cancelled() }}
+        run: cargo doc --locked --no-deps --workspace --lib --examples
+      - if: ${{ !cancelled() }}
+        run: cargo deny --locked check
+
+  python:
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    env:
+      UV_LOCKED: 1
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - run: uv run ruff format --check
+      - if: ${{ !cancelled() }}
+        run: uv run ruff check --output-format=github
+      - if: ${{ !cancelled() }}
+        run: uv run pyrefly check --output-format=github --min-severity warn
+
+  js:
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      - run: bun ci
+      - run: bun run oxfmt --check
+      # .oxlintrc.json enables type-aware rules and denies warnings.
+      - if: ${{ !cancelled() }}
+        run: bun run oxlint --format=github
 
   msrv:
     timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.88
-      - uses: Swatinem/rust-cache@v2
+      # Keep in sync with rust-version in Cargo.toml and msrv in the justfile.
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just
-      - run: just msrv
+          toolchain: "1.89"
+          cache-save-if: ${{ env.CACHE_SAVE }}
+      - run: cargo check --locked --workspace --all-targets
+      # The lockfile resolves within the MSRV, but a new dependent may get
+      # the latest versions, so check the published crates with those too.
+      - run: cargo update --config 'resolver.incompatible-rust-versions="allow"'
+      - run: cargo check -p sioc -p sioc-macros
 
-  # Later steps run with `!cancelled()` so one failing check does not hide
-  # the next one's results.
-  lint:
-    timeout-minutes: 20
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just
-      - run: just fmt-check-rs
-      - if: ${{ !cancelled() }}
-        run: just lint
-
-  lint-py:
-    timeout-minutes: 10
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v7
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just
-      - run: just fmt-check-py
-      - if: ${{ !cancelled() }}
-        run: just lint-py
-
-  lint-js:
-    timeout-minutes: 10
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: oven-sh/setup-bun@v2
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just
-      - run: bun install --frozen-lockfile
-      - run: just fmt-check-js
-      - if: ${{ !cancelled() }}
-        run: just lint-js
-
-  # Smoke runs here because `just test` already built the example client.
+  # Reference-server tests share the compiled Rust test binaries.
   test:
     timeout-minutes: 30
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+          # Compile errors match on every platform, and trybuild takes
+          # minutes on a cold Windows runner, so only Linux checks them.
+          - os: windows-latest
+            filter: -E 'not test(misused_derives_point_at_the_mistake)'
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: astral-sh/setup-uv@v7
+          cache-save-if: ${{ env.CACHE_SAVE }}
       - uses: oven-sh/setup-bun@v2
       - uses: taiki-e/install-action@v2
         with:
-          tool: just
-      - run: bun install --frozen-lockfile
-      - run: just test
+          tool: cargo-nextest
+      - run: bun ci
+      # This enables every ignored test, so review new ones before adding them.
+      - run: cargo nextest run --locked --workspace --all-targets --run-ignored all ${{ matrix.filter }}
       - if: ${{ !cancelled() }}
-        run: just smoke
+        run: cargo test --locked --workspace --doc
 
   coverage:
     timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           components: llvm-tools-preview
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-save-if: ${{ env.CACHE_SAVE }}
       - uses: taiki-e/install-action@v2
         with:
-          tool: just, cargo-llvm-cov
-      - run: just coverage
+          tool: cargo-llvm-cov, cargo-nextest
+      - uses: oven-sh/setup-bun@v2
+      - run: bun ci
+      # trybuild compiles in child processes, which add no coverage.
+      - run: cargo llvm-cov nextest --locked --workspace --all-targets --run-ignored all --lcov --output-path lcov.info -E 'not test(misused_derives_point_at_the_mistake)'
       - uses: codecov/codecov-action@v7
         with:
           files: lcov.info
           fail_ci_if_error: true
 
-  doc:
-    timeout-minutes: 20
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just
-      - run: just doc
-
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [deny, msrv, lint, lint-py, lint-js, test, doc]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [format, rust-lint, python, js, msrv, test]
     runs-on: ubuntu-latest
+    environment: publish
     permissions:
       contents: write
-    env:
-      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+      id-token: write
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo publish -p eioc
-      - run: cargo publish -p sioc-macros
-      - run: cargo publish -p sioc
+          cache-save-if: false
       - uses: orhun/git-cliff-action@v4
         with:
-          args: --latest
+          args: --offline --current
         env:
           OUTPUT: CHANGELOG.md
-          GITHUB_REPO: ${{ github.repository }}
-      - run: gh release create ${{ github.ref_name }} --title ${{ github.ref_name }} --notes-file CHANGELOG.md
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      - name: Publish both crates at the tagged version
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          cargo publish --locked -p "sioc-macros@$version" -p "sioc@$version"
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file CHANGELOG.md
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

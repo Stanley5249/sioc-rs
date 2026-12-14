@@ -4,7 +4,6 @@ updates:
     directory: /
     schedule:
       interval: weekly
-      day: monday
       time: "09:00"
       timezone: Asia/Taipei
     open-pull-requests-limit: 3
@@ -20,25 +19,21 @@ updates:
     directory: /
     schedule:
       interval: weekly
-      day: monday
       time: "09:00"
       timezone: Asia/Taipei
     open-pull-requests-limit: 3
     commit-message:
       prefix: ci
       include: scope
-    ignore:
-      - dependency-name: dtolnay/rust-toolchain
     groups:
       actions-minor-patch:
         patterns: ["*"]
         update-types: [minor, patch]
 
   - package-ecosystem: uv
-    directory: /examples/quick-start
+    directory: /
     schedule:
       interval: weekly
-      day: monday
       time: "09:00"
       timezone: Asia/Taipei
     open-pull-requests-limit: 3
@@ -47,5 +42,20 @@ updates:
       include: scope
     groups:
       uv-minor-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  - package-ecosystem: bun
+    directory: /
+    schedule:
+      interval: weekly
+      time: "09:00"
+      timezone: Asia/Taipei
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: build
+      include: scope
+    groups:
+      bun-minor-patch:
         patterns: ["*"]
         update-types: [minor, patch]
