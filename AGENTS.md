@@ -1,4 +1,4 @@
-# sioc-rs
+# Agent instructions
 
 A Socket.IO client for Rust. The crate READMEs describe each layer and its protocol revision, and module docs identify the JavaScript references.
 
