@@ -35,19 +35,26 @@ async fn serve(first: String) -> (Result<Engine, SessionError>, Server) {
     tokio::join!(open(config), server)
 }
 
-async fn next(server: &mut (impl Stream<Item = tungstenite::Result<Frame>> + Unpin)) -> Frame {
-    tokio::time::timeout(Duration::from_secs(5), server.next())
-        .await
-        .expect("the client sends a frame")
-        .unwrap()
-        .unwrap()
+async fn next(
+    server: &mut (impl Stream<Item = tungstenite::Result<Frame>> + Unpin),
+) -> Result<Frame, Box<dyn std::error::Error>> {
+    Ok(tokio::time::timeout(Duration::from_secs(5), server.next())
+        .await?
+        .ok_or("stream ended before the next frame")??)
 }
 
 /// Reads the close frame and answers it, because the client waits for that.
-async fn expect_close(server: &mut (impl Stream<Item = tungstenite::Result<Frame>> + Unpin)) {
-    assert!(matches!(next(server).await, Frame::Close(_)));
-    let end = tokio::time::timeout(Duration::from_secs(5), server.next()).await;
-    assert!(matches!(end, Ok(None)));
+async fn expect_close(
+    server: &mut (impl Stream<Item = tungstenite::Result<Frame>> + Unpin),
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !matches!(next(server).await?, Frame::Close(_)) {
+        return Err("expected a close frame".into());
+    }
+    if let Some(frame) = tokio::time::timeout(Duration::from_secs(5), server.next()).await? {
+        frame?;
+        return Err("received a frame after close".into());
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -66,19 +73,19 @@ async fn messages_pings_and_close_cross_the_websocket() {
         engine.server_rx.recv().await,
         Some(ServerMessage::Binary(Bytes::from_static(b"\x01")))
     );
-    assert_eq!(next(&mut server).await, Frame::text("3"));
+    assert_eq!(next(&mut server).await.unwrap(), Frame::text("3"));
 
     let message = ClientMessage {
         text: "x".into(),
         attachments: vec![Bytes::from_static(b"a")],
     };
     engine.client_tx.send(message).await.unwrap();
-    assert_eq!(next(&mut server).await, Frame::text("4x"));
-    assert_eq!(next(&mut server).await, Frame::binary(&b"a"[..]));
+    assert_eq!(next(&mut server).await.unwrap(), Frame::text("4x"));
+    assert_eq!(next(&mut server).await.unwrap(), Frame::binary(&b"a"[..]));
 
     let close = tokio::spawn(engine.close());
-    assert_eq!(next(&mut server).await, Frame::text("1"));
-    expect_close(&mut server).await;
+    assert_eq!(next(&mut server).await.unwrap(), Frame::text("1"));
+    expect_close(&mut server).await.unwrap();
     close.await.unwrap();
 }
 
@@ -188,15 +195,21 @@ async fn websocket_batches_keep_binary_groups_in_order_and_flush_before_close() 
     };
     let receive = async {
         for i in 0..40 {
-            assert_eq!(next(&mut server).await, Frame::text(format!("4{i}")));
+            assert_eq!(
+                next(&mut server).await.unwrap(),
+                Frame::text(format!("4{i}"))
+            );
             if i == 16 {
                 for _ in 0..2 {
-                    assert_eq!(next(&mut server).await, Frame::binary(data.clone()));
+                    assert_eq!(
+                        next(&mut server).await.unwrap(),
+                        Frame::binary(data.clone())
+                    );
                 }
             }
         }
-        assert_eq!(next(&mut server).await, Frame::text("1"));
-        expect_close(&mut server).await;
+        assert_eq!(next(&mut server).await.unwrap(), Frame::text("1"));
+        expect_close(&mut server).await.unwrap();
     };
     tokio::join!(send, receive);
 }
@@ -273,9 +286,9 @@ async fn close_drains_unread_frames_so_the_server_gets_every_packet() {
     let close = tokio::spawn(engine.close());
     // Let a reset, if any, arrive before the server reads.
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(next(&mut stream).await, Frame::text("4x"));
-    assert_eq!(next(&mut stream).await, Frame::text("1"));
-    expect_close(&mut stream).await;
+    assert_eq!(next(&mut stream).await.unwrap(), Frame::text("4x"));
+    assert_eq!(next(&mut stream).await.unwrap(), Frame::text("1"));
+    expect_close(&mut stream).await.unwrap();
     let error = flood.await.unwrap();
     assert!(
         !matches!(error, tungstenite::Error::Io(_)),
@@ -290,7 +303,7 @@ async fn a_session_that_ends_otherwise_still_sends_a_close_frame() {
         let (engine, mut server) = serve(handshake_packet(60_000, 60_000)).await;
         server.send(close).await.unwrap();
         assert!(matches!(engine.unwrap().task.await, Ok(Ok(()))));
-        assert!(matches!(next(&mut server).await, Frame::Close(_)));
+        assert!(matches!(next(&mut server).await.unwrap(), Frame::Close(_)));
     }
 
     let (engine, mut server) = serve(handshake_packet(20, 20)).await;
@@ -298,5 +311,5 @@ async fn a_session_that_ends_otherwise_still_sends_a_close_frame() {
         engine.unwrap().task.await,
         Ok(Err(SessionError::Failure(TerminalError::HeartbeatTimeout)))
     ));
-    assert!(matches!(next(&mut server).await, Frame::Close(_)));
+    assert!(matches!(next(&mut server).await.unwrap(), Frame::Close(_)));
 }
