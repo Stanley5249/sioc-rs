@@ -86,7 +86,7 @@ impl Default for ReconnectionConfig {
 /// use sioc::prelude::*;
 ///
 /// let client = ClientBuilder::new("http://localhost:3000".parse()?).open()?;
-/// let (tx, mut rx) = client.connect("/")?;
+/// let (tx, mut rx) = client.socket().connect()?;
 /// # Ok(())
 /// # }
 /// ```
@@ -272,17 +272,18 @@ impl Client {
         }
     }
 
-    /// Configures namespace `ns`, like `Manager.socket`. Use `/` for the root.
-    /// Names start with `/` and cannot contain a comma or U+001E.
-    pub fn socket(&self, ns: impl Into<ByteString>) -> SocketBuilder<'_> {
+    /// Configures a socket for the root namespace `/`.
+    /// Use [`SocketBuilder::namespace`] to select another namespace.
+    pub fn socket(&self) -> SocketBuilder<'_> {
         SocketBuilder {
             client: self,
-            ns: ns.into(),
+            ns: ByteString::from_static("/"),
             auth: Ok(ByteString::new()),
         }
     }
 
     /// Connects to namespace `ns` without an auth payload.
+    /// See [`SocketBuilder::namespace`] for how the name is stored.
     ///
     /// # Errors
     ///
@@ -291,7 +292,7 @@ impl Client {
         &self,
         ns: impl Into<ByteString>,
     ) -> Result<(SocketSender, SocketReceiver), SocketError> {
-        self.socket(ns).connect()
+        self.socket().namespace(ns).connect()
     }
 
     /// Drops the client and waits until its last namespace closes and its
@@ -318,7 +319,7 @@ impl Client {
 /// ```rust,no_run
 /// # fn run(client: sioc::prelude::Client) -> sioc::error::Result<()> {
 /// let auth = serde_json::json!({ "token": "secret" });
-/// let (tx, mut rx) = client.socket("/chat").auth(&auth).connect()?;
+/// let (tx, mut rx) = client.socket().namespace("/chat").auth(&auth).connect()?;
 /// # Ok(())
 /// # }
 /// ```
@@ -340,6 +341,16 @@ impl std::fmt::Debug for SocketBuilder<'_> {
 }
 
 impl SocketBuilder<'_> {
+    /// Selects the namespace. Names start with `/` and cannot contain a comma
+    /// or U+001E.
+    ///
+    /// Passing a `&str` copies the name. [`ByteString::from_static`] avoids
+    /// the copy for string literals.
+    pub fn namespace(mut self, ns: impl Into<ByteString>) -> Self {
+        self.ns = ns.into();
+        self
+    }
+
     /// Sets the CONNECT payload, like the `auth` option, which the client
     /// sends again on every reconnection. It must serialize to a JSON object.
     pub fn auth<T: serde::Serialize>(mut self, auth: &T) -> Self {

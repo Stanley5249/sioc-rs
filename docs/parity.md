@@ -10,7 +10,7 @@ Most differences come from two Rust choices. Every queue is bounded, so a full q
 
 Implemented:
 
-- Namespaces multiplexed over one engine, with `client.socket(ns).auth(&value).connect()` for `manager.socket(nsp, { auth })` followed by `socket.connect()`.
+- Namespaces multiplexed over one engine, with `client.socket().namespace(ns).auth(&value).connect()` for `manager.socket(nsp, { auth })` followed by `socket.connect()`.
 - Events, acks in both directions, and binary attachments, typed by the derive macros.
 - Ack timeouts through `AckHandle::timeout`.
 - Reconnection with the same backoff options, and CONNECT again for every namespace after a reconnection.

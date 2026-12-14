@@ -22,7 +22,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = ClientBuilder::new(Url::parse("http://localhost:3000")?)
         .reconnection(None)
         .open()?;
-    let (tx, mut rx) = client.connect("/")?;
+    let (tx, mut rx) = client.socket().connect()?;
     match rx.recv().await {
         Some(ServerPacket::Connect(info)) => println!("connected as {}", info.sid),
         Some(ServerPacket::ConnectError(error)) => eprintln!("refused: {error}"),
@@ -88,7 +88,7 @@ enum Incoming {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = ClientBuilder::new("http://localhost:3000".parse()?).open()?;
-    let (tx, mut rx) = client.connect("/")?;
+    let (tx, mut rx) = client.socket().connect()?;
     tx.emit(Echo(42)).await?;
     loop {
         match rx.listen::<Incoming>().await {

@@ -14,14 +14,14 @@ use url::Url;
 
 let url = Url::parse("http://localhost:3000")?;
 let client = ClientBuilder::new(url).open()?;
-let (tx, mut rx) = client.connect("/")?;
+let (tx, mut rx) = client.socket().connect()?;
 ```
 
 To send an auth payload with the CONNECT, like socket.io-client's `auth` option, use `client.socket`. The payload must serialize to a JSON object.
 
 ```rust
 let auth = serde_json::json!({ "token": "secret" });
-let (tx, mut rx) = client.socket("/admin").auth(&auth).connect()?;
+let (tx, mut rx) = client.socket().namespace("/admin").auth(&auth).connect()?;
 ```
 
 ### Emit

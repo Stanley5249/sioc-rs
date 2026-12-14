@@ -172,7 +172,13 @@ async fn a_confirmed_namespace_exchanges_events_and_acks() {
     );
 
     let auth = json!({ "token": 1 });
-    let (tx, mut rx) = rig.client.socket("/a").auth(&auth).connect().unwrap();
+    let (tx, mut rx) = rig
+        .client
+        .socket()
+        .namespace("/a")
+        .auth(&auth)
+        .connect()
+        .unwrap();
     let mut session = rig.accept().await;
     session.expect(r#"0/a,{"token":1}"#).await;
     session.send(r#"0/a,{"sid":"s","pid":"p"}"#).await;
@@ -233,7 +239,7 @@ async fn a_confirmed_namespace_exchanges_events_and_acks() {
 #[tokio::test(start_paused = true)]
 async fn events_wait_for_the_namespace_confirmation() {
     let mut rig = Rig::new();
-    let (tx, mut rx) = rig.client.connect("/").unwrap();
+    let (tx, mut rx) = rig.client.socket().connect().unwrap();
     // Before the engine opens, and before the server confirms.
     tx.send(event("[1]")).await.unwrap();
     let mut session = rig.accept().await;
@@ -254,7 +260,13 @@ async fn events_wait_for_the_namespace_confirmation() {
 async fn a_dropped_session_reconnects_and_keeps_unsent_events() {
     let mut rig = Rig::new();
     let auth = json!({ "token": 1 });
-    let (tx, mut rx) = rig.client.socket("/a").auth(&auth).connect().unwrap();
+    let (tx, mut rx) = rig
+        .client
+        .socket()
+        .namespace("/a")
+        .auth(&auth)
+        .connect()
+        .unwrap();
     let mut session = rig.accept().await;
     session.expect(r#"0/a,{"token":1}"#).await;
     session.send(r#"0/a,{"sid":"s"}"#).await;
@@ -509,7 +521,8 @@ async fn debug_omits_auth_and_queued_payloads() {
     let rig = Rig::new();
     let (tx, _) = rig
         .client
-        .socket("/private")
+        .socket()
+        .namespace("/private")
         .auth(&json!({"token":"secret"}))
         .connect()
         .unwrap();
@@ -592,7 +605,8 @@ async fn replacement_auth_waits_for_the_previous_connect_to_settle() {
         old.disconnect();
         let (_new, mut rx) = rig
             .client
-            .socket("/x")
+            .socket()
+            .namespace("/x")
             .auth(&json!({"user":2}))
             .connect()
             .unwrap();

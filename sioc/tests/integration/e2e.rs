@@ -324,7 +324,12 @@ async fn refused_reconnection_closes_namespace() {
         let client = server.client(transport, capacity);
         let (tx, mut rx) = fixtures::connected(&client, "/").await;
         let auth = serde_json::json!({ "token": format!("{transport:?}-{capacity}") });
-        let (once_tx, mut once_rx) = client.socket("/once").auth(&auth).connect().unwrap();
+        let (once_tx, mut once_rx) = client
+            .socket()
+            .namespace("/once")
+            .auth(&auth)
+            .connect()
+            .unwrap();
         next_connect(&mut once_rx).await;
 
         tx.emit(CloseEngine).await.unwrap();

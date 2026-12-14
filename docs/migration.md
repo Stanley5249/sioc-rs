@@ -5,7 +5,7 @@ Use Rust 1.89 or later and depend on `sioc = "0.6"`. Remove the `eioc` dependenc
 ## Connection lifecycle
 
 - Replace `Client::builder(url)` with `ClientBuilder::new(url)`. Pass a `url::Url`. The connection opens with the first namespace and closes when the last one disconnects.
-- Remove `.await` from `client.connect(ns)` and `tx.disconnect()`. Replace `connect_with` with `client.socket(ns).auth(&value).connect()`. Auth must serialize to a JSON object.
+- Remove `.await` from `client.connect(ns)` and `tx.disconnect()`. Use `client.socket().connect()` for the root namespace. Replace `connect_with` with `client.socket().namespace(ns).auth(&value).connect()`. Auth must serialize to a JSON object.
 - Namespace names must start with `/` and cannot contain a comma or U+001E. Trying to open a namespace twice returns `SocketError::NamespaceConflict`.
 - Each handshake has a 20-second timeout. The client retries connection failures indefinitely with backoff. Use `.timeout(None)` to disable the deadline or `.reconnection(None)` to disable retries. A new `ServerPacket::Connect` confirms each reconnection.
 - In 0.5, a lost connection ended the receiver. Now the receiver stays open while the client reconnects, and the server sees a new session. If your state belongs to one server session, such as a joined room, set `.reconnection(None)` or treat each later `Connect` as a fresh start.
