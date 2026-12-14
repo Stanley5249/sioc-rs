@@ -42,7 +42,7 @@ Drain every receiver. Queue capacities count items, so applications must limit p
 
 ## Typed events and acks
 
-This server echoes each number and acknowledges a request for the total. Save the code as `server.mjs`, run `bun add socket.io@4`, then start it with `bun server.mjs`.
+This server echoes each number and acknowledges a request for the total. Install [Bun](https://bun.sh/docs/installation) and save the code as `server.mjs`. Run `bun add socket.io@4`, then start the server with `bun server.mjs`.
 
 ```js
 import { Server } from "socket.io";

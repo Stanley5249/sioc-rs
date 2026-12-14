@@ -6,7 +6,7 @@ Install [Rust with rustup](https://rustup.rs/), [just](https://just.systems/man/
 
 Run `just install` from the repository root to install the pinned nightly formatter. The rest of the build uses stable Rust.
 
-For `just ci-all`, install [Bun](https://bun.sh/docs/installation) for the JavaScript server and [uv](https://docs.astral.sh/uv/getting-started/installation/) for the Python example. Run `just install-all` instead of `just install` to set up the formatter and both environments.
+For `just ci-all`, install [Bun](https://bun.sh/docs/installation) for the JavaScript server and [uv](https://docs.astral.sh/uv/getting-started/installation/) for the Python example. Run `just install-all` to set up the formatter and both environments.
 
 ## Check a change
 
@@ -22,13 +22,13 @@ just _nextest -E 'test(ack)'
 
 ### Optional checks
 
-- `just msrv` needs the Rust toolchain named by `msrv` in the [justfile](justfile).
+- `just msrv` needs the Rust toolchain named by `msrv` in the `justfile`.
 - `just deny` needs [cargo-deny](https://embarkstudios.github.io/cargo-deny/cli/index.html).
 - `just coverage` runs the Bun tests too. Install [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov#installation) and run `rustup component add llvm-tools-preview`.
 
 ### WebSocket throughput
 
-Install [cargo-nextest 0.9.117 or newer](https://nexte.st/docs/features/benchmarks/) and run `bun install`. Then run the benchmarks on an idle machine.
+Use [cargo-nextest 0.9.117 or newer](https://nexte.st/docs/features/benchmarks/) and run `bun install`. Then run the benchmarks on an idle machine.
 
 ```sh
 cargo nextest bench --workspace --all-targets
@@ -84,18 +84,14 @@ BREAKING CHANGE: Retries are unlimited by default. Use
 ## References
 
 - In commit messages and GitHub conversations, use a unique seven-character commit hash or an issue or pull request number prefixed with #. Leave the reference as plain text so GitHub can link it.
-- In repository Markdown, use reference-style links such as [a0d9a07] and [#38]. Work the reference into the sentence and put its URL at the end of the file. Use the same short hash in the label and URL. Check that it still resolves after a history rewrite.
-- Use relative links for repository files and explicit links for external resources. In a breaking change footer, write docs/migration.md as plain text. Git-cliff turns that path into a link.
+- In Markdown, link issues, pull requests and commits explicitly. Use relative links for repository files. Prefer reference-style links when long URLs interrupt the text.
+- Write `docs/migration.md` as plain text in a breaking change footer. Git-cliff turns it into a link.
 - Keep explicit links in generated release notes. Show seven characters for each commit and link to the full hash. Link files at the release tag.
 
 ## Releases
 
-The maintainer updates the workspace version and both local dependency requirements in [Cargo.toml](Cargo.toml), refreshes [Cargo.lock](Cargo.lock) and checks the [migration guide](docs/migration.md). Update the [installation instructions](README.md#installation) to use the new crates.io version.
+Update the workspace version and both local dependency requirements in `Cargo.toml`. Refresh `Cargo.lock`, review the [migration guide](docs/migration.md) and update the [installation command](README.md#installation) for crates.io.
 
-Preview the notes with `git cliff --unreleased --tag vX.Y.Z` and run `cargo publish --locked --dry-run -p sioc-macros -p sioc` from a clean checkout. Pushing the matching tag starts the [release job](.github/workflows/ci.yml), which publishes both crates through [Trusted Publishing] and creates the GitHub release.
+Preview the notes with `git cliff --unreleased --tag vX.Y.Z` and run `cargo publish --locked --dry-run -p sioc-macros -p sioc` from a clean checkout. Pushing the matching tag starts the [release job](.github/workflows/ci.yml), which publishes both crates through [Trusted Publishing](https://crates.io/docs/trusted-publishing) and creates the GitHub release.
 
 If the job fails, check crates.io and GitHub first. Retry only the missing step from the same tag.
-
-[a0d9a07]: https://github.com/Stanley5249/sioc-rs/commit/a0d9a07
-[#38]: https://github.com/Stanley5249/sioc-rs/issues/38
-[Trusted Publishing]: https://crates.io/docs/trusted-publishing

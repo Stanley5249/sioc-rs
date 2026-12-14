@@ -1,7 +1,5 @@
-# Examples
+# Agent instructions
 
-## Rules
-
-- Read [`examples/README.md`](README.md) and each example's documentation before changes.
+- Read the [examples guide](README.md) and the relevant example README before making changes.
 - Give Python and TypeScript scripts a main entry point.
-- After changes, sync the example's documentation, its recipes in [`examples/justfile`](justfile), and CI.
+- Keep the example, its README, the recipes in `examples/justfile` and CI in sync.

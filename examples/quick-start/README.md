@@ -1,8 +1,8 @@
 # Quick start
 
-The [chat client](client.rs) joins a room, talks to a bot and shares an image. Use [`server.ts`](server.ts) with the reference JavaScript server, which needs [Bun](https://bun.sh/docs/installation), or [`server.py`](server.py) with `python-socketio`, which needs [uv](https://docs.astral.sh/uv/getting-started/installation/). The bot stands in for other room members, so one client still sees broadcasts.
+The [Rust client](client.rs) joins a room, sends a message and shares an image. A bot replies so you can try the example on your own.
 
-From the workspace root, start one server, which listens on `127.0.0.1:3000`:
+From the workspace root, start the [JavaScript server](server.ts) or the [Python server](server.py). Both listen on `127.0.0.1:3000`. The first needs [Bun](https://bun.sh/docs/installation) and the second needs [uv](https://docs.astral.sh/uv/getting-started/installation/).
 
 ```sh
 bun install && bun examples/quick-start/server.ts
@@ -10,13 +10,13 @@ bun install && bun examples/quick-start/server.ts
 uv run python examples/quick-start/server.py
 ```
 
-Then run the client in a second terminal:
+Run the client in a second terminal.
 
 ```sh
 just examples::quick-start
 ```
 
-Each side logs only the events it receives, with an arrow pointing at the receiver:
+Each side logs the events it receives. The arrow points to the receiver.
 
 ```text
 server <- join      ferris wants room "rust"

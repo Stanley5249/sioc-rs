@@ -24,7 +24,7 @@
 
 ## Style
 
-[`rustfmt.toml`](../rustfmt.toml), Clippy, and the workspace lints cover formatting, imports, and missing docs. Write a Cargo requirement to its leftmost nonzero component, such as `"1"` or `"0.7"`, and let the lockfile pin exact versions.
+`rustfmt.toml`, Clippy, and the workspace lints cover formatting, imports, and missing docs. Write a Cargo requirement to its leftmost nonzero component, such as `"1"` or `"0.7"`, and let the lockfile pin exact versions.
 
 ## Tests
 
@@ -35,8 +35,8 @@
 
 ## Changes that go together
 
-- Explain local invariants in the module. Record a rejected design in [`docs/decisions.md`](decisions.md) when the reason would otherwise be easy to lose. Keep deliberate JavaScript differences in [`docs/parity.md`](parity.md).
-- For public API changes, update the [Quick start](../README.md#quick-start), [examples](../examples/README.md) and doctests. Run the Quick start separately because rustdoc skips the root README. Explain breaking changes in the [migration guide](migration.md).
-- [`justfile`](../justfile) and [`.github/workflows/ci.yml`](../.github/workflows/ci.yml): the same tool versions, test filters, and coverage options.
-- The rustfmt nightly version: [`justfile`](../justfile), [`.github/workflows/ci.yml`](../.github/workflows/ci.yml), and [`.zed/settings.json`](../.zed/settings.json).
-- The MSRV: `rust-version` in [`Cargo.toml`](../Cargo.toml), `msrv` in [`justfile`](../justfile), [`.github/workflows/ci.yml`](../.github/workflows/ci.yml), and the [`README.md`](../README.md) badge.
+- Explain local invariants in the module. Record rejected approaches in the [decision log](decisions.md) when the reason would otherwise be easy to lose. Keep the [protocol comparison](parity.md) up to date when behavior differs from the JavaScript client.
+- Update the [Quick start](../README.md#quick-start), examples and doctests when the public API changes. Run the Quick start separately because rustdoc skips the root README. Explain breaking changes in the [migration guide](migration.md).
+- Keep tool versions, test filters and coverage options in the `justfile` and CI in sync.
+- Pin the same rustfmt nightly in the `justfile`, CI and Zed settings.
+- Match the MSRV in the `justfile`, CI and README badge to `rust-version` in `Cargo.toml`.
