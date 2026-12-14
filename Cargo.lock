@@ -408,9 +408,9 @@ dependencies = [
 
 [[package]]
 name = "engineioxide"
-version = "0.17.7"
+version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0235543b6e1a5fef2a8a7871ae410d5d1c440d8ced9217ec0f1b344edfe30673"
+checksum = "86e5b3df38505ee37ae912d4064d3780058a6cd186945799bc71b6a77684ae85"
 dependencies = [
  "bytes",
  "engineioxide-core",
@@ -431,13 +431,14 @@ dependencies = [
  "tokio-util",
  "tower-layer",
  "tower-service",
+ "tracing",
 ]
 
 [[package]]
 name = "engineioxide-core"
-version = "0.2.2"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06c5f98b2d2338ec0713bc222c753bfd18746bd76cbb115afa18aa07c6096553"
+checksum = "32a39b5848f78dc86312da89d81ebeb6f42e913d803b99f7d9ed49a84a036291"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -450,6 +451,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smallvec",
+ "tracing",
 ]
 
 [[package]]
@@ -1828,9 +1830,9 @@ dependencies = [
 
 [[package]]
 name = "socketioxide"
-version = "0.18.7"
+version = "0.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d23ebfa62e73bcc05c40301f8b4cb8400489400c5e794e789300a04fd28a3b8"
+checksum = "0c3b366b26a08f2a22c4203e3baf0a94ba353fd07b170f225bd7af01e592b10e"
 dependencies = [
  "bytes",
  "engineioxide",
@@ -1848,13 +1850,14 @@ dependencies = [
  "tokio",
  "tower-layer",
  "tower-service",
+ "tracing",
 ]
 
 [[package]]
 name = "socketioxide-core"
-version = "0.19.0"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35b1fd1f6de17dab074b59b59bda5e816afb2bc61406588bb1add8273b334800"
+checksum = "0b133981e397d7cb65d2d264cbfa73397dd2f38c1a4aa3610f6f742f4be0947f"
 dependencies = [
  "arbitrary",
  "bytes",
@@ -1867,9 +1870,9 @@ dependencies = [
 
 [[package]]
 name = "socketioxide-parser-common"
-version = "0.17.2"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a312f6f7686f60e83c1fc9d813c667866db1d345bfd91dda23db4c685112f996"
+checksum = "e72be44b0abae6cd904ee87a3b8a92ec1eed7cf6bbc7e22a963c0ec24d309fcb"
 dependencies = [
  "bytes",
  "itoa",

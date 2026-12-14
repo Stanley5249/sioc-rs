@@ -33,6 +33,6 @@ url.workspace = true
 
 [dev-dependencies]
 axum = "0.8.9"
-socketioxide = "0.18.3"
+socketioxide = "0.19.1"
 tokio = { workspace = true, features = ["full"] }
 url.workspace = true
