@@ -13,7 +13,7 @@ use url::Url;
 use super::packet::{Handshake, MAX_BATCH, Packet, decode_payload, encode_payload};
 use super::websocket::{self, WebSocketConnector};
 use super::{Config, Reader, Transport, Writer};
-use crate::error::ConnectionError;
+use crate::error::SessionError;
 
 /// Why a polling loop stopped.
 enum Flow {
@@ -27,11 +27,11 @@ enum Flow {
 /// session delivers first.
 pub(super) async fn handshake<C>(
     config: &Config<C>,
-) -> Result<(Url, Handshake, IntoIter<Packet>), ConnectionError> {
+) -> Result<(Url, Handshake, IntoIter<Packet>), SessionError> {
     let mut url = Transport::Polling.url(&config.url, None)?;
     let mut packets = get(&config.http, &url).await?.into_iter();
     let Some(Packet::Open(handshake)) = packets.next() else {
-        return Err(ConnectionError::Protocol("expected an Open packet"));
+        return Err(SessionError::Protocol("expected an Open packet"));
     };
     url.query_pairs_mut().append_pair("sid", &handshake.sid);
     Ok((url, handshake, packets))
@@ -47,7 +47,7 @@ pub(super) async fn run<C: WebSocketConnector>(
     handshake: Handshake,
     rest: IntoIter<Packet>,
     (mut reader, mut writer): (Reader, Writer),
-) -> Result<(), ConnectionError> {
+) -> Result<(), SessionError> {
     let stream = {
         let pause = CancellationToken::new();
         let mut polls = pin!(poll(
@@ -93,7 +93,7 @@ async fn poll(
     reader: &mut Reader,
     writer: &mut Writer,
     pause: &CancellationToken,
-) -> Result<Flow, ConnectionError> {
+) -> Result<Flow, SessionError> {
     let mut posts = pin!(write(http, url, max_payload, writer, pause));
     {
         let mut gets = pin!(read(http, url, rest, reader, pause));
@@ -119,7 +119,7 @@ async fn read(
     mut packets: IntoIter<Packet>,
     reader: &mut Reader,
     pause: &CancellationToken,
-) -> Result<Flow, ConnectionError> {
+) -> Result<Flow, SessionError> {
     // A full channel during the first response must still allow POSTs.
     loop {
         for packet in packets {
@@ -142,7 +142,7 @@ async fn write(
     max_payload: u64,
     writer: &mut Writer,
     pause: &CancellationToken,
-) -> Result<Flow, ConnectionError> {
+) -> Result<Flow, SessionError> {
     let mut queue = VecDeque::new();
     loop {
         if queue.is_empty() {
@@ -169,15 +169,15 @@ async fn write(
     }
 }
 
-async fn get(http: &reqwest::Client, url: &Url) -> Result<Vec<Packet>, ConnectionError> {
+async fn get(http: &reqwest::Client, url: &Url) -> Result<Vec<Packet>, SessionError> {
     let response = http.get(url.clone()).send().await?.error_for_status()?;
     let body = ByteString::try_from(response.bytes().await?)
-        .map_err(|_| ConnectionError::Protocol("invalid UTF-8 in a polling payload"))?;
+        .map_err(|_| SessionError::Protocol("invalid UTF-8 in a polling payload"))?;
     tracing::trace!(len = body.len(), "received polling payload");
     decode_payload(&body)
 }
 
-async fn post(http: &reqwest::Client, url: &Url, body: String) -> Result<(), ConnectionError> {
+async fn post(http: &reqwest::Client, url: &Url, body: String) -> Result<(), SessionError> {
     tracing::trace!(len = body.len(), "sent polling payload");
     let response = http.post(url.clone()).body(body).send().await?;
     let body = response.error_for_status()?.bytes().await?;
@@ -185,7 +185,7 @@ async fn post(http: &reqwest::Client, url: &Url, body: String) -> Result<(), Con
     if body.eq_ignore_ascii_case(b"ok") {
         Ok(())
     } else {
-        Err(ConnectionError::Protocol("unexpected polling response"))
+        Err(SessionError::Protocol("unexpected polling response"))
     }
 }
 
@@ -242,7 +242,7 @@ async fn a_stalled_post_cannot_suspend_the_heartbeat_during_upgrade() {
     assert!(paused);
     assert!(matches!(
         result,
-        Err(ConnectionError::Failure(
+        Err(SessionError::Failure(
             crate::error::TerminalError::HeartbeatTimeout
         ))
     ));

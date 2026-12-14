@@ -16,11 +16,11 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::client::{ChannelConfig, Client, ReconnectionConfig, SocketReceiver, SocketSender};
 use crate::engine::{ClientMessage, Engine, ServerMessage};
-use crate::error::{ConnectionError, SocketError, TerminalError, TryRecvError};
+use crate::error::{SessionError, SocketError, TerminalError, TryRecvError};
 use crate::manager::Backoff;
 use crate::packet::{ClientPacket, DynAck, ServerPacket};
 
-type Attempt = oneshot::Sender<Result<Engine, ConnectionError>>;
+type Attempt = oneshot::Sender<Result<Engine, SessionError>>;
 
 struct Rig {
     client: Client,
@@ -39,7 +39,7 @@ impl Rig {
             let _ = attempts_tx.send(tx);
             async move {
                 rx.await
-                    .unwrap_or(Err(ConnectionError::Protocol("attempt dropped")))
+                    .unwrap_or(Err(SessionError::Protocol("attempt dropped")))
             }
         };
         let backoff = reconnection.map(|config| Backoff::new(config, fastrand::Rng::with_seed(0)));

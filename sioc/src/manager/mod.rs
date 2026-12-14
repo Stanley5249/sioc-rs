@@ -21,7 +21,7 @@ pub(crate) use self::backoff::Backoff;
 use self::core::Blocked;
 pub(crate) use self::core::{Core, Handles};
 use crate::engine::Engine;
-use crate::error::{ConnectionError, TerminalError};
+use crate::error::{SessionError, TerminalError};
 
 pub(crate) struct Shared {
     core: Mutex<Core>,
@@ -81,7 +81,7 @@ enum EngineState<F> {
 pub(crate) async fn run<C, F>(guard: ShutdownGuard, mut open: C, mut backoff: Option<Backoff>)
 where
     C: FnMut() -> F,
-    F: Future<Output = Result<Engine, ConnectionError>>,
+    F: Future<Output = Result<Engine, SessionError>>,
 {
     let shared = &guard.0;
 

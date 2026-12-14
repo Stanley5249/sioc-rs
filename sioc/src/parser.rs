@@ -10,7 +10,7 @@ use bytestring::ByteString;
 
 use crate::binary::MAX_ATTACHMENTS;
 use crate::engine::ServerMessage;
-use crate::error::ConnectionError;
+use crate::error::SessionError;
 use crate::packet::{DynAck, DynEvent, ServerPacket};
 
 pub(crate) const CONNECT: char = '0';
@@ -77,7 +77,7 @@ impl Decoder {
     pub fn add(
         &mut self,
         message: ServerMessage,
-    ) -> Result<Option<(ByteString, Decoded)>, ConnectionError> {
+    ) -> Result<Option<(ByteString, Decoded)>, SessionError> {
         match message {
             ServerMessage::Text(text) => {
                 if self.pending.is_some() {
@@ -136,7 +136,7 @@ impl Decoder {
 
 /// Decodes one text packet and returns its attachment count, like
 /// `Decoder.decodeString`.
-fn decode(text: &ByteString) -> Result<(ByteString, Decoded, usize), ConnectionError> {
+fn decode(text: &ByteString) -> Result<(ByteString, Decoded, usize), SessionError> {
     let mut chars = text.chars();
     let kind = chars.next().ok_or(protocol("empty packet"))?;
     let mut rest = chars.as_str();
@@ -201,7 +201,7 @@ fn decode(text: &ByteString) -> Result<(ByteString, Decoded, usize), ConnectionE
 }
 
 /// Validate the header before either peer waits for attachments.
-pub(crate) fn check_binary(data: &str, count: usize, event: bool) -> Result<(), ConnectionError> {
+pub(crate) fn check_binary(data: &str, count: usize, event: bool) -> Result<(), SessionError> {
     use serde_json::Value;
 
     let payload: Value = serde_json::from_str(data)?;
@@ -216,7 +216,7 @@ pub(crate) fn check_binary(data: &str, count: usize, event: bool) -> Result<(), 
 
 /// Checks every placeholder before any attachment is held, like the index
 /// check of `reconstructPacket`, which JS runs only at the end.
-fn check_placeholders(value: &serde_json::Value, count: usize) -> Result<(), ConnectionError> {
+fn check_placeholders(value: &serde_json::Value, count: usize) -> Result<(), SessionError> {
     use serde_json::Value;
 
     match value {
@@ -236,8 +236,8 @@ fn check_placeholders(value: &serde_json::Value, count: usize) -> Result<(), Con
     }
 }
 
-fn protocol(reason: &'static str) -> ConnectionError {
-    ConnectionError::Protocol(reason)
+fn protocol(reason: &'static str) -> SessionError {
+    SessionError::Protocol(reason)
 }
 
 #[cfg(test)]

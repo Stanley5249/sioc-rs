@@ -27,7 +27,7 @@ use url::Url;
 
 use self::packet::{Handshake, Packet};
 pub use self::websocket::{WebSocketConnector, WebSocketStream};
-use crate::error::{ConnectionError, TerminalError};
+use crate::error::{SessionError, TerminalError};
 
 /// How long a closing session may take to send Close before it is aborted,
 /// like the `closeTimeout` of `ws`. A socket that accepts no writes, or a
@@ -48,11 +48,11 @@ pub enum Transport {
 impl Transport {
     /// Like `createTransport`, the transport chooses the scheme and owns
     /// the protocol query parameters. Only an upgrade starts with a sid.
-    fn url(self, base: &Url, sid: Option<&str>) -> Result<Url, ConnectionError> {
+    fn url(self, base: &Url, sid: Option<&str>) -> Result<Url, SessionError> {
         let secure = match base.scheme() {
             "http" | "ws" => false,
             "https" | "wss" => true,
-            _ => return Err(ConnectionError::Protocol("unsupported server URL scheme")),
+            _ => return Err(SessionError::Protocol("unsupported server URL scheme")),
         };
         let (scheme, transport) = match self {
             Self::Polling => (if secure { "https" } else { "http" }, "polling"),
@@ -60,7 +60,7 @@ impl Transport {
         };
         let mut url = base.clone();
         url.set_scheme(scheme)
-            .map_err(|()| ConnectionError::Protocol("invalid server URL"))?;
+            .map_err(|()| SessionError::Protocol("invalid server URL"))?;
         url.set_fragment(None);
         let reserved = |key: &str| matches!(key, "EIO" | "transport" | "sid");
         if base.query_pairs().any(|(key, _)| reserved(&key)) {
@@ -106,7 +106,7 @@ pub(crate) struct Config<C> {
 pub(crate) struct Engine {
     pub client_tx: mpsc::Sender<ClientMessage>,
     pub server_rx: mpsc::Receiver<ServerMessage>,
-    pub task: AbortOnDropHandle<Result<(), ConnectionError>>,
+    pub task: AbortOnDropHandle<Result<(), SessionError>>,
 }
 
 impl Engine {
@@ -128,7 +128,7 @@ impl Engine {
 /// Opens a session, like the `Socket` constructor up to the `"open"` event.
 pub(crate) async fn open<C: WebSocketConnector>(
     config: Arc<Config<C>>,
-) -> Result<Engine, ConnectionError> {
+) -> Result<Engine, SessionError> {
     let (client_tx, client_rx) = mpsc::channel(config.capacity);
     let (server_tx, server_rx) = mpsc::channel(config.capacity);
     let span = tracing::debug_span!("engine", transport = ?config.transport);
@@ -178,7 +178,7 @@ struct Reader {
 impl Reader {
     /// Handles one server packet, like `Socket._onPacket`, and returns `false`
     /// at Close. Packets out of place are ignored, like the JS client does.
-    async fn on_packet(&mut self, packet: Packet) -> Result<bool, ConnectionError> {
+    async fn on_packet(&mut self, packet: Packet) -> Result<bool, SessionError> {
         let (kind, len) = packet.describe();
         tracing::trace!(kind, len, "received packet");
         let message = match packet {
@@ -267,7 +267,7 @@ impl Heartbeat {
         self.deadline = now.checked_add(self.window).unwrap_or(now + FAR);
     }
 
-    async fn limit<F: Future>(&self, future: F) -> Result<F::Output, ConnectionError> {
+    async fn limit<F: Future>(&self, future: F) -> Result<F::Output, SessionError> {
         tokio::time::timeout_at(self.deadline, future)
             .await
             .map_err(|_| TerminalError::HeartbeatTimeout.into())

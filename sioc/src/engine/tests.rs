@@ -16,7 +16,7 @@ fn handshake_packet(ping_interval: u64, ping_timeout: u64) -> String {
 }
 
 /// Connects an engine to a server that answers the handshake with `first`.
-async fn serve(first: String) -> (Result<Engine, ConnectionError>, Server) {
+async fn serve(first: String) -> (Result<Engine, SessionError>, Server) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/socket.io/", listener.local_addr().unwrap());
     let config = Arc::new(Config {
@@ -92,7 +92,7 @@ async fn the_server_ends_the_session_with_close_or_silence() {
     let ended = tokio::time::timeout(Duration::from_secs(5), engine.unwrap().task).await;
     assert!(matches!(
         ended,
-        Ok(Ok(Err(ConnectionError::Failure(
+        Ok(Ok(Err(SessionError::Failure(
             TerminalError::HeartbeatTimeout
         ))))
     ));
@@ -101,7 +101,7 @@ async fn the_server_ends_the_session_with_close_or_silence() {
 #[tokio::test]
 async fn the_handshake_needs_an_open_packet() {
     let (engine, _server) = serve("4hello".into()).await;
-    assert!(matches!(engine, Err(ConnectionError::Protocol(_))));
+    assert!(matches!(engine, Err(SessionError::Protocol(_))));
 }
 
 #[test]
@@ -224,9 +224,7 @@ async fn heartbeat_expires_even_if_the_peer_stops_reading_a_batch() {
     .unwrap();
     assert!(matches!(
         result,
-        Ok(Err(ConnectionError::Failure(
-            TerminalError::HeartbeatTimeout
-        )))
+        Ok(Err(SessionError::Failure(TerminalError::HeartbeatTimeout)))
     ));
 }
 
@@ -298,9 +296,7 @@ async fn a_session_that_ends_otherwise_still_sends_a_close_frame() {
     let (engine, mut server) = serve(handshake_packet(20, 20)).await;
     assert!(matches!(
         engine.unwrap().task.await,
-        Ok(Err(ConnectionError::Failure(
-            TerminalError::HeartbeatTimeout
-        )))
+        Ok(Err(SessionError::Failure(TerminalError::HeartbeatTimeout)))
     ));
     assert!(matches!(next(&mut server).await, Frame::Close(_)));
 }

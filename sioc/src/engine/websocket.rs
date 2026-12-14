@@ -10,7 +10,7 @@ use url::Url;
 
 use super::packet::{Handshake, Packet};
 use super::{Config, Reader, Transport, Writer};
-use crate::error::ConnectionError;
+use crate::error::SessionError;
 
 /// An open WebSocket connection.
 pub type WebSocketStream = tokio_tungstenite::WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -82,11 +82,11 @@ fn rustls() -> tungstenite::Result<tokio_tungstenite::Connector> {
 /// Opens a session over WebSocket from the start.
 pub(super) async fn handshake<C: WebSocketConnector>(
     config: &Config<C>,
-) -> Result<(WebSocketStream, Handshake), ConnectionError> {
+) -> Result<(WebSocketStream, Handshake), SessionError> {
     let mut stream = open(config, None).await?;
     match recv(&mut stream).await? {
         Some(Packet::Open(handshake)) => Ok((stream, handshake)),
-        _ => Err(ConnectionError::Protocol("expected an Open packet")),
+        _ => Err(SessionError::Protocol("expected an Open packet")),
     }
 }
 
@@ -95,12 +95,12 @@ pub(super) async fn handshake<C: WebSocketConnector>(
 pub(super) async fn probe<C: WebSocketConnector>(
     config: &Config<C>,
     sid: &str,
-) -> Result<WebSocketStream, ConnectionError> {
+) -> Result<WebSocketStream, SessionError> {
     let mut stream = open(config, Some(sid)).await?;
     stream.send(frame(Packet::Ping("probe".into()))).await?;
     match recv(&mut stream).await? {
         Some(Packet::Pong(data)) if data == "probe" => Ok(stream),
-        _ => Err(ConnectionError::Protocol("expected a probe Pong")),
+        _ => Err(SessionError::Protocol("expected a probe Pong")),
     }
 }
 
@@ -117,7 +117,7 @@ pub(super) async fn run(
     upgraded: bool,
     mut reader: Reader,
     mut writer: Writer,
-) -> Result<(), ConnectionError> {
+) -> Result<(), SessionError> {
     if upgraded {
         reader
             .heartbeat
@@ -162,7 +162,7 @@ pub(super) async fn run(
         if closed(sink.send(frame(Packet::Close)).await)? {
             return Ok(false);
         }
-        Ok::<_, ConnectionError>(!closed(sink.close().await)?)
+        Ok::<_, SessionError>(!closed(sink.close().await)?)
     };
     let awaiting_answer = tokio::select! {
         result = read => result.map(|()| false),
@@ -181,14 +181,14 @@ pub(super) async fn run(
 async fn open<C: WebSocketConnector>(
     config: &Config<C>,
     sid: Option<&str>,
-) -> Result<WebSocketStream, ConnectionError> {
+) -> Result<WebSocketStream, SessionError> {
     let url = Transport::WebSocket.url(&config.url, sid)?;
     Ok(config.connector.connect(url).await?)
 }
 
 /// Reads the next packet, skipping WebSocket control frames, or `None` at the
 /// close frame or the end of the stream.
-async fn recv<S>(stream: &mut S) -> Result<Option<Packet>, ConnectionError>
+async fn recv<S>(stream: &mut S) -> Result<Option<Packet>, SessionError>
 where
     S: Stream<Item = tungstenite::Result<Frame>> + Unpin,
 {
@@ -224,7 +224,7 @@ fn frame(packet: Packet) -> Frame {
 
 /// Whether a write found the connection closed, which ends the session like
 /// the end of the stream does.
-fn closed(result: tungstenite::Result<()>) -> Result<bool, ConnectionError> {
+fn closed(result: tungstenite::Result<()>) -> Result<bool, SessionError> {
     match result {
         Ok(()) => Ok(false),
         Err(

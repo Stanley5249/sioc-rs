@@ -13,7 +13,7 @@ use url::Url;
 use crate::ack::Acknowledge;
 use crate::engine;
 pub use crate::engine::{Transport, WebSocketConnector, WebSocketStream};
-use crate::error::{ConnectionError, SocketError, TerminalError, TryRecvError};
+use crate::error::{SessionError, SocketError, TerminalError, TryRecvError};
 use crate::event::Emit;
 use crate::manager::{Backoff, Handles, Shared};
 use crate::marker::{AckId, AckMarker, AckType, BinaryMarker};
@@ -260,7 +260,7 @@ impl Client {
     pub(crate) fn start<C, F>(open: C, backoff: Option<Backoff>, channels: ChannelConfig) -> Self
     where
         C: FnMut() -> F + Send + 'static,
-        F: Future<Output = Result<engine::Engine, ConnectionError>> + Send + 'static,
+        F: Future<Output = Result<engine::Engine, SessionError>> + Send + 'static,
     {
         let shared = Arc::new(Shared::new());
         let guard = crate::manager::ShutdownGuard(Arc::clone(&shared));

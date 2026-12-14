@@ -13,7 +13,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::engine::{ClientMessage, ServerMessage};
-use crate::error::{ConnectionError, SocketError, TerminalError};
+use crate::error::{SessionError, SocketError, TerminalError};
 use crate::packet::{ClientPacket, DynAck, DynAckId, ServerPacket};
 use crate::parser::{self, Decoded, Decoder};
 
@@ -389,7 +389,7 @@ impl Core {
     }
 
     /// Decodes and routes a message from the engine, like `Socket.onpacket`.
-    pub fn receive(&mut self, message: ServerMessage) -> Result<Option<Blocked>, ConnectionError> {
+    pub fn receive(&mut self, message: ServerMessage) -> Result<Option<Blocked>, SessionError> {
         let Some((ns, decoded)) = self.decoder.add(message)? else {
             return Ok(None);
         };

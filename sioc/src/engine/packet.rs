@@ -7,7 +7,7 @@ use bytes::Bytes;
 use bytestring::ByteString;
 use serde::Deserialize;
 
-use crate::error::ConnectionError;
+use crate::error::SessionError;
 
 /// The payload of the server's Open packet.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -39,7 +39,7 @@ const SEPARATOR: char = '\x1e';
 impl Packet {
     /// Decodes a text frame. Like engine.io-parser, a packet type that takes no
     /// data ignores any.
-    pub fn decode(text: &ByteString) -> Result<Self, ConnectionError> {
+    pub fn decode(text: &ByteString) -> Result<Self, SessionError> {
         let mut chars = text.chars();
         let kind = chars.next();
         let data = text.slice_ref(chars.as_str());
@@ -51,7 +51,7 @@ impl Packet {
             Some('4') => Self::Message(data),
             Some('5') => Self::Upgrade,
             Some('6') => Self::Noop,
-            _ => return Err(ConnectionError::Protocol("unknown Engine.IO packet type")),
+            _ => return Err(SessionError::Protocol("unknown Engine.IO packet type")),
         })
     }
 
@@ -89,13 +89,13 @@ impl Packet {
     }
 }
 
-pub(crate) fn decode_payload(body: &ByteString) -> Result<Vec<Packet>, ConnectionError> {
+pub(crate) fn decode_payload(body: &ByteString) -> Result<Vec<Packet>, SessionError> {
     body.split(SEPARATOR)
         .map(|text| match text.strip_prefix('b') {
             Some(base64) => BASE64_STANDARD
                 .decode(base64)
                 .map(|bytes| Packet::Binary(bytes.into()))
-                .map_err(|_| ConnectionError::Protocol("invalid base64 in a polling payload")),
+                .map_err(|_| SessionError::Protocol("invalid base64 in a polling payload")),
             None => Packet::decode(&body.slice_ref(text)),
         })
         .collect()

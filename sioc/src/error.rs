@@ -186,14 +186,14 @@ pub enum TryRecvError {
 /// Only static protocol details and sanitized failures reach the manager.
 /// Backend errors can include URLs, headers or fragments of a payload.
 #[derive(Debug, Error)]
-pub(crate) enum ConnectionError {
+pub(crate) enum SessionError {
     #[error(transparent)]
     Failure(#[from] TerminalError),
     #[error("protocol error: {0}")]
     Protocol(&'static str),
 }
 
-impl ConnectionError {
+impl SessionError {
     pub(crate) fn summary(&self) -> TerminalError {
         match self {
             Self::Failure(error) => *error,
@@ -202,7 +202,7 @@ impl ConnectionError {
     }
 }
 
-impl From<tungstenite::Error> for ConnectionError {
+impl From<tungstenite::Error> for SessionError {
     fn from(error: tungstenite::Error) -> Self {
         match error {
             tungstenite::Error::Http(response) => {
@@ -217,7 +217,7 @@ impl From<tungstenite::Error> for ConnectionError {
     }
 }
 
-impl From<reqwest::Error> for ConnectionError {
+impl From<reqwest::Error> for SessionError {
     fn from(error: reqwest::Error) -> Self {
         error
             .status()
@@ -228,7 +228,7 @@ impl From<reqwest::Error> for ConnectionError {
     }
 }
 
-impl From<serde_json::Error> for ConnectionError {
+impl From<serde_json::Error> for SessionError {
     fn from(_: serde_json::Error) -> Self {
         Self::Protocol("invalid packet JSON")
     }
@@ -236,13 +236,13 @@ impl From<serde_json::Error> for ConnectionError {
 
 #[cfg(test)]
 mod tests {
-    use super::ConnectionError;
+    use super::SessionError;
 
     #[test]
     fn connection_errors_discard_backend_data_before_logging() {
         let json = serde_json::from_str::<u32>(r#""secret""#).unwrap_err();
         let ws = tokio_tungstenite::tungstenite::Error::Io(std::io::Error::other("secret"));
-        for error in [ConnectionError::from(json), ConnectionError::from(ws)] {
+        for error in [SessionError::from(json), SessionError::from(ws)] {
             assert!(!format!("{error} {error:?}").contains("secret"));
         }
     }
