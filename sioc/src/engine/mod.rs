@@ -324,6 +324,11 @@ struct Writer {
     receipts_tx: watch::Sender<u64>,
 }
 
+/// The longest heartbeat window in milliseconds, 30 years. A server may
+/// announce more than an `Instant` can hold.
+#[cfg_attr(verus_only, verus_verify)]
+const MAX_WINDOW: u64 = 30 * 365 * 86_400_000;
+
 /// The ping deadline, like `_pingTimeoutTimer`.
 #[cfg_attr(verus_only, verus_verify)]
 struct Heartbeat {
@@ -335,9 +340,12 @@ struct Heartbeat {
 impl Heartbeat {
     #[cfg_attr(verus_only, verus_spec(out => ensures renewed(out.deadline, out.window)))]
     fn new(handshake: &Handshake) -> Self {
-        let millis = handshake
+        let mut millis = handshake
             .ping_interval
             .saturating_add(handshake.ping_timeout);
+        if millis > MAX_WINDOW {
+            millis = MAX_WINDOW;
+        }
         let window = Duration::from_millis(millis);
         Self {
             window,

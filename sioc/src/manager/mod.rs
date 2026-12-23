@@ -114,6 +114,7 @@ impl self::core::Handle for Handle {
 
     #[cfg_attr(verus_only, verus_verify)]
     fn end(self, reason: CloseReason) {
+        proof! { broadcast use handle_ended; }
         self.capacity.close();
         // The core gives up each handle once, before its receiver ends.
         let _ = self.reason.set(reason);

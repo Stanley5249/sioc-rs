@@ -88,10 +88,10 @@ impl DynEvent {
 #[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(verus_only, verus_verify)]
 pub struct DynAckId {
-    pub(crate) id: u64,
+    id: u64,
     /// The connection that delivered the event, 0 for an id from
     /// [`DynEvent::new`].
-    pub(crate) connection: u64,
+    connection: u64,
 }
 
 impl std::fmt::Debug for DynAckId {
@@ -103,9 +103,22 @@ impl std::fmt::Debug for DynAckId {
 #[cfg_attr(verus_only, verus_verify)]
 impl DynAckId {
     /// An id that belongs to no connection yet.
-    #[cfg_attr(verus_only, verus_spec(out => ensures out.id == id && out.connection == 0))]
+    #[cfg_attr(verus_only, verus_spec(out => ensures out.wire() == id && out.asker() == 0))]
     pub(crate) fn new(id: u64) -> Self {
         Self { id, connection: 0 }
+    }
+
+    /// Ties the id to the connection that delivered the event.
+    #[cfg_attr(verus_only, verus_spec(ensures final(self).wire() == old(self).wire(), final(self).asker() == connection))]
+    pub(crate) fn received_on(&mut self, connection: u64) {
+        self.connection = connection;
+    }
+
+    /// Returns the id on the wire and the connection, which only a reply
+    /// needs.
+    #[cfg_attr(verus_only, verus_spec(out => ensures out == (self.wire(), self.asker())))]
+    pub(crate) fn into_parts(self) -> (u64, u64) {
+        (self.id, self.connection)
     }
 
     /// Returns the id on the wire.
@@ -114,6 +127,22 @@ impl DynAckId {
         self.id
     }
 }
+
+#[cfg(verus_only)]
+verus! {
+
+impl DynAckId {
+    pub(crate) closed spec fn wire(self) -> u64 {
+        self.id
+    }
+
+    /// The connection that asked, and that alone may get the reply (C2).
+    pub(crate) closed spec fn asker(self) -> u64 {
+        self.connection
+    }
+}
+
+} // verus!
 
 /// A received acknowledgement before its conversion into a typed one.
 #[derive(Debug, Clone, PartialEq, Eq)]

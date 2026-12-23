@@ -11,6 +11,7 @@ use crate::packet::{DynAck, ServerPacket};
 use crate::parser::Decoded;
 use crate::spec::client::{self as spec, Client, In, Out, stays};
 use crate::spec::outside::ns_text;
+use crate::spec::wire;
 
 verus! {
 
@@ -19,6 +20,9 @@ pub(crate) uninterp spec fn inbox<H>(handle: H) -> Seq<ServerPacket>;
 
 /// The connection that a handle's waiting replies can reach.
 pub(crate) uninterp spec fn reach<H>(handle: H) -> Option<u64>;
+
+/// A6: the application learns that the socket ended, and nobody waits for it.
+pub(crate) uninterp spec fn ended<H>(handle: H) -> bool;
 
 /// The payload of the CONNECT that a handle asks for.
 pub(crate) uninterp spec fn auth_of<H>(handle: H) -> ByteString;
@@ -70,8 +74,8 @@ pub(crate) open spec fn shown(packet: Decoded, connection: u64, out: ServerPacke
         (Decoded::Event(event), ServerPacket::Event(shown)) => {
             &&& shown.payload == event.payload && shown.attachments == event.attachments
             &&& event.id is Some <==> shown.id is Some
-            &&& event.id is Some ==> shown.id->0.id == event.id->0.id
-                && shown.id->0.connection == connection
+            &&& event.id is Some ==> shown.id->0.wire() == event.id->0.wire()
+                && shown.id->0.asker() == connection
         },
         _ => false,
     }
@@ -166,6 +170,7 @@ impl<H, M, W> Name<H, M, W> {
     /// Holds between any two steps of the name.
     pub(crate) open spec fn wf(self) -> bool {
         &&& self@.valid()
+        &&& wire::is_namespace(ns_text(self.ns))
         &&& match self.wire {
             Wire::Connected { acks, .. } => all_left(acks),
             _ => true,
@@ -183,12 +188,18 @@ impl<H, M, W> Name<H, M, W> {
         &&& old.wf() ==> self.wf()
         &&& self.socket is Some ==> old.socket is Some
             && inbox(self.socket->0.handle) == inbox(old.socket->0.handle)
+        &&& self.socket is None && old.socket is Some ==> ended(old.socket->0.handle)
     }
 }
 
 pub(crate) type Names<H, M, W> = Seq<Name<H, M, W>>;
 
 pub(crate) type Held = Option<(ByteString, ServerPacket)>;
+
+/// A6: no socket from `start` on is left without an answer.
+pub(crate) open spec fn all_ended<H, M, W>(names: Names<H, M, W>, start: int) -> bool {
+    forall|i| start <= i < names.len() && (#[trigger] names[i]).socket is Some ==> ended(names[i].socket->0.handle)
+}
 
 pub(crate) open spec fn is_at<H, M, W>(names: Names<H, M, W>, ns: Seq<char>, at: int) -> bool {
     0 <= at < names.len() && ns_text(names[at].ns) == ns
