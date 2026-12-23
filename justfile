@@ -67,7 +67,8 @@ test: (_nextest "-E 'not kind(bench)'") _doctest
 [group("tests")]
 test-all: (_nextest "--run-ignored all") _doctest
 
-# Run the end-to-end tests against the TypeScript reference server.
+# SIOC_SERVER picks socket.io-3, socket.io-4.4 or python-socketio.
+[doc("Run the end-to-end tests against a reference server.")]
 [group("tests")]
 test-e2e: (_nextest "--run-ignored all -E 'test(/^e2e::/) | binary(pipelined_acks)'")
 

@@ -55,7 +55,7 @@ A7 leaves the pace to the application. Behind a full receiver the queues fill up
 1. **Verus proves** the code that ships.
    - The manager: [`client.rs`](../sioc/src/spec/client.rs) says how the state of one namespace changes, and every function of [`core.rs`](../sioc/src/manager/core.rs) promises that change and leaves the other namespaces alone. The [driver](../sioc/src/manager/driver.rs) tells the core what happened to its engine, and nothing else.
    - The model: [`session.rs`](../sioc/src/spec/session.rs) puts such a client in front of a server that may refuse, end or defer at any time, on a connection that may fail at any time. [`shared.rs`](../sioc/src/spec/shared.rs) lets any number of them share the connection. The theorems hold for queues and runs of any length.
-   - The link between the two: `follows` in [`link.rs`](../sioc/src/spec/link.rs) says that whatever happens to the core under its lock is a run of the model, and that the engine gets the packet that the model sends. So the theorems hold for the code.
+   - The link between the two: `follows` in [`link.rs`](../sioc/src/spec/link.rs) says that whatever happens to the core under its lock is a run of the model, and that the engine gets the packet that the model sends. So what the theorems say about safety holds for every run of the core. The ones about what happens in the end also need the [assumptions](#assumptions).
    - The handles: `connect`, `emit`, `acknowledge`, `disconnect` and a dropped client change the core only as one step of the application would, and never the part of the driver.
    - The packets: [`wire.rs`](../sioc/src/spec/wire.rs) gives the text of a Socket.IO packet. The encoder writes that text, the decoder reads it, and a theorem says that reading undoes writing.
    - The engine: [`engine.rs`](../sioc/src/spec/engine.rs) keeps a log of each channel and connection. The loops of both transports hand over everything they read and send everything they took, in order.
@@ -79,4 +79,4 @@ A7 leaves the pace to the application. Behind a full receiver the queues fill up
 - Progress of the engine. The contracts of its loops say what a loop did once it returns, so a loop that stalls or is dropped halfway breaks none of them. The design lists [what ends each wait](design.md#waits), and tests cover it.
 - Panics in other crates. A contract says what a call does once it returns, and tests check that no task panics.
 - JSON. `serde_json` decides what an array, a name and a placeholder are.
-- Typed payloads, the builders, `listen` and the derive macros are tested only. They follow common patterns, and a mistake shows in the first test that uses them.
+- Typed payloads, the builders, `listen` and the derive macros are tested only. They follow common patterns. Their tests do not check the value of every default, such as the handshake timeout.

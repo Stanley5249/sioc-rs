@@ -1,4 +1,4 @@
-//! Bun server and Socket.IO helpers shared by integration tests and
+//! Reference server and Socket.IO helpers shared by integration tests and
 //! benchmarks.
 
 use std::path::Path;
@@ -23,11 +23,18 @@ pub struct Server {
 }
 
 impl Server {
-    /// Starts the server with `args`, such as `--upgrades`.
+    /// Starts the server with `args`, such as `--upgrades`. `SIOC_SERVER`
+    /// picks `python-socketio` or an old version from `package.json`, which
+    /// runs on Node because it hangs on Bun.
     pub async fn start(args: &[&str]) -> Self {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let mut child = Command::new("bun")
-            .arg("sioc/tests/fixtures/server.ts")
+        let command: &[&str] = match std::env::var("SIOC_SERVER").as_deref() {
+            Err(_) => &["bun", "sioc/tests/fixtures/server.ts"],
+            Ok("python-socketio") => &["uv", "run", "sioc/tests/fixtures/server.py"],
+            Ok(_) => &["node", "sioc/tests/fixtures/server.ts"],
+        };
+        let mut child = Command::new(command[0])
+            .args(&command[1..])
             .args(args)
             .current_dir(root)
             .stdin(Stdio::piped())
