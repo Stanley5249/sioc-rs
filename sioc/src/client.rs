@@ -395,9 +395,7 @@ impl SocketBuilder<'_> {
             end_tx,
         };
         let shared = &self.client.shared.0;
-        shared
-            .with(|core| core.connect(ns.clone(), handles))
-            .ok_or(SocketError::Closed)??;
+        shared.with(|core| core.connect(ns.clone(), handles))?;
         let sender = SocketSender {
             inner: Arc::new(Inner {
                 shared: Arc::clone(shared),
@@ -490,10 +488,8 @@ impl SocketSender {
         let slot = Arc::clone(capacity).acquire_owned();
         let permit = if let ClientPacket::Ack { id, .. } = &packet {
             let connection = id.connection.as_ref().ok_or(SocketError::Closed)?;
-            if !shared.with(|core| core.can_reply(ns, id)).unwrap_or(false) {
-                return Err(SocketError::Closed);
-            }
             tokio::select! {
+                biased;
                 () = connection.cancelled() => return Err(SocketError::Closed),
                 permit = slot => permit,
             }
@@ -501,9 +497,7 @@ impl SocketSender {
             slot.await
         }
         .map_err(|_| SocketError::Closed)?;
-        shared
-            .with(|core| core.send(ns, packet, permit))
-            .ok_or(SocketError::Closed)?
+        shared.with(|core| core.send(ns, packet, permit))
     }
 
     /// Emits an event and returns `()`, or an
