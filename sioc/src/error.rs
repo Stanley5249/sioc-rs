@@ -72,9 +72,10 @@ pub enum SocketError {
     /// by closing the whole connection.
     #[error("auth payload is not a JSON object")]
     Auth,
-    /// An event must be a JSON array that starts with a name and an ack must
-    /// be a JSON array, with a valid index in each placeholder. The server
-    /// closes the whole connection on anything else.
+    /// An event must be a JSON array that starts with a name which Socket.IO
+    /// does not reserve, and an ack must be a JSON array, with a valid index
+    /// in each placeholder. The server closes the whole connection on anything
+    /// else.
     #[error("invalid payload or attachment index")]
     InvalidPayload,
     /// A binary packet has no attachments or more than
