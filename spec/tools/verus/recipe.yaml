@@ -1,0 +1,45 @@
+# The release finds its files next to the executables, so they stay together.
+context:
+  version: "0.2026.12.20"
+  build: 7c69201
+  release: https://github.com/verus-lang/verus/releases/download/release/${{ version }}.${{ build }}/verus-${{ version }}.${{ build }}
+
+package:
+  name: verus
+  version: ${{ version }}
+
+source:
+  - if: linux and x86_64
+    then:
+      url: ${{ release }}-x86-linux.zip
+      sha256: eadaef1792343e7bb8c220d63411d228d898085f5a66bca79e15754cf443b365
+  - if: osx and arm64
+    then:
+      url: ${{ release }}-arm64-macos.zip
+      sha256: 2b4d17369c8e8e19d20455cda8ac057685c0f0735483ea964f99f4c7ba56627c
+  - if: win and x86_64
+    then:
+      url: ${{ release }}-x86-win.zip
+      sha256: 0373944e284447ed43ad71d5d8bab454914e15152028d66a828d4f186f9b4a98
+
+build:
+  dynamic_linking:
+    binary_relocation: false
+  prefix_detection:
+    ignore: true
+  script:
+    - if: win
+      then:
+        - xcopy /E /I /Q . %PREFIX%\share\verus
+      else:
+        - mkdir -p "$PREFIX/share/verus"
+        - cp -R . "$PREFIX/share/verus/"
+
+requirements:
+  run:
+    # Verus is a driver of exactly this compiler.
+    - rust ==1.100.1
+
+about:
+  homepage: https://github.com/verus-lang/verus
+  license: MIT

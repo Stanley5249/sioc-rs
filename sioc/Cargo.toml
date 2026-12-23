@@ -45,6 +45,10 @@ tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 url.workspace = true
 
+# Only for proofs, so no build of the published crate sees it.
+[target.'cfg(verus_only)'.dependencies]
+vstd.workspace = true
+
 [dev-dependencies]
 criterion.workspace = true
 loom.workspace = true
@@ -54,3 +58,6 @@ trybuild.workspace = true
 [[bench]]
 name = "pipelined_acks"
 harness = false
+
+[package.metadata.verus]
+verify = true

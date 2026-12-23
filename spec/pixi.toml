@@ -10,10 +10,13 @@ openjdk = "21.*"
 # No conda channel has these for every platform.
 elan = { path = "tools/elan" }
 tla2tools = { path = "tools/tla2tools" }
+verus = { path = "tools/verus" }
 
-# Keep the Lean toolchain out of the home directory.
+# Keep the Lean toolchain out of the home directory. Verus runs the compiler
+# of this environment instead of asking rustup.
 [activation.env]
 ELAN_HOME = "$PIXI_PROJECT_ROOT/.pixi/elan"
+VERUS_USE_RUSTUP = "0"
 [target.win-64.activation.env]
 ELAN_HOME = "%PIXI_PROJECT_ROOT%\\.pixi\\elan"
 
@@ -21,3 +24,9 @@ ELAN_HOME = "%PIXI_PROJECT_ROOT%\\.pixi\\elan"
 lean = "lake build"
 refine = { cmd = "lake exe refine ../target/proof", depends-on = ["lean"] }
 tlc = "java -XX:+UseParallelGC -cp $CONDA_PREFIX/share/tla2tools.jar tlc2.TLC -workers auto -lncheck final -metadir ../target/tlc Client.tla"
+
+# `focus` proves this crate and trusts the proofs that vstd was released with.
+[tasks.verus]
+cmd = "$CONDA_PREFIX/share/verus/cargo-verus verus focus -p sioc --no-default-features --target-dir target/verus --lib"
+cwd = ".."
+env = { RUSTFLAGS = "--cfg verus_only" }

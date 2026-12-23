@@ -14,6 +14,8 @@ repository = "https://github.com/Stanley5249/sioc-rs"
 [workspace.lints.rust]
 missing_docs = "warn"
 unsafe_code = "forbid"
+# Only `cargo verus` sets it.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }
 
 [workspace.lints.clippy]
 allow_attributes = "warn"
@@ -55,3 +57,5 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 trybuild = "1"
 url = "2"
+# The library of the Verus release in spec/tools/verus.
+vstd = "=0.0.0-2026-12-20-0236"

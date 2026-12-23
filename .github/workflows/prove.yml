@@ -5,7 +5,7 @@ on:
     branches: [main, dev]
     paths: &paths
       - .github/workflows/prove.yml
-      - sioc/src/manager/**
+      - sioc/src/**
       - spec/**
   pull_request:
     paths: *paths
@@ -40,3 +40,5 @@ jobs:
       - run: pixi run --locked --manifest-path spec/pixi.toml refine
       - if: ${{ !cancelled() }}
         run: pixi run --locked --manifest-path spec/pixi.toml tlc
+      - if: ${{ !cancelled() }}
+        run: pixi run --locked --manifest-path spec/pixi.toml verus

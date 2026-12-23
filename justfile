@@ -72,10 +72,10 @@ test-all: (_nextest "--run-ignored all") _doctest
 test-e2e: (_nextest "--run-ignored all -E 'test(/^e2e::/) | binary(pipelined_acks)'")
 
 # docs/spec.md lists what each part shows.
-[doc("Prove the specification with Lean and TLC, and check the manager against it.")]
+[doc("Prove the specification with Verus, Lean and TLC, and check the manager against it.")]
 [group("tests")]
 [parallel]
-prove: _refine (_pixi "tlc")
+prove: _refine (_pixi "tlc") (_pixi "verus")
 
 # Build the documentation.
 [group("docs")]
