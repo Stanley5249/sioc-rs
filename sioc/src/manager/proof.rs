@@ -7,7 +7,7 @@ use vstd::prelude::*;
 use vstd::std_specs::btree::btree_map_wf;
 
 use super::core::{Core, Engine, Handle, Kind, Name, Step, Waiter, Wire, Write};
-use crate::packet::ServerPacket;
+use crate::packet::{DynAck, ServerPacket};
 use crate::parser::Decoded;
 use crate::spec::client::{self as spec, Client, In, Out, stays};
 use crate::spec::outside::ns_text;
@@ -30,6 +30,9 @@ pub(crate) uninterp spec fn request<W>(waiter: W) -> int;
 pub uninterp spec fn left<W>(waiter: W) -> bool;
 
 pub(crate) uninterp spec fn gave_up<W>(waiter: W) -> bool;
+
+/// The ack that a waiter got.
+pub(crate) uninterp spec fn answer<W>(waiter: W) -> DynAck;
 
 pub(crate) open spec fn asks(id: Option<u64>) -> spec::Kind {
     match id {
@@ -135,6 +138,28 @@ impl<H, M, W> Name<H, M, W> {
         match self.wire {
             Wire::Connected { acks, .. } => acks@,
             _ => Map::empty(),
+        }
+    }
+
+    /// P3: an ack reaches the waiter with its id.
+    pub(crate) open spec fn resolves(self, packet: Decoded) -> bool {
+        match packet {
+            Decoded::Ack(id, ack) if self.acks().dom().contains(id) => {
+                gave_up(self.acks()[id]) || answer(self.acks()[id]) == ack
+            },
+            _ => true,
+        }
+    }
+
+    /// P3 and A5: a request that went out left its waiter behind, unless that
+    /// gave up. Nothing else that goes out touches the waiters.
+    pub(crate) open spec fn waits(self, old: Self) -> bool {
+        match (old.wire, old.socket) {
+            (Wire::Connected { .. }, Some(socket)) => match socket.unsent@[0].1 {
+                Kind::Request(id, waiter) => registered(old.acks(), id, waiter, self.acks()),
+                _ => self.acks() == old.acks(),
+            },
+            _ => self.acks() == old.acks(),
         }
     }
 
@@ -298,7 +323,13 @@ impl<H, M, W> Core<H, M, W> {
         let (after, message) = old.names@[at]@.write(self.next_id);
         &&& self.names@ == old.names@.remove(at).push(self.names@.last())
         &&& self.names@.last().step(old.names@[at], after)
+        &&& self.names@.last().waits(old.names@[at])
         &&& out.shows(message, old.names@[at])
+    }
+
+    /// P3: an ack reaches the waiter with its id.
+    pub(crate) open spec fn resolves(self, ns: Seq<char>, packet: Decoded) -> bool {
+        forall|at| #[trigger] is_at(self.names@, ns, at) ==> self.names@[at].resolves(packet)
     }
 
     pub(crate) open spec fn same_but_names(self, old: Self) -> bool {

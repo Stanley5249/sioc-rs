@@ -9,6 +9,7 @@ use futures_util::future::Either;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinError;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::error::ProtocolError::SendAfterClosing;
 use tokio_tungstenite::tungstenite::{self, Error as WsError, Message as Frame, Utf8Bytes};
@@ -91,6 +92,15 @@ where
     AbortOnDropHandle::new(tokio::spawn(session.instrument(span)))
 }
 
+/// Why the engine's task ended without a result. A panic goes on.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+pub(crate) fn stopped(error: JoinError) -> SessionError {
+    match error.try_into_panic() {
+        Ok(panic) => std::panic::resume_unwind(panic),
+        Err(_) => TerminalError::Transport.into(),
+    }
+}
+
 /// Hands a message to the manager, or returns `false` if it is gone.
 #[cfg_attr(verus_only, verus_verify(external_body))]
 #[cfg_attr(verus_only, verus_spec(out => ensures out ==> sent(*final(tx)) == sent(*old(tx)).push(message)))]
@@ -98,7 +108,8 @@ pub(crate) async fn deliver(tx: &mut mpsc::Sender<ServerMessage>, message: Serve
     tx.send(message).await.is_ok()
 }
 
-/// The server needs one pong per window, so the slot keeps the first.
+/// The server needs one pong per window, so the slot keeps the first. The
+/// contract counts a later one as sent, because pings may share a pong (P5).
 #[cfg_attr(verus_only, verus_verify(external_body))]
 #[cfg_attr(verus_only, verus_spec(ensures sent(*final(tx)) == sent(*old(tx)).push(pong)))]
 pub(crate) fn offer(tx: &mut mpsc::Sender<ByteString>, pong: ByteString) {
