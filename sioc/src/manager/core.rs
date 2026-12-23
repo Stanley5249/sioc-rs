@@ -79,6 +79,8 @@ enum State {
 enum Closing {
     AwaitingConnect,
     Flushing,
+    /// The engine has DISCONNECT and will report this receipt.
+    Leaving(u64),
 }
 
 #[derive(Debug)]
@@ -116,8 +118,8 @@ pub(crate) struct Blocked {
 /// that still owns the wire. Both entries can coexist while a replacement
 /// buffers events. Neither exists once the namespace is free.
 ///
-/// Ownership passes when the driver submits DISCONNECT or receives server
-/// termination. Only that owner can have packets in the engine queue.
+/// Ownership passes when the server has processed DISCONNECT or ends the
+/// namespace itself. Only that owner can have packets in the engine queue.
 /// The sender semaphore identifies the handles across reconnects. The
 /// connection token identifies one session for replies.
 #[derive(Debug)]
@@ -125,6 +127,7 @@ pub(crate) struct Core {
     sockets: BTreeMap<ByteString, Socket>,
     closing: BTreeMap<ByteString, Closing>,
     next_ack_id: u64,
+    last_receipt: u64,
     queue: VecDeque<Write>,
     decoder: Decoder,
     /// Whether an engine is open.
@@ -141,6 +144,7 @@ impl Core {
             sockets: BTreeMap::new(),
             closing: BTreeMap::new(),
             next_ack_id: 0,
+            last_receipt: 0,
             queue: VecDeque::new(),
             decoder: Decoder::default(),
             open: false,
@@ -193,6 +197,7 @@ impl Core {
             ClientMessage {
                 text: parser::encode(kind, ns, attachments.len(), id, payload),
                 attachments,
+                receipt: None,
             }
         };
         let (message, delivery) = match packet {
@@ -288,6 +293,19 @@ impl Core {
         }
     }
 
+    /// Frees the names whose DISCONNECT the server has processed.
+    pub fn processed(&mut self, receipt: u64) {
+        let left: Vec<_> = self
+            .closing
+            .iter()
+            .filter(|(_, closing)| matches!(closing, Closing::Leaving(id) if *id <= receipt))
+            .map(|(ns, _)| ns.clone())
+            .collect();
+        for ns in left {
+            self.release(ns);
+        }
+    }
+
     pub fn drop_client(&mut self) {
         self.client = false;
     }
@@ -315,7 +333,7 @@ impl Core {
 
     /// Returns the next message for the engine.
     pub fn next_message(&mut self) -> Option<ClientMessage> {
-        let text = match self.queue.pop_front()? {
+        let (text, receipt) = match self.queue.pop_front()? {
             Write::Connect(ns) => {
                 let socket = self
                     .sockets
@@ -325,12 +343,14 @@ impl Core {
                     unreachable!("only unconfirmed namespaces queue CONNECT");
                 };
                 *sent = true;
-                parser::encode(parser::CONNECT, &ns, 0, None, &socket.handles.auth)
+                let auth = &socket.handles.auth;
+                (parser::encode(parser::CONNECT, &ns, 0, None, auth), None)
             }
             Write::Disconnect(ns) => {
                 let text = parser::encode(parser::DISCONNECT, &ns, 0, None, "");
-                self.release(ns);
-                text
+                self.last_receipt += 1;
+                self.closing.insert(ns, Closing::Leaving(self.last_receipt));
+                (text, Some(self.last_receipt))
             }
             Write::Packet(ns, queued) => {
                 if let Delivery::Request(id, tx) = queued.delivery
@@ -356,6 +376,7 @@ impl Core {
         Some(ClientMessage {
             text,
             attachments: Vec::new(),
+            receipt,
         })
     }
 
@@ -399,7 +420,7 @@ impl Core {
                     self.flush(ns)
                 }
                 (Closing::Flushing, Decoded::Packet(ServerPacket::Disconnect))
-                | (_, Decoded::Packet(ServerPacket::ConnectError(_))) => {
+                | (Closing::AwaitingConnect, Decoded::Packet(ServerPacket::ConnectError(_))) => {
                     self.discard_writes(&ns);
                     self.release(ns);
                 }

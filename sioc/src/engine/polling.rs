@@ -135,7 +135,8 @@ async fn read(
 }
 
 /// Batches packets into POSTs, and posts Close once the manager hangs up.
-/// Pauses only once every packet it took is posted.
+/// Pauses only once every packet it took is posted. The answer to a POST is
+/// the receipt of its packets, so a message that asks for one is posted last.
 async fn write(
     http: &reqwest::Client,
     url: &Url,
@@ -144,26 +145,33 @@ async fn write(
     pause: &CancellationToken,
 ) -> Result<Flow, SessionError> {
     let mut queue = VecDeque::new();
+    let mut receipt = None;
     loop {
         if queue.is_empty() {
+            if let Some(receipt) = receipt.take() {
+                writer.receipts_tx.send_replace(receipt);
+            }
             let next = tokio::select! {
                 biased;
                 () = pause.cancelled() => return Ok(Flow::Paused),
                 next = writer.next() => next,
             };
-            let Some((packet, attachments)) = next else {
+            let Some((packet, attachments, asked)) = next else {
                 post(http, url, "1".into()).await?;
                 return Ok(Flow::Ended);
             };
             queue.push_back(packet);
             queue.extend(attachments.into_iter().map(Packet::Binary));
+            receipt = asked;
         }
         while queue.len() < MAX_BATCH
+            && receipt.is_none()
             && !pause.is_cancelled()
-            && let Some((packet, attachments)) = writer.try_next()
+            && let Some((packet, attachments, asked)) = writer.try_next()
         {
             queue.push_back(packet);
             queue.extend(attachments.into_iter().map(Packet::Binary));
+            receipt = asked;
         }
         post(http, url, encode_payload(&mut queue, max_payload)).await?;
     }
@@ -206,10 +214,12 @@ async fn a_stalled_post_cannot_suspend_the_heartbeat_during_upgrade() {
         ping_timeout: 500,
         max_payload: None,
     };
-    let (mut reader, mut writer) = super::channels(&handshake, server_tx, client_rx);
+    let (receipts, _) = tokio::sync::watch::channel(0);
+    let (mut reader, mut writer) = super::channels(&handshake, server_tx, client_rx, receipts);
     tx.send(super::ClientMessage {
         text: "0".into(),
         attachments: vec![],
+        receipt: None,
     })
     .await
     .unwrap();
@@ -271,7 +281,8 @@ async fn a_full_handshake_batch_does_not_block_close() {
     };
     let (server_tx, mut rx) = mpsc::channel(1);
     let (tx, client_rx) = mpsc::channel(1);
-    let io = super::channels(&handshake, server_tx, client_rx);
+    let (receipts, _) = tokio::sync::watch::channel(0);
+    let io = super::channels(&handshake, server_tx, client_rx, receipts);
     let rest = vec![
         Packet::Message("first".into()),
         Packet::Message("second".into()),

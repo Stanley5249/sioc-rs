@@ -35,6 +35,7 @@ Not implemented: `volatile`, `compress`, the `retries` and `ackTimeout` options,
 | Event and ack JSON | Checks array shape during framing | Defers plain payload validation to typed conversion | Raw consumers can inspect the payload without parsing it twice |
 | DISCONNECT before confirmation | Ends the socket | Ignored until CONNECT | A late DISCONNECT may belong to the previous socket. Servers refuse CONNECT with CONNECT_ERROR |
 | Local disconnect during CONNECT | Leaves without waiting | A replacement waits for the outstanding response or session loss. Late success triggers DISCONNECT | A confirmation carries no request id |
+| CONNECT after a local disconnect | Sent as soon as the transport is writable | Waits until the server has processed DISCONNECT | The server closes the connection if it reads both at once |
 | An ack held across a reconnection | Answers on the current connection | Fails with `SocketError::Closed` | Servers that count ack ids per socket would match it to a new request |
 | Unsent events when the engine drops | Lost with the write buffer | Return to their namespace's buffer and go out after the next CONNECT | Only events still in the manager for live handles can return. Submission to the engine rules out replay |
 | Unsent events at server termination | Packets in the write buffer still go out | Dropped | The server closes the connection on a packet for a namespace it left |

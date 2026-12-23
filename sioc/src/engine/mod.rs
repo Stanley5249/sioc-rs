@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use bytestring::ByteString;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
@@ -91,6 +91,9 @@ pub(crate) enum ServerMessage {
 pub(crate) struct ClientMessage {
     pub text: String,
     pub attachments: Vec<Bytes>,
+    /// Asks the engine to report this id through [`Engine::receipts`] once
+    /// the server has processed the message. Ids only increase.
+    pub receipt: Option<u64>,
 }
 
 pub(crate) struct Config<C> {
@@ -106,6 +109,8 @@ pub(crate) struct Config<C> {
 pub(crate) struct Engine {
     pub client_tx: mpsc::Sender<ClientMessage>,
     pub server_rx: mpsc::Receiver<ServerMessage>,
+    /// The latest receipt, which also covers every earlier one.
+    pub receipts: watch::Receiver<u64>,
     pub task: AbortOnDropHandle<Result<(), SessionError>>,
 }
 
@@ -131,16 +136,17 @@ pub(crate) async fn open<C: WebSocketConnector>(
 ) -> Result<Engine, SessionError> {
     let (client_tx, client_rx) = mpsc::channel(config.capacity);
     let (server_tx, server_rx) = mpsc::channel(config.capacity);
+    let (receipts_tx, receipts) = watch::channel(0);
     let span = tracing::debug_span!("engine", transport = ?config.transport);
     let task = match config.transport {
         Transport::Polling => {
             let (url, handshake, rest) = polling::handshake(&config).await?;
-            let io = channels(&handshake, server_tx, client_rx);
+            let io = channels(&handshake, server_tx, client_rx, receipts_tx);
             tokio::spawn(polling::run(config, url, handshake, rest, io).instrument(span))
         }
         Transport::WebSocket => {
             let (stream, handshake) = websocket::handshake(&config).await?;
-            let (reader, writer) = channels(&handshake, server_tx, client_rx);
+            let (reader, writer) = channels(&handshake, server_tx, client_rx, receipts_tx);
             let session = websocket::run(stream, false, reader, writer);
             tokio::spawn(session.instrument(span))
         }
@@ -148,6 +154,7 @@ pub(crate) async fn open<C: WebSocketConnector>(
     Ok(Engine {
         client_tx,
         server_rx,
+        receipts,
         task: AbortOnDropHandle::new(task),
     })
 }
@@ -157,6 +164,7 @@ fn channels(
     handshake: &Handshake,
     server_tx: mpsc::Sender<ServerMessage>,
     client_rx: mpsc::Receiver<ClientMessage>,
+    receipts_tx: watch::Sender<u64>,
 ) -> (Reader, Writer) {
     // The server needs one pong per window. Keep the first unsent pong.
     let (pong_tx, pong_rx) = mpsc::channel(1);
@@ -165,7 +173,11 @@ fn channels(
         pong_tx,
         heartbeat: Heartbeat::new(handshake),
     };
-    let writer = Writer { client_rx, pong_rx };
+    let writer = Writer {
+        client_rx,
+        pong_rx,
+        receipts_tx,
+    };
     (reader, writer)
 }
 
@@ -213,31 +225,36 @@ impl Reader {
 struct Writer {
     client_rx: mpsc::Receiver<ClientMessage>,
     pong_rx: mpsc::Receiver<ByteString>,
+    receipts_tx: watch::Sender<u64>,
 }
 
+/// A packet, the attachments that follow it, and the receipt it asks for.
+type Outgoing = (Packet, Vec<Bytes>, Option<u64>);
+
 impl Writer {
-    /// Waits for the next packet to send and the attachments that follow it,
-    /// pongs first, or `None` once the manager hung up. Cancel safe.
-    async fn next(&mut self) -> Option<(Packet, Vec<Bytes>)> {
+    /// Waits for the next packet to send, pongs first, or `None` once the
+    /// manager hung up. Cancel safe.
+    async fn next(&mut self) -> Option<Outgoing> {
         tokio::select! {
             biased;
-            Some(data) = self.pong_rx.recv() => Some((Packet::Pong(data), Vec::new())),
+            Some(data) = self.pong_rx.recv() => Some((Packet::Pong(data), Vec::new(), None)),
             message = self.client_rx.recv() => message.map(ClientMessage::split),
         }
     }
 
     /// Like [`next`](Self::next), without waiting.
-    fn try_next(&mut self) -> Option<(Packet, Vec<Bytes>)> {
+    fn try_next(&mut self) -> Option<Outgoing> {
         match self.pong_rx.try_recv() {
-            Ok(data) => Some((Packet::Pong(data), Vec::new())),
+            Ok(data) => Some((Packet::Pong(data), Vec::new(), None)),
             Err(_) => self.client_rx.try_recv().ok().map(ClientMessage::split),
         }
     }
 }
 
 impl ClientMessage {
-    fn split(self) -> (Packet, Vec<Bytes>) {
-        (Packet::Message(self.text.into()), self.attachments)
+    fn split(self) -> Outgoing {
+        let packet = Packet::Message(self.text.into());
+        (packet, self.attachments, self.receipt)
     }
 }
 

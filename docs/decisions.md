@@ -35,7 +35,8 @@ This repository records the current decisions. The cited issues, pull requests a
 - A namespace that disconnects before confirmation keeps its outstanding CONNECT on a shared engine. A late success needs DISCONNECT before reuse, or the replacement could inherit the old session and auth.
 - Once the server ends a namespace, it may close the whole connection if it receives more packets for that namespace. The manager discards queued writes, including DISCONNECT.
 - Replaying every unsent event after a reconnect risks sending an old namespace's events under new credentials. The manager only replays events for handles that stayed open.
-- In [#39], `connect` waited for the previous namespace to close. This kept one capacity pool per name but made callers wait for transport progress. Synchronous `connect` admits one live replacement. The predecessor keeps wire ownership until the engine accepts DISCONNECT, the server ends the namespace or the session ends. The replacement buffers events under its own limit.
+- In [#39], `connect` waited for the previous namespace to close. This kept one capacity pool per name but made callers wait for transport progress. Synchronous `connect` admits one live replacement. The predecessor keeps wire ownership until the server has processed DISCONNECT, ends the namespace itself or the session ends. The replacement buffers events under its own limit.
+- The JavaScript server defers DISCONNECT to the next tick but handles CONNECT at once, so on Node one batch with both closed the whole connection. Submitting or flushing DISCONNECT proves nothing about the server. The engine reports a receipt instead, which is the answer to the POST or the Pong to a WebSocket Ping sent after the packet. Only the CONNECT for that name waits.
 
 ## Acks
 
