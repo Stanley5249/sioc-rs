@@ -2,7 +2,7 @@
 
 What `sioc` promises about connections and namespaces, and how each promise is checked. The sources are the [Socket.IO protocol](https://socket.io/docs/v4/socket-io-protocol/), the [Engine.IO protocol](https://socket.io/docs/v4/engine-io-protocol/), the behavior of released servers and our own design decisions, in that order.
 
-- A protocol requirement (P) comes from the two documents. We never trade it for anything.
+- A protocol requirement (P) comes from the two documents. We trade it for nothing but the differences listed below.
 - A compatibility choice (C) is stricter than the documents, because a released server needs it.
 - An application policy (A) is our decision. The protocol would allow another one.
 
@@ -36,7 +36,15 @@ C4 leaves out the size, because the server announces `maxPayload` after the clie
 
 C3 cannot cover packets that crossed the server's notice on their way. A Node server may close the connection over them, and then the client reconnects.
 
+A7 has one exception. When the connection ends because no ping came in time, the engine drops the one packet that it was handing over.
+
 A7 leaves the pace to the application. Behind a full receiver the queues fill up until no pong goes out, and then the server may close the connection. The client notices the end only after the packets before it, so a receiver that is never read holds up every namespace for good.
+
+## Differences from the documents
+
+- The Engine.IO document pauses polling before it opens the WebSocket. This client probes first and pauses polling once the server answers, like the JavaScript client. Otherwise a proxy that blocks WebSocket would hold up every packet until the probe fails. P6 states what the pause is for.
+- The documents set no limit for attachments. A received packet with more than `MAX_ATTACHMENTS` ends the connection, because the limit bounds what a server can make the client hold.
+- An event with an ack id must get a reply. Only the application can give one, so this client passes the id on and does not check that a reply follows.
 
 ## What each check covers
 
