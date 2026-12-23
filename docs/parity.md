@@ -21,7 +21,7 @@ Not implemented: `volatile`, `compress`, the `retries` and `ackTimeout` options,
 | Behavior | socket.io-client | sioc | Reason |
 | --- | --- | --- | --- |
 | When the engine opens | When the manager is created | With the first namespace, and it closes after the last | No connection for a client without namespaces |
-| A full receiver | Runs handlers as packets arrive | Holds one packet and reads nothing more until the application reads. After half of `pingTimeout` without room, that namespace ends with `CloseReason::Lagged` | Bounded memory without losing events or the connection |
+| A full receiver | Runs handlers as packets arrive | Holds one packet and reads nothing more until the application reads | Bounded memory without losing events |
 | Events emitted before the server confirms | Queued in `sendBuffer` without a limit | Wait in a buffer bounded by the sender capacity | Bounded memory |
 | `sendBuffer` across `disconnect()` | Replayed by the next `connect()` of the same `Socket` | Discarded, because each `connect` returns new handles | Handles stay one-shot |
 | Lifecycle signal | `Socket.active` and `Socket.disconnected` | `SocketSender::closed()` resolves to a `CloseReason` when the socket is no longer active, and a reconnection arrives as another `ServerPacket::Connect` | The receive loop sees reconnections in order with events |

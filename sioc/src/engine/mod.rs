@@ -112,9 +112,6 @@ pub(crate) struct Engine {
     pub server_rx: mpsc::Receiver<ServerMessage>,
     /// The latest receipt, which also covers every earlier one.
     pub receipts: watch::Receiver<u64>,
-    /// How long the manager may stop reading. The server gives up when a Pong
-    /// is `pingTimeout` late, and half of it leaves time for the way there.
-    pub patience: Duration,
     pub task: AbortOnDropHandle<Result<(), SessionError>>,
 }
 
@@ -140,30 +137,24 @@ pub(crate) async fn open(config: Arc<Config>) -> Result<Engine, SessionError> {
     let (server_tx, server_rx) = mpsc::channel(config.capacity);
     let (receipts_tx, receipts) = watch::channel(0);
     let span = tracing::debug_span!("engine", transport = ?config.transport);
-    let (ping_timeout, task) = match config.transport {
+    let task = match config.transport {
         Transport::Polling => {
             let (url, handshake, rest) = polling::handshake(&config).await?;
             let io = channels(&handshake, server_tx, client_rx, receipts_tx);
-            let timeout = handshake.ping_timeout;
             let session = polling::run(config, url, handshake, rest, io);
-            (timeout, tokio::spawn(session.instrument(span)))
+            tokio::spawn(session.instrument(span))
         }
         Transport::WebSocket => {
             let (stream, handshake) = websocket::handshake(&config).await?;
             let (reader, writer) = channels(&handshake, server_tx, client_rx, receipts_tx);
             let session = websocket::run(stream, false, reader, writer);
-            (
-                handshake.ping_timeout,
-                tokio::spawn(session.instrument(span)),
-            )
+            tokio::spawn(session.instrument(span))
         }
     };
     Ok(Engine {
         client_tx,
         server_rx,
         receipts,
-        // The same bound as the heartbeat, past which `Instant` may overflow.
-        patience: Duration::from_millis(ping_timeout / 2).min(FAR),
         task: AbortOnDropHandle::new(task),
     })
 }

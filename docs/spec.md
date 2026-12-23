@@ -1,0 +1,59 @@
+# Specification
+
+What `sioc` promises about connections and namespaces, and how each promise is checked. The sources are the [Socket.IO protocol](https://socket.io/docs/v4/socket-io-protocol/), the [Engine.IO protocol](https://socket.io/docs/v4/engine-io-protocol/), the behavior of released servers and our own design decisions, in that order.
+
+- A protocol requirement (P) comes from the two documents. We never trade it for anything.
+- A compatibility choice (C) is stricter than the documents, because a released server needs it.
+- An application policy (A) is our decision. The protocol would allow another one.
+
+## Rules
+
+The last column names the theorem in [`rules.rs`](../sioc/src/spec/rules.rs) or [`liveness.rs`](../sioc/src/spec/liveness.rs), or the function whose contract states the rule.
+
+| Id | Rule | Shown by |
+| --- | --- | --- |
+| P1 | A namespace starts with CONNECT, and the server answers it before anything else goes out for that namespace. | `server_gets_what_fits` |
+| P2 | Nothing follows DISCONNECT until the next CONNECT. | `server_gets_what_fits` |
+| P3 | An ack resolves the request with its id, and no other. | `Core::receive`, `Core::next_message` |
+| P4 | Attachments directly follow the packet that announces them. | Tests |
+| P5 | A ping gets a pong, and pings that arrive together may share one. A session ends when no ping came for `pingInterval + pingTimeout`. | Tests |
+| P6 | Polling has at most one GET and one POST in flight, and an upgrade loses no packet. | Tests |
+| C1 | CONNECT for a name waits until the server has processed the DISCONNECT before it, because Node closes the connection otherwise. | `server_gets_what_fits` |
+| C2 | A reply goes only to the connection that asked, because some servers count ack ids per connection. | `server_gets_what_fits`, `Core::reply` |
+| C3 | Once the client reads that the server ended a namespace, it sends nothing more for the old socket. | `server_gets_what_fits` |
+| C4 | A payload, name or auth value that makes a server close the whole connection is refused before it is sent. | Tests |
+| A1 | The namespaces of a `Client` share one connection and submit in turn. | `turn_comes`, `comes` |
+| A2 | The server gets the events of a socket in the order of `emit`, each at most once. | `in_order_at_most_once` |
+| A3 | Events that never left go out after a reconnection. Replies end with their connection. | `events_survive`, `comes` |
+| A4 | `disconnect` on a confirmed namespace first sends what was accepted. Without confirmation the buffer is dropped. | `nothing_lost`, `comes` |
+| A5 | An ack that will not come fails. `NotSent` means that the event never left, and `Lost` that the server may have handled it. | `Core::next_message`, tests |
+| A6 | A socket ends once and for one reason. No handle waits for a client that is gone. | `socket_gets_its_own`, tests |
+| A7 | A full receiver pauses reads for every namespace instead of losing packets. They go on once it takes a packet or is dropped. | `Core::receive`, `Core::retry_held`, `comes` |
+| A8 | A name can connect again right after it disconnected. A name and a connection that nobody uses are released. | `settled`, `comes`, `Core::step` |
+| A9 | Every queue is bounded. Only requests that wait for an ack are not, because the application holds their handles. | Tests |
+
+C3 cannot cover packets that crossed the server's notice on their way. A Node server may close the connection over them, and then the client reconnects.
+
+A7 leaves the pace to the application. Behind a full receiver the queues fill up until no pong goes out, and then the server may close the connection. The client notices the end only after the packets before it, so a receiver that is never read holds up every namespace for good.
+
+## What each check covers
+
+`just prove` runs the first two. It needs [pixi](https://pixi.sh/latest/installation/), which installs Verus into `spec/.pixi` at the version in `spec/pixi.lock`.
+
+1. **Verus proves** the code that ships. [`client.rs`](../sioc/src/spec/client.rs) says how the state of one namespace changes, and every function of [`core.rs`](../sioc/src/manager/core.rs) promises that change and leaves the other namespaces alone. [`session.rs`](../sioc/src/spec/session.rs) puts such a client in front of a server that may refuse, end or defer at any time, on a connection that may fail at any time. The theorems hold for queues, payloads and runs of any length and for any number of namespaces.
+2. **Loom exhausts** the interleavings of the real core, its lock and its wakeups for up to two threads in [`wake.rs`](../sioc/src/manager/wake.rs).
+3. **Tests compare** the real driver and handles with the proved core, for every script of five actions, in [`conformance.rs`](../sioc/src/manager/conformance.rs). The other tests cover the engine, time and real servers.
+
+## Assumptions
+
+- A receipt means that the server has processed every message up to that one. The answer to a POST and the Pong after a WebSocket Ping mean this on servers that handle packets in order.
+- The application goes on reading each receiver, or drops it.
+- The server keeps reading, however much it sends, and in the end answers CONNECT.
+- Tokio runs the driver again after a wakeup. Its channels, `Notify`, semaphores and `select!` do what they document.
+- Only the driver holds a packet, so none is held when it reads the next one.
+- Verus, its standard library and the compiler are sound, and [`outside.rs`](../sioc/src/spec/outside.rs) describes the types of other crates correctly.
+
+## What is not proved
+
+- The step from a namespace of its own to several on one connection rests on an argument. They share queues that keep their order, and `turn_comes` bounds how long each waits for its turn.
+- The driver's I/O, the engine, both transports, the packet codec and all timing are tested, not proved.

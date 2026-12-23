@@ -173,11 +173,6 @@ pub enum CloseReason {
     /// The server refused the namespace.
     #[error("refused by the server: {0}")]
     Refused(ConnectError),
-    /// The receiver was full and took nothing for half of the server's
-    /// `pingTimeout`. Waiting longer would cost every namespace its
-    /// connection.
-    #[error("the receiver stayed full")]
-    Lagged,
     /// The connection failed and no attempt was left.
     #[error("connection failed: {0}")]
     Connection(TerminalError),

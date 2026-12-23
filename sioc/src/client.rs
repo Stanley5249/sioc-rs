@@ -17,7 +17,7 @@ use crate::binary::{AttachmentsBuilder, MAX_ATTACHMENTS};
 use crate::engine::{ClientMessage, Connector};
 pub use crate::engine::{Transport, WebSocketStream};
 use crate::error::{CloseReason, SessionError, SocketError, TerminalError, TryRecvError};
-use crate::manager::{Backoff, Handle, Message, Shared};
+use crate::manager::{Backoff, Core, Handle, Message, Shared};
 use crate::marker::{AckId, AckMarker, AckType, EventType, HasBinary, NoBinary};
 use crate::packet::{ClientPacket, DynAckId, DynEvent, ServerPacket};
 use crate::payload::{SerializePayload, ack_to_json, event_to_json};
@@ -267,7 +267,7 @@ impl Client {
         C: FnMut() -> F + Send + 'static,
         F: Future<Output = Result<engine::Engine, SessionError>> + Send + 'static,
     {
-        let shared = Arc::new(Shared::new());
+        let shared = Arc::new(Shared::new(Core::new()));
         let guard = crate::manager::ShutdownGuard(Arc::clone(&shared));
         let task = tokio::spawn(crate::manager::run(guard, open, backoff));
         Self {
@@ -682,9 +682,10 @@ const fn is_reserved(name: &str) -> bool {
     )
 }
 
-/// Receives from one namespace. When it is full, the whole connection waits
-/// for it to take a packet, and after half of the server's `pingTimeout` the
-/// namespace ends with [`CloseReason::Lagged`]. Drain receivers continuously.
+/// Receives from one namespace. When it is full, every namespace of the client
+/// waits until it takes a packet. If that takes too long, no pong goes out and
+/// the server drops the connection. Drain receivers continuously, or drop the
+/// ones you do not need.
 ///
 /// It yields what the server sends, so a reconnection shows up as another
 /// [`ServerPacket::Connect`]. It ends with the namespace, after the packets it
