@@ -11,6 +11,7 @@ use crate::packet::{DynAck, ServerPacket};
 use crate::parser::Decoded;
 use crate::spec::client::{self as spec, Client, In, Out, stays};
 use crate::spec::outside::ns_text;
+use crate::spec::shared::before;
 use crate::spec::wire;
 
 verus! {
@@ -209,6 +210,21 @@ pub(crate) open spec fn distinct<H, M, W>(names: Names<H, M, W>) -> bool {
     forall|i, j| 0 <= i < j < names.len() ==> ns_text(#[trigger] names[i].ns) != ns_text(#[trigger] names[j].ns)
 }
 
+/// The names in the order of their turns.
+pub(crate) open spec fn order<H, M, W>(names: Names<H, M, W>) -> Seq<Seq<char>> {
+    names.map_values(|name: Name<H, M, W>| ns_text(name.ns))
+}
+
+/// A1: no name got ahead of another one.
+pub(crate) open spec fn in_order<H, M, W>(new: Names<H, M, W>, old: Names<H, M, W>) -> bool {
+    forall|a, b| #[trigger] before(order(new), a, b) ==> before(order(old), a, b)
+}
+
+/// A1: no name got ahead of one that was there, so new ones start last.
+pub(crate) open spec fn keeps_turns<H, M, W>(new: Names<H, M, W>, old: Names<H, M, W>) -> bool {
+    forall|a, b| #[trigger] before(order(new), a, b) && order(old).contains(b) ==> before(order(old), a, b)
+}
+
 /// The state of a name, whether or not the core stores it.
 pub(crate) closed spec fn state<H, M, W>(names: Names<H, M, W>, ns: Seq<char>) -> Client<M> {
     if exists|at| is_at(names, ns, at) {
@@ -308,6 +324,7 @@ impl<H, M, W> Core<H, M, W> {
         &&& self.same_but_names(old)
         &&& 0 <= at <= self.names@.len()
         &&& self.held == old.held
+        &&& in_order(self.names@, old.names@)
         &&& forall|ns| #[trigger] self.at(ns) == if exists|i| at <= i && is_at(self.names@, ns, i) {
             old.at(ns)
         } else {
@@ -352,6 +369,7 @@ impl<H, M, W> Core<H, M, W> {
 
     pub(crate) open spec fn same_but(self, old: Self, ns: Seq<char>) -> bool {
         &&& self.same_but_names(old)
+        &&& keeps_turns(self.names@, old.names@)
         &&& forall|other| other != ns ==> self.at(other) == old.at(other)
         &&& forall|other| other != ns ==> self.arrivals(other) == old.arrivals(other)
     }
@@ -505,12 +523,14 @@ pub(crate) proof fn replaced<H, M, W>(new: Names<H, M, W>, old: Names<H, M, W>, 
         new[at].ns == old[at].ns,
     ensures
         distinct(new),
+        in_order(new, old),
         forall|ns, i| #[trigger] is_at(new, ns, i) <==> is_at(old, ns, i),
         same_but(new, old, ns_text(old[at].ns)),
         is_at(new, ns_text(old[at].ns), at),
         is_at(old, ns_text(old[at].ns), at),
 {
     assert forall|i| 0 <= i < new.len() implies #[trigger] new[i].ns == old[i].ns by {}
+    assert(order(new) =~= order(old));
     matched(new, old, ns_text(old[at].ns), |i| i, |i| i);
 }
 
@@ -521,12 +541,18 @@ pub(crate) proof fn removed<H, M, W>(new: Names<H, M, W>, old: Names<H, M, W>, a
         new == old.remove(at),
     ensures
         distinct(new),
+        in_order(new, old),
         same_but(new, old, ns_text(old[at].ns)),
         forall|i| !is_at(new, ns_text(old[at].ns), i),
         forall|ns, i| i != at && #[trigger] is_at(old, ns, i) ==> is_at(new, ns, if i < at { i } else { i - 1 }),
 {
     let back = |i: int| if i < at { i } else { i + 1 };
     assert forall|i| 0 <= i < new.len() implies #[trigger] new[i] == old[back(i)] by {}
+    assert forall|a, b| #[trigger] before(order(new), a, b) implies before(order(old), a, b) by {
+        let (i, j) = choose|i: int, j: int|
+            0 <= i < j < order(new).len() && #[trigger] order(new)[i] == a && #[trigger] order(new)[j] == b;
+        assert(order(old)[back(i)] == a && order(old)[back(j)] == b);
+    }
     assert forall|i, j| 0 <= i < j < new.len() implies ns_text(#[trigger] new[i].ns) != ns_text(#[trigger] new[j].ns) by {
         assert(ns_text(old[back(i)].ns) != ns_text(old[back(j)].ns));
     }
@@ -546,6 +572,7 @@ pub(crate) proof fn pushed<H, M, W>(new: Names<H, M, W>, old: Names<H, M, W>, na
         new == old.push(name),
     ensures
         distinct(new),
+        keeps_turns(new, old),
         same_but(new, old, ns_text(name.ns)),
         is_at(new, ns_text(name.ns), old.len() as int),
         forall|ns, i| #[trigger] is_at(old, ns, i) ==> is_at(new, ns, i),
@@ -557,6 +584,13 @@ pub(crate) proof fn pushed<H, M, W>(new: Names<H, M, W>, old: Names<H, M, W>, na
         } else {
             assert(new[j] == old[j]);
         }
+    }
+    assert forall|a, b| #[trigger] before(order(new), a, b) && order(old).contains(b) implies before(order(old), a, b) by {
+        let (i, j) = choose|i: int, j: int|
+            0 <= i < j < order(new).len() && #[trigger] order(new)[i] == a && #[trigger] order(new)[j] == b;
+        let k = order(old).index_of(b);
+        assert(is_at(old, b, k));
+        assert(order(old)[i] == a && (j < old.len() ==> order(old)[j] == b));
     }
     matched(new, old, ns_text(name.ns), |i| i, |i| i);
 }
@@ -589,6 +623,7 @@ pub(crate) proof fn changed_one<H, M, W>(new: Core<H, M, W>, old: Core<H, M, W>,
         new.engine is Open || new.names@[at]@.wire is Idle,
     ensures
         new.changed(at),
+        in_order(new.names@, old.names@),
         same_but(new.names@, old.names@, ns_text(old.names@[at].ns)),
         is_at(new.names@, ns_text(old.names@[at].ns), at),
         is_at(old.names@, ns_text(old.names@[at].ns), at),
@@ -674,6 +709,8 @@ pub(crate) proof fn swept<H, M, W>(
         new.same_but_names(old),
         new.held == mid.held_after(at),
         new.names@ == if mid.names@[at]@.is_over() { mid.names@.remove(at) } else { mid.names@ },
+        in_order(new.names@, mid.names@),
+        in_order(mid.names@, head.names@),
         forall|ns| new.at(ns) == mid.at(ns),
     ensures
         new.sweeps(old, if mid.names@[at]@.is_over() { at } else { at + 1 }, change),
@@ -719,17 +756,21 @@ pub(crate) proof fn tidied<H, M, W>(new: Core<H, M, W>, old: Core<H, M, W>, at: 
         new.names@ == if old.names@[at]@.is_over() { old.names@.remove(at) } else { old.names@ },
     ensures
         new.wf(),
+        in_order(new.names@, old.names@),
         forall|ns| new.at(ns) == old.at(ns),
         forall|ns| new.arrivals(ns) == old.arrivals(ns),
         old.names@[at]@.is_over() ==> forall|ns, i| i != at && #[trigger] is_at(old.names@, ns, i)
             ==> is_at(new.names@, ns, if i < at { i } else { i - 1 }),
 {
+    hide(in_order);
     broadcast use {found, state_found, missing, over_is_new};
 
     let name = ns_text(old.names@[at].ns);
     assert(is_at(old.names@, name, at));
     if old.names@[at]@.is_over() {
         removed(new.names@, old.names@, at);
+    } else {
+        assert(in_order(new.names@, old.names@)) by { reveal(in_order); }
     }
     assert forall|ns| #![trigger new.at(ns)] #![trigger new.arrivals(ns)]
         new.at(ns) == old.at(ns) && new.arrivals(ns) == old.arrivals(ns) by {
@@ -781,6 +822,7 @@ pub(crate) proof fn delivered<H, M, W>(new: Core<H, M, W>, old: Core<H, M, W>, a
         new.held is Some ==> ns_text((new.held->0).0) == ns_text(old.names@[at].ns) && old.names@[at].socket is Some,
     ensures
         new.wf(),
+        in_order(new.names@, old.names@),
         forall|ns| new.at(ns) == old.at(ns),
         forall|ns| new.arrivals(ns) == if ns == ns_text(old.names@[at].ns) {
             came(new.names@[at], new.held)

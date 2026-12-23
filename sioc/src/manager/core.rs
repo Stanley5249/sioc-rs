@@ -462,6 +462,7 @@ impl<H: Handle, M, W: Waiter> Core<H, M, W> {
         final(self).held == old(self).held_after(at as int),
         forgotten == old(self).names@[at as int]@.is_over(),
         final(self).names@ == if forgotten { old(self).names@.remove(at as int) } else { old(self).names@ },
+        in_order(final(self).names@, old(self).names@),
         forall|ns| final(self).at(ns) == old(self).at(ns),
         forall|ns| final(self).arrivals(ns) == old(self).arrivals(ns),
     ))]
@@ -618,6 +619,7 @@ impl<H: Handle, M, W: Waiter> Core<H, M, W> {
     /// Ends every namespace at once.
     #[cfg_attr(verus_only, verus_spec(ensures
         final(self).wf(),
+        final(self).names@.len() == 0,
         forall|ns| final(self).at(ns) == Client::<M>::new(),
         *final(self) == (Self { names: final(self).names, held: None, engine: Engine::Idle, ..*old(self) }),
         all_ended(old(self).names@, 0),
@@ -693,6 +695,7 @@ impl<H: Handle, M, W: Waiter> Core<H, M, W> {
         final(self).wf(),
         final(self).held is None,
         final(self).engine == if retry { Engine::Opening } else { Engine::Idle },
+        in_order(final(self).names@, old(self).names@),
         forall|ns| final(self).at(ns) == if retry { old(self).at(ns).lose() } else { Client::<M>::new() },
         !retry ==> all_ended(old(self).names@, 0),
     ))]
@@ -711,6 +714,7 @@ impl<H: Handle, M, W: Waiter> Core<H, M, W> {
         at_rest(final(self).names@),
         old(self).held is None ==> final(self).held is None,
         final(self).same_but_names(*old(self)),
+        in_order(final(self).names@, old(self).names@),
         forall|ns| final(self).at(ns) == old(self).at(ns).lose(),
     ))]
     fn lost(&mut self) {
@@ -779,6 +783,7 @@ impl<H: Handle, M, W: Waiter> Core<H, M, W> {
         final(self).wf(),
         final(self).held == old(self).held,
         final(self).same_but_names(*old(self)),
+        in_order(final(self).names@, old(self).names@),
         forall|ns| final(self).at(ns) == old(self).at(ns).processed(receipt),
     ))]
     pub(crate) fn processed(&mut self, receipt: u64) {
@@ -833,6 +838,7 @@ impl<H: Handle, M, W: Waiter> Core<H, M, W> {
     #[cfg_attr(verus_only, verus_spec(requires old(self).wf(), old(self).held is None, at < old(self).names@.len(), ensures
         final(self).wf(),
         final(self).same_but_names(*old(self)),
+        in_order(final(self).names@, old(self).names@),
         forall|ns| final(self).at(ns) == old(self).at(ns),
         forall|ns| final(self).arrivals(ns) == if ns == ns_text(old(self).names@[at as int].ns) && old(self).at(ns).socket is Some {
             old(self).arrivals(ns).push(packet)
@@ -864,6 +870,7 @@ impl<H: Handle, M, W: Waiter> Core<H, M, W> {
     #[cfg_attr(verus_only, verus_spec(requires old(self).wf(), ensures
         final(self).wf(),
         final(self).same_but_names(*old(self)),
+        in_order(final(self).names@, old(self).names@),
         forall|ns| final(self).at(ns) == old(self).at(ns),
         forall|ns| final(self).arrivals(ns) == old(self).arrivals(ns),
     ))]

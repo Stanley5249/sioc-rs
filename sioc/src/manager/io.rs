@@ -27,18 +27,30 @@ impl<'a> Lock<'a> {
         Self(shared)
     }
 
+    /// Runs `f` with a number for the connection that the server may confirm,
+    /// above every number before.
     #[cfg_attr(verus_only, verus_verify(external_body))]
     #[cfg_attr(verus_only, verus_spec(out =>
         requires
-            forall|core: &mut Core| seen(*old(self), *core) ==> #[trigger] f.requires((core,)),
-            forall|core: &mut Core, out: R| seen(*old(self), *core) && #[trigger] f.ensures((core,), out) ==> final(core).wf(),
+            forall|core: &mut Core, connection: u64| seen(*old(self), *core) && connection > last(*old(self))
+                ==> #[trigger] f.requires((core, connection)),
+            forall|core: &mut Core, connection: u64, out: R| seen(*old(self), *core) && connection > last(*old(self))
+                && #[trigger] f.ensures((core, connection), out)
+                ==> final(core).wf() && driven(*final(core), *core, connection),
         ensures
-            exists|core: &mut Core| seen(*old(self), *core) && #[trigger] f.ensures((core,), out)
+            last(*final(self)) > last(*old(self)),
+            exists|core: &mut Core| seen(*old(self), *core) && #[trigger] f.ensures((core, last(*final(self))), out)
                 && engine(*final(self)) == final(core).engine && holding(*final(self)) == final(core).held is Some,
     ))]
-    pub(crate) fn with<R, F: FnOnce(&mut Core) -> R>(&mut self, f: F) -> R {
-        f(&mut self.0.lock())
+    pub(crate) fn with<R, F: FnOnce(&mut Core, u64) -> R>(&mut self, f: F) -> R {
+        f(&mut self.0.lock(), new_connection())
     }
+}
+
+/// Unique in the process, so a reply cannot pass for one of another client.
+fn new_connection() -> u64 {
+    static CONNECTIONS: AtomicU64 = AtomicU64::new(1);
+    CONNECTIONS.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Waits for the next event, or returns `None` after a wakeup or once an old
@@ -145,14 +157,6 @@ fn header(text: &str) -> &str {
 #[cfg_attr(verus_only, verus_verify(external_body))]
 pub(crate) fn ignored() {
     tracing::debug!("ignored a packet out of place");
-}
-
-/// Unique in the process, so a reply cannot pass for one of another client.
-#[cfg_attr(verus_only, verus_verify(external_body))]
-#[cfg_attr(verus_only, verus_spec(out => ensures out > 0))]
-pub(crate) fn new_connection() -> u64 {
-    static CONNECTIONS: AtomicU64 = AtomicU64::new(1);
-    CONNECTIONS.fetch_add(1, Ordering::Relaxed)
 }
 
 #[cfg(test)]

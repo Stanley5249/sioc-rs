@@ -15,6 +15,7 @@ use crate::manager::driver::{Event, Io};
 use crate::manager::io::{Lock, Ready};
 use crate::manager::proof::*;
 use crate::manager::{Core, Handle, Message, Waiter};
+use crate::packet::ServerPacket;
 use crate::parser;
 use crate::spec::client::Client;
 use crate::spec::engine::{max_capacity, sent, shared_value};
@@ -237,6 +238,9 @@ pub(crate) uninterp spec fn engine(lock: Lock) -> core::Engine;
 /// Whether the driver left a held packet.
 pub(crate) uninterp spec fn holding(lock: Lock) -> bool;
 
+/// The last number for a connection.
+pub(crate) uninterp spec fn last(lock: Lock) -> u64;
+
 /// What the driver finds when it takes the lock.
 pub(crate) open spec fn seen(lock: Lock, core: Core) -> bool {
     &&& core.wf()
@@ -310,18 +314,30 @@ pub(crate) open spec fn may_tell(core: Core, event: Event) -> bool {
     event is Packet || event is Failed ==> core.held is None
 }
 
+/// All that the driver changes under the lock.
+pub(crate) open spec fn driven(new: Core, old: Core, connection: u64) -> bool {
+    ||| exists|step: core::Step| #[trigger] new.stepped(old, step)
+    ||| exists|event: Event, retry: bool| may_tell(old, event) && #[trigger] learned(new, old, event, retry, connection)
+}
+
 /// The core learned exactly what the event says.
-pub(crate) open spec fn learned(new: Core, old: Core, event: Event, retry: bool) -> bool {
+pub(crate) open spec fn learned(new: Core, old: Core, event: Event, retry: bool, connection: u64) -> bool {
     match event {
         Event::Retry => new == old,
         Event::Opened => new == (core::Core { engine: core::Engine::Open, ..old }),
         Event::Packet(ns, packet) => {
+            let (is, was) = (new.at(ns_text(ns)), old.at(ns_text(ns)));
             &&& new.same_but(old, ns_text(ns))
             &&& old.resolves(ns_text(ns), packet)
-            &&& exists|connection: u64| new.at(ns_text(ns)) == #[trigger] old.at(ns_text(ns)).receive(kind_of(packet), connection)
+            &&& is == was.receive(kind_of(packet), connection)
+            &&& was.passes(kind_of(packet)) ==> exists|shows: ServerPacket| {
+                &&& #[trigger] shown(packet, is.wire->Connected_0, shows)
+                &&& new.arrivals(ns_text(ns)) == old.arrivals(ns_text(ns)).push(shows)
+            }
         },
         Event::Receipt(receipt) => {
             &&& new.same_but_names(old)
+            &&& in_order(new.names@, old.names@)
             &&& new.held == old.held
             &&& forall|ns| new.at(ns) == old.at(ns).processed(receipt)
         },
@@ -337,12 +353,14 @@ pub(crate) open spec fn learned(new: Core, old: Core, event: Event, retry: bool)
         },
         Event::Room => {
             &&& new.same_but_names(old)
+            &&& in_order(new.names@, old.names@)
             &&& forall|ns| new.at(ns) == old.at(ns)
             &&& forall|ns| new.arrivals(ns) == old.arrivals(ns)
         },
         Event::Failed(_) => {
             &&& new.held is None
             &&& new.engine == if retry { core::Engine::Opening } else { core::Engine::Idle }
+            &&& in_order(new.names@, old.names@)
             &&& forall|ns| new.at(ns) == if retry { old.at(ns).lose() } else { Client::<Message>::new() }
             &&& !retry ==> all_ended(old.names@, 0)
         },

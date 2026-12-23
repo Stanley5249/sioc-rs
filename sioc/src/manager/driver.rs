@@ -196,10 +196,10 @@ where
         let retry = matches!(next, Some(Io::Retrying(_)));
         lock.with(contract!(
             [
-                requires old(core).wf(), may_tell(*old(core), event),
-                ensures final(core).wf(), learned(*final(core), *old(core), event, retry),
+                requires old(core).wf(), may_tell(*old(core), event), connection > 0,
+                ensures final(core).wf(), learned(*final(core), *old(core), event, retry, connection),
             ]
-            |core: &mut Core| -> () { tell(core, event, retry) }
+            |core: &mut Core, connection: u64| -> () { tell(core, event, retry, connection) }
         ));
         io.switch(next, &mut closing);
     }
@@ -239,7 +239,7 @@ fn retry<F>(backoff: &mut Option<Backoff>, error: &SessionError) -> Io<F> {
     out.1 is Some <==> final(core).held is Some,
     out.2 == final(core).has_ready(),
 ))]
-fn look(core: &mut Core) -> (Step, Option<mpsc::Sender<ServerPacket>>, bool) {
+fn look(core: &mut Core, _connection: u64) -> (Step, Option<mpsc::Sender<ServerPacket>>, bool) {
     let step = core.step();
     let held = core.held().map(|handle| handle.packet_tx.clone());
     (step, held, core.has_message())
@@ -248,14 +248,14 @@ fn look(core: &mut Core) -> (Step, Option<mpsc::Sender<ServerPacket>>, bool) {
 /// Tells the core what happened, and gives the engine the next message when it
 /// has room.
 #[cfg_attr(verus_only, verus_spec(
-    requires old(core).wf(), may_tell(*old(core), event),
-    ensures final(core).wf(), learned(*final(core), *old(core), event, retry),
+    requires old(core).wf(), may_tell(*old(core), event), connection > 0,
+    ensures final(core).wf(), learned(*final(core), *old(core), event, retry, connection),
 ))]
-fn tell(core: &mut Core, event: Event, retry: bool) {
+fn tell(core: &mut Core, event: Event, retry: bool, connection: u64) {
     match event {
         Event::Retry => {}
         Event::Opened => core.opened(),
-        Event::Packet(ns, packet) => core.receive(ns.as_str(), packet, io::new_connection()),
+        Event::Packet(ns, packet) => core.receive(ns.as_str(), packet, connection),
         Event::Receipt(receipt) => core.processed(receipt),
         Event::Writable(permit) => {
             if let Some(write) = core.next_message() {
