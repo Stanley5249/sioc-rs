@@ -124,8 +124,7 @@ pub(crate) fn to_json<T: serde::Serialize>(value: &T) -> Result<String, PayloadE
     let mut buffer = Vec::new();
     let mut serializer = serde_json::Serializer::new(&mut buffer);
     serde_path_to_error::serialize(value, &mut serializer).map_err(PayloadError::new::<T>)?;
-    // SAFETY: serde_json writes UTF-8.
-    Ok(unsafe { String::from_utf8_unchecked(buffer) })
+    Ok(String::from_utf8(buffer).expect("serde_json writes UTF-8"))
 }
 
 fn from_json_seed<'de, S: DeserializeSeed<'de>>(
