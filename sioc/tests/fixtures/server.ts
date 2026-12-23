@@ -1,10 +1,14 @@
 /**
  * Reference Socket.IO server for the end-to-end tests in `sioc/tests/integration/e2e.rs`.
+ * `SIOC_SERVER` names another version from `package.json`. Keep `server.py` in sync.
  */
 
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { Server } from "socket.io";
+
+const { Server } = (await import(
+  process.env.SIOC_SERVER ?? "socket.io"
+)) as typeof import("socket.io");
 
 interface ClientToServer {
   flood: (count: number) => void;
@@ -120,9 +124,8 @@ sio.on("connection", (socket) => {
   });
 
   // Asks the client back, then reports the client's answer as an item.
-  socket.on("ask", async (n) => {
-    const answer = await socket.timeout(5000).emitWithAck("question", n);
-    socket.emit("item", answer);
+  socket.on("ask", (n) => {
+    socket.emit("question", n, (answer) => socket.emit("item", answer));
   });
 
   // Ends the Engine.IO session, which the client sees as a dropped connection.
