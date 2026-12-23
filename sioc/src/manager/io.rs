@@ -3,14 +3,14 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tokio::sync::mpsc::{self, OwnedPermit};
+use tokio::sync::mpsc;
 use tokio::task::{JoinError, JoinSet};
 #[cfg(verus_only)]
 use {super::core, super::proof::*, crate::spec::driver::*, vstd::prelude::*};
 
 use super::driver::{Event, Io};
 use super::{Core, Shared};
-use crate::engine::{ClientMessage, Engine, ServerMessage};
+use crate::engine::{Engine, ServerMessage};
 use crate::error::{SessionError, TerminalError};
 use crate::packet::ServerPacket;
 
@@ -99,12 +99,6 @@ pub(crate) fn stopped(error: JoinError) -> SessionError {
         Ok(panic) => std::panic::resume_unwind(panic),
         Err(_) => TerminalError::Transport.into(),
     }
-}
-
-#[cfg_attr(verus_only, verus_verify(external_body))]
-#[cfg_attr(verus_only, verus_spec(ensures carries(permit) == message))]
-pub(crate) fn hand_over(permit: OwnedPermit<ClientMessage>, message: ClientMessage) {
-    permit.send(message);
 }
 
 /// Unique in the process, so a reply cannot pass for one of another client.

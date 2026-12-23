@@ -47,6 +47,16 @@ pub(crate) struct Message {
     pub _slot: OwnedSemaphorePermit,
 }
 
+/// A5: what happened to a request whose ack will not come.
+#[cfg_attr(verus_only, verus_spec(out => ensures out == if submitted { AckError::Lost } else { AckError::NotSent }))]
+fn fate(submitted: bool) -> AckError {
+    if submitted {
+        AckError::Lost
+    } else {
+        AckError::NotSent
+    }
+}
+
 /// Reports why no ack will come if it drops unanswered.
 #[cfg_attr(verus_only, verus_verify)]
 pub(crate) struct Waiter {
@@ -69,10 +79,7 @@ impl Waiter {
 impl Drop for Waiter {
     fn drop(&mut self) {
         if let Some(tx) = self.tx.take() {
-            let _ = tx.send(Err(match self.submitted {
-                true => AckError::Lost,
-                false => AckError::NotSent,
-            }));
+            let _ = tx.send(Err(fate(self.submitted)));
         }
     }
 }

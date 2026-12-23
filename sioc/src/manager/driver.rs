@@ -221,7 +221,7 @@ fn tell(core: &mut Core, args: (Event, bool)) {
         Event::Receipt(receipt) => core.processed(receipt),
         Event::Writable(permit) => {
             if let Some(write) = core.next_message() {
-                io::hand_over(permit, encode(write));
+                permit.send(encode(write));
             }
         }
         Event::Room => core.retry_held(),

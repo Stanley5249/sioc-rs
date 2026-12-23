@@ -98,7 +98,17 @@ impl Frame {
 
 /// Whether the data is a JSON array that starts with a name, or any array for
 /// an ack, and refers only to attachments that it has.
-pub uninterp spec fn well_formed(data: Seq<char>, attachments: nat, event: bool) -> bool;
+pub open spec fn well_formed(data: Seq<char>, attachments: nat, event: bool) -> bool {
+    is_array(data) && (event ==> is_named(data)) && (attachments > 0 ==> fits(data, attachments))
+}
+
+pub uninterp spec fn is_array(data: Seq<char>) -> bool;
+
+/// Whether the first element is a string or a number.
+pub uninterp spec fn is_named(data: Seq<char>) -> bool;
+
+/// Whether each placeholder has an attachment.
+pub uninterp spec fn fits(data: Seq<char>, attachments: nat) -> bool;
 
 /// Whether an event has a name that Socket.IO keeps for itself.
 pub uninterp spec fn names_reserved(data: Seq<char>) -> bool;

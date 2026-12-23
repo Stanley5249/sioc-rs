@@ -141,8 +141,13 @@ pub(crate) open spec fn seen(lock: Lock, core: Core) -> bool {
     &&& core.held is Some ==> holding(lock)
 }
 
-/// The message that a permit put into the queue of the engine.
-pub(crate) uninterp spec fn carries(permit: OwnedPermit<ClientMessage>) -> ClientMessage;
+/// What a permit put into its queue.
+pub uninterp spec fn carries<T>(permit: OwnedPermit<T>) -> T;
+
+pub assume_specification<T>[ OwnedPermit::<T>::send ](permit: OwnedPermit<T>, value: T) -> mpsc::Sender<T>
+    ensures
+        carries(permit) == value,
+;
 
 impl<F> Io<F> {
     pub(crate) open spec fn kind(self) -> core::Engine {

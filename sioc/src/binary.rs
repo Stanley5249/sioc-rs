@@ -3,8 +3,8 @@
 //! `{"_placeholder":true,"num":<slot>}`.
 
 use bytes::Bytes;
-use serde::ser::SerializeStruct;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+#[cfg(not(verus_only))]
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
@@ -19,8 +19,15 @@ pub const MAX_ATTACHMENTS: usize = 10;
 /// A field that stands for an attachment, from [`AttachmentsBuilder::attach`]
 /// or a received payload.
 #[derive(Debug)]
+#[cfg_attr(not(verus_only), derive(Serialize, Deserialize))]
 #[cfg_attr(verus_only, verus_verify)]
 pub struct Placeholder {
+    #[cfg_attr(
+        not(verus_only),
+        serde(rename = "_placeholder", deserialize_with = "only_true")
+    )]
+    marker: bool,
+    #[cfg_attr(not(verus_only), serde(rename = "num"))]
     slot: usize,
 }
 
@@ -52,30 +59,12 @@ impl Placeholder {
     }
 }
 
-impl Serialize for Placeholder {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut s = serializer.serialize_struct("Placeholder", 2)?;
-        s.serialize_field("_placeholder", &true)?;
-        s.serialize_field("num", &self.slot)?;
-        s.end()
-    }
-}
-
-impl<'de> Deserialize<'de> for Placeholder {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Raw {
-            #[serde(rename = "_placeholder")]
-            placeholder: bool,
-            num: usize,
-        }
-        match Raw::deserialize(deserializer)? {
-            Raw {
-                placeholder: true,
-                num,
-            } => Ok(Self { slot: num }),
-            Raw { .. } => Err(serde::de::Error::custom("`_placeholder` must be true")),
-        }
+/// JSON carries the marker of a placeholder, which is always true.
+#[cfg(not(verus_only))]
+fn only_true<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    match bool::deserialize(deserializer)? {
+        true => Ok(true),
+        false => Err(D::Error::custom("`_placeholder` must be true")),
     }
 }
 
@@ -125,6 +114,7 @@ impl AttachmentsBuilder {
     pub fn attach(&mut self, data: Bytes) -> Placeholder {
         self.attachments.push(data);
         Placeholder {
+            marker: true,
             slot: self.attachments.len() - 1,
         }
     }

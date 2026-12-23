@@ -31,9 +31,17 @@ pub(crate) struct Handshake {
 
 #[cfg_attr(verus_only, verus_verify)]
 impl Handshake {
-    #[cfg_attr(verus_only, verus_verify(external_body))]
+    #[cfg_attr(verus_only, verus_verify)]
     pub(crate) fn offers_websocket(&self) -> bool {
-        self.upgrades.iter().any(|upgrade| upgrade == "websocket")
+        let mut at = 0;
+        #[cfg_attr(verus_only, verus_spec(decreases self.upgrades.len() - at))]
+        while at < self.upgrades.len() {
+            if self.upgrades[at].as_str() == "websocket" {
+                return true;
+            }
+            at += 1;
+        }
+        false
     }
 }
 
@@ -135,11 +143,11 @@ impl Packet {
             return Err(SessionError::Protocol("empty Engine.IO packet"));
         };
         Ok(match kind {
-            '0' => Self::Open(text::json(data)?),
+            '0' => Self::Open(serde_json::from_str(data)?),
             '1' => Self::Close,
-            '2' => Self::Ping(text::slice(body, data)),
-            '3' => Self::Pong(text::slice(body, data)),
-            '4' => Self::Message(text::slice(body, data)),
+            '2' => Self::Ping(body.slice_ref(data)),
+            '3' => Self::Pong(body.slice_ref(data)),
+            '4' => Self::Message(body.slice_ref(data)),
             '5' => Self::Upgrade,
             '6' => Self::Noop,
             _ => return Err(SessionError::Protocol("unknown Engine.IO packet type")),
@@ -216,7 +224,13 @@ fn decode_payload(body: &ByteString) -> Result<VecDeque<Packet>, SessionError> {
             None => (text, None),
         };
         packets.push_back(match text::pop(part) {
-            Some(('b', base64)) => Packet::Binary(text::from_base64(base64)?),
+            Some(('b', base64)) => match text::from_base64(base64) {
+                Some(bytes) => Packet::Binary(bytes),
+                None => {
+                    let reason = "invalid base64 in a polling payload";
+                    return Err(SessionError::Protocol(reason));
+                }
+            },
             _ => Packet::decode_part(body, part)?,
         });
         rest = more;

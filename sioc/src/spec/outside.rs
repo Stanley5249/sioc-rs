@@ -48,19 +48,31 @@ pub struct ExAttachmentsError(crate::error::AttachmentsError);
 #[verifier::external_type_specification]
 pub struct ExReconnectionConfig(crate::client::ReconnectionConfig);
 
+pub uninterp spec fn nanos(duration: core::time::Duration) -> nat;
+
+pub assume_specification[ core::time::Duration::as_nanos ](duration: &core::time::Duration) -> (out: u128)
+    ensures
+        out == nanos(*duration),
+;
+
+pub assume_specification[ core::time::Duration::saturating_mul ](duration: core::time::Duration, by: u32) -> core::time::Duration;
+
+pub assume_specification[ core::time::Duration::checked_div ](duration: core::time::Duration, by: u32) -> Option<core::time::Duration>;
+
 pub assume_specification[ core::time::Duration::from_millis ](millis: u64) -> core::time::Duration;
 
 #[verifier::external_type_specification]
 #[verifier::external_body]
 pub struct ExRng(fastrand::Rng);
 
-pub assume_specification[ fastrand::Rng::f64 ](rng: &mut fastrand::Rng) -> f64;
-
 #[verifier::external_type_specification]
 pub struct ExCloseReason(CloseReason);
 
 #[verifier::external_type_specification]
 #[verifier::external_body]
+pub struct ExElapsed(tokio::time::error::Elapsed);
+
+#[verifier::external_type_specification]
 pub struct ExAckError(crate::error::AckError);
 
 #[verifier::external_type_specification]
@@ -118,6 +130,25 @@ pub assume_specification[ <ByteString as From<String>>::from ](text: String) -> 
         out == packed(text@),
         ns_text(out) == text@,
 ;
+
+/// The part shares the buffer, and must lie in it.
+pub assume_specification[ ByteString::slice_ref ](text: &ByteString, part: &str) -> (out: ByteString)
+    ensures
+        ns_text(out) == part@,
+;
+
+pub assume_specification<'a>[ core::str::Chars::<'a>::as_str ](chars: &core::str::Chars<'a>) -> (out: &'a str)
+    ensures
+        out@ == vstd::std_specs::iter::IteratorSpec::remaining(chars),
+;
+
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExJsonError(serde_json::Error);
+
+pub assume_specification<'a, T: serde::Deserialize<'a>>[ serde_json::from_str::<T> ](text: &'a str) -> Result<T, serde_json::Error>;
+
+pub assume_specification[ <SessionError as From<serde_json::Error>>::from ](error: serde_json::Error) -> SessionError;
 
 pub assume_specification[ ByteString::from_static ](text: &'static str) -> (out: ByteString)
     ensures
