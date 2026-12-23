@@ -15,9 +15,9 @@ The last column names the theorem in [`rules.rs`](../sioc/src/spec/rules.rs) or 
 | P1 | A namespace starts with CONNECT, and the server answers it before anything else goes out for that namespace. | `server_gets_what_fits` |
 | P2 | Nothing follows DISCONNECT until the next CONNECT. | `server_gets_what_fits` |
 | P3 | An ack resolves the request with its id, and no other. | `Core::receive`, `Core::next_message` |
-| P4 | Attachments directly follow the packet that announces them. | `Decoder::add`, `websocket::write`, `polling::write` |
-| P5 | A ping gets a pong, and pings that arrive together may share one. A session ends when no ping came for `pingInterval + pingTimeout`. | `Reader::on_packet`, tests |
-| P6 | Polling has at most one GET and one POST in flight, and an upgrade loses no packet. | The borrows in `Gets::get` and `Posts::post`, `polling::poll`, `polling::upgrade` |
+| P4 | Attachments directly follow the packet that announces them. | `Decoder::add`, `Session::next`, `websocket::run`, `polling::run` |
+| P5 | A ping gets a pong, and pings that arrive together may share one. A session ends when no ping came for `pingInterval + pingTimeout`. | `Session::on_packet`, `Session::next`, `Session::wants`, tests |
+| P6 | Polling has at most one GET and one POST in flight, and an upgrade loses no packet. | `Http::get`, `Http::post`, `polling::run`, `Session::upgrade` |
 | C1 | CONNECT for a name waits until the server has processed the DISCONNECT before it, because Node closes the connection otherwise. | `server_gets_what_fits` |
 | C2 | A reply goes only to the connection that asked, because some servers count ack ids per connection. | `server_gets_what_fits`, `Core::reply` |
 | C3 | Once the client reads that the server ended a namespace, it sends nothing more for the old socket. | `server_gets_what_fits` |
@@ -58,7 +58,7 @@ A7 leaves the pace to the application. Behind a full receiver the queues fill up
    - The link between the two: `follows` in [`link.rs`](../sioc/src/spec/link.rs) says that whatever happens to the core under its lock is a run of the model, and that the engine gets the packet that the model sends. So what the theorems say about safety holds for every run of the core. The ones about what happens in the end also need the [assumptions](#assumptions).
    - The handles: `connect`, `emit`, `acknowledge`, `disconnect` and a dropped client change the core only as one step of the application would, and never the part of the driver.
    - The packets: [`wire.rs`](../sioc/src/spec/wire.rs) gives the text of a Socket.IO packet. The encoder writes that text, the decoder reads it, and a theorem says that reading undoes writing.
-   - The engine: [`engine.rs`](../sioc/src/spec/engine.rs) keeps a log of each channel and connection. The loops of both transports hand over everything they read and send everything they took, in order.
+   - The engine: [`engine.rs`](../sioc/src/spec/engine.rs) keeps a log of each channel and connection. At every step of both loops, what was read is with the manager or waits for room there, and what was taken from the manager is with the server or waits in the [`Session`](../sioc/src/engine/session.rs), all in order. While the WebSocket loop waits, it flushes what the socket still holds.
 2. **Loom exhausts** the interleavings of the real core, its lock and its wakeups for up to two threads in [`wake.rs`](../sioc/src/manager/wake.rs).
 3. **Tests compare** the real driver and handles with the proved core, for every script of five actions, in [`conformance.rs`](../sioc/src/manager/conformance.rs). In [`faults.rs`](../sioc/tests/integration/e2e/faults.rs) a relay cuts, stalls and splits the connections to a real server, and the client must recover with A2, A5 and A7 intact. The other tests cover the public handles, time and real servers.
 
@@ -70,13 +70,13 @@ A7 leaves the pace to the application. Behind a full receiver the queues fill up
 - The server keeps reading, however much it sends. In the end it answers CONNECT and is done with DISCONNECT.
 - Tokio runs the driver again after a wakeup. Its channels, `Notify`, semaphores and `select!` do what they document.
 - The lock lets in one change at a time, and each finds the core as the last one left it.
-- The functions marked `external_body` do what their contracts say. Most sit in [`engine/io.rs`](../sioc/src/engine/io.rs), [`manager/io.rs`](../sioc/src/manager/io.rs) and [`text.rs`](../sioc/src/text.rs), are a few lines long and only call another crate. The few that also decide something, such as which answer to a POST counts, have a test that fails with a wrong decision. Tests compare those in `text.rs` with the definitions in `wire.rs`, and the tests of the engine, the driver and real servers run the others.
-- Verus, its standard library and the compiler are sound, and [`outside.rs`](../sioc/src/spec/outside.rs) describes the types of other crates correctly. Its contracts repeat what the documentation of those crates says, or promise nothing about the result. The axioms in `sioc/src/spec` give a meaning to a name that only the proofs use, or say how Rust reads a `u64`, that a text takes at most `isize::MAX` bytes and that boxing a future does not change it.
+- The functions marked `external_body` do what their contracts say. Most sit in [`engine/io.rs`](../sioc/src/engine/io.rs), [`manager/io.rs`](../sioc/src/manager/io.rs) and [`text.rs`](../sioc/src/text.rs), are a few lines long and only call another crate. The few that also decide something, such as which direction of a WebSocket goes first, have a test that fails with a wrong decision. Tests compare those in `text.rs` with the definitions in `wire.rs`, and the tests of the engine, the driver and real servers run the others.
+- Verus, its standard library and the compiler are sound, and [`outside.rs`](../sioc/src/spec/outside.rs) describes the types of other crates correctly. Its contracts repeat what the documentation of those crates says, or promise nothing about the result. The axioms in `sioc/src/spec` give a meaning to a name that only the proofs use, or say how Rust reads a `u64` and that a text takes at most `isize::MAX` bytes.
 
 ## What is not proved
 
 - Time. A contract says when the ping deadline moves and which wait it bounds, and tests check that it fires.
-- Progress of the engine. The contracts of its loops say what a loop did once it returns, so a loop that stalls or is dropped halfway breaks none of them. The design lists [what ends each wait](design.md#waits), and tests cover it.
+- Progress of the engine. Its loops keep their promises at every step, and until Close each wait ends at the ping deadline. But a function of `engine/io.rs` that never returns breaks no contract. The design lists [what ends each wait](design.md#waits), and tests cover it.
 - Panics in other crates. A contract says what a call does once it returns, and tests check that no task panics.
 - JSON. `serde_json` decides what an array, a name and a placeholder are.
 - Typed payloads, the builders, `listen` and the derive macros are tested only. They follow common patterns. Their tests do not check the value of every default, such as the handshake timeout.

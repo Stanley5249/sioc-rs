@@ -6,19 +6,18 @@
 use std::pin::Pin;
 
 use bytestring::ByteString;
-use futures_util::future::Either;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::Frame as RawFrame;
 use tokio_tungstenite::tungstenite::{self, Message as Frame, Utf8Bytes};
-use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use vstd::future::*;
 use vstd::prelude::*;
 
-use crate::engine::io::{Gets, Outgoing, Posts, Queue, Sink, Source};
+use crate::engine::io::{Http, Ports, Socket};
 use crate::engine::packet::{Packet, batch, parts};
+use crate::engine::session::{Out, Session};
 use crate::engine::{ClientMessage, Config, Connector, ServerMessage, Transport};
 use crate::error::SessionError;
 use crate::spec::outside::{ns_text, packed};
@@ -55,6 +54,7 @@ pub assume_specification<T>[ mpsc::channel::<T> ](capacity: usize) -> (out: (mps
         0 < capacity <= max_capacity(),
     ensures
         sent(out.0) == Seq::<T>::empty(),
+        taken(out.1) == Seq::<T>::empty(),
 ;
 
 pub assume_specification<T>[ watch::channel::<T> ](init: T) -> (out: (watch::Sender<T>, watch::Receiver<T>))
@@ -69,30 +69,17 @@ pub uninterp spec fn shared_value<T>(tx: watch::Sender<T>) -> T;
 #[verifier::external_body]
 pub struct ExInstant(Instant);
 
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExCancellationToken(CancellationToken);
-
-pub assume_specification[ CancellationToken::new ]() -> CancellationToken;
-
-pub assume_specification[ CancellationToken::cancel ](token: &CancellationToken);
-
-pub assume_specification[ CancellationToken::is_cancelled ](token: &CancellationToken) -> bool;
-
 pub assume_specification[ <url::Url as Clone>::clone ](url: &url::Url) -> url::Url;
 
 pub assume_specification[ <reqwest::Client as Clone>::clone ](client: &reqwest::Client) -> reqwest::Client;
 
 #[verifier::external_type_specification]
 #[verifier::external_body]
-pub(crate) struct ExSink(Sink);
+pub(crate) struct ExSocket(Socket);
 
 #[verifier::external_type_specification]
 #[verifier::external_body]
-pub(crate) struct ExSource(Source);
-
-#[verifier::external_type_specification]
-pub(crate) struct ExQueue(Queue);
+pub(crate) struct ExHttp(Http);
 
 #[verifier::external_type_specification]
 #[verifier::external_body]
@@ -151,9 +138,6 @@ pub assume_specification[ <bytes::Bytes as From<Utf8Bytes>>::from ](text: Utf8By
 ;
 
 #[verifier::external_type_specification]
-pub struct ExEither<A, B>(Either<A, B>);
-
-#[verifier::external_type_specification]
 #[verifier::external_body]
 #[verifier::reject_recursive_types(T)]
 pub struct ExPending<T>(core::future::Pending<T>);
@@ -169,65 +153,14 @@ pub open spec fn is_secure(scheme: Seq<char>) -> bool {
     scheme == "https"@ || scheme == "wss"@
 }
 
-/// What is boxed.
-pub uninterp spec fn unboxed<T>(boxed: Pin<Box<T>>) -> T;
-
-pub assume_specification<T>[ Box::<T>::pin ](value: T) -> (out: Pin<Box<T>>)
-    ensures
-        unboxed(out) == value,
-;
-
-/// Boxing a future changes nothing about it.
-pub broadcast axiom fn boxed_future<F: Future>(boxed: Pin<Box<F>>)
-    ensures
-        #![trigger boxed.awaited()]
-        #![trigger FutureSpec::view(&boxed)]
-        boxed.awaited() ==> unboxed(boxed).awaited(),
-        boxed.obeys_future_laws() == unboxed(boxed).obeys_future_laws(),
-        FutureSpec::view(&boxed) == unboxed(boxed)@,
-;
+pub assume_specification<T>[ Box::<T>::pin ](value: T) -> Pin<Box<T>>;
 
 #[verifier::external_type_specification]
 #[verifier::external_body]
 #[verifier::reject_recursive_types(F)]
 pub struct ExTimeout<F>(tokio::time::Timeout<F>);
 
-/// The future that a value turns into, which is itself for a future.
-pub uninterp spec fn into_future<F: IntoFuture>(future: F) -> F::IntoFuture;
-
-pub broadcast axiom fn into_itself<F: Future>(future: F)
-    ensures
-        #[trigger] into_future::<F>(future) == future,
-;
-
-pub assume_specification<F: IntoFuture>[ tokio::time::timeout_at::<F> ](deadline: Instant, future: F) -> (out: tokio::time::Timeout<F::IntoFuture>)
-    ensures
-        out.obeys_future_laws(),
-        out.awaited() && out@ is Ok ==> {
-            &&& into_future(future).awaited()
-            &&& into_future(future).obeys_future_laws() ==> out@->Ok_0 == into_future(future)@
-        },
-;
-
-/// The first to end, and the other as it is then.
-#[verifier::prophetic]
-pub(crate) open spec fn raced<A: Future, B: Future>(a: A, b: B, out: Either<(A::Output, B), (B::Output, A)>) -> bool {
-    match out {
-        Either::Left((out, rest)) => {
-            &&& a.awaited() && (a.obeys_future_laws() ==> out == a@)
-            &&& (rest.awaited() ==> b.awaited()) && rest@ == b@
-            &&& rest.obeys_future_laws() == b.obeys_future_laws()
-        },
-        Either::Right((out, rest)) => {
-            &&& b.awaited() && (b.obeys_future_laws() ==> out == b@)
-            &&& (rest.awaited() ==> a.awaited()) && rest@ == a@
-            &&& rest.obeys_future_laws() == a.obeys_future_laws()
-        },
-    }
-}
-
-#[verifier::external_type_specification]
-pub(crate) struct ExOutgoing(Outgoing);
+pub assume_specification<F: IntoFuture>[ tokio::time::timeout::<F> ](limit: core::time::Duration, future: F) -> tokio::time::Timeout<F::IntoFuture>;
 
 #[verifier::external_type_specification]
 pub(crate) struct ExConfig(Config);
@@ -248,22 +181,33 @@ pub struct ExUrl(url::Url);
 pub struct ExClient(reqwest::Client);
 
 /// The bodies that the server answered GETs with.
-pub(crate) uninterp spec fn got(gets: Gets) -> Seq<bytes::Bytes>;
+pub(crate) uninterp spec fn got(http: Http) -> Seq<bytes::Bytes>;
 
-/// The bodies that the server took, and the receipts reported between.
-pub(crate) uninterp spec fn posted(posts: Posts) -> Seq<Post>;
+/// The bodies that went out as POSTs.
+pub(crate) uninterp spec fn posted(http: Http) -> Seq<Seq<char>>;
+
+/// Whether a GET waits for its answer.
+pub(crate) uninterp spec fn getting(http: Http) -> bool;
+
+pub(crate) uninterp spec fn posting(http: Http) -> bool;
 
 /// The frames handed to a WebSocket.
-pub(crate) uninterp spec fn fed(sink: Sink) -> Seq<Frame>;
+pub(crate) uninterp spec fn fed(socket: Socket) -> Seq<Frame>;
+
+/// Whether all of them left the client.
+pub(crate) uninterp spec fn flushed(socket: Socket) -> bool;
 
 /// The frames read from a WebSocket.
-pub(crate) uninterp spec fn frames(source: Source) -> Seq<Frame>;
+pub(crate) uninterp spec fn frames(socket: Socket) -> Seq<Frame>;
 
-/// What the engine took from the manager, with the pongs.
-pub(crate) uninterp spec fn taken(queue: Queue) -> Seq<Outgoing>;
+/// What the engine took from the manager.
+pub uninterp spec fn taken<T>(rx: mpsc::Receiver<T>) -> Seq<T>;
 
 /// What this end handed to the other.
 pub uninterp spec fn sent<T>(tx: mpsc::Sender<T>) -> Seq<T>;
+
+/// Whether the other end dropped it, so nothing arrives any more.
+pub(crate) uninterp spec fn gone<T>(tx: mpsc::Sender<T>) -> bool;
 
 /// The receipts reported to the manager.
 pub(crate) uninterp spec fn reported(tx: watch::Sender<u64>) -> Seq<u64>;
@@ -282,39 +226,31 @@ pub(crate) uninterp spec fn asking(receipt: u64) -> bytes::Bytes;
 /// The receipt that a pong answers.
 pub(crate) uninterp spec fn receipt_of(pong: bytes::Bytes) -> Option<u64>;
 
-pub(crate) open spec fn took(new: Queue, old: Queue, out: Option<Outgoing>) -> bool {
-    taken(new) == match out {
-        Some(outgoing) => taken(old).push(outgoing),
-        None => taken(old),
-    }
-}
-
 /// Whether the deadline is a window after some time during the last call.
 pub(crate) uninterp spec fn renewed(deadline: Instant, window: core::time::Duration) -> bool;
 
-pub(crate) enum Post {
-    Body(Seq<char>),
-    Receipt(u64),
-}
-
-/// One thing on the way to the server.
-pub(crate) enum Out {
-    Packet(Packet),
-    /// A request for a receipt of everything before it.
-    Receipt(u64),
-}
-
-/// How it goes over a WebSocket.
-pub(crate) open spec fn frame(out: Out) -> Frame {
+/// How it goes over a WebSocket. A close frame follows Close.
+pub(crate) open spec fn frame(out: Out) -> Seq<Frame> {
     match out {
-        Out::Receipt(receipt) => Frame::Ping(asking(receipt)),
-        Out::Packet(Packet::Binary(bytes)) => Frame::Binary(bytes),
-        Out::Packet(packet) => Frame::Text(to_utf8(packet.text())),
+        Out::Receipt(receipt) => seq![Frame::Ping(asking(receipt))],
+        Out::Packet(Packet::Binary(bytes)) => seq![Frame::Binary(bytes)],
+        Out::Packet(Packet::Close) => seq![Frame::Text(to_utf8(Packet::Close.text())), Frame::Close(None)],
+        Out::Packet(packet) => seq![Frame::Text(to_utf8(packet.text()))],
     }
 }
 
-pub(crate) open spec fn framed(outs: Seq<Out>) -> Seq<Frame> {
-    outs.map_values(|out: Out| frame(out))
+/// Whether a client may say it.
+pub(crate) open spec fn is_said(out: Out) -> bool {
+    match out {
+        Out::Packet(packet) => packet.is_sent(),
+        Out::Receipt(_) => true,
+    }
+}
+
+pub(crate) open spec fn framed(outs: Seq<Out>) -> Seq<Frame>
+    decreases outs.len(),
+{
+    if outs.len() == 0 { Seq::empty() } else { framed(outs.drop_last()) + frame(outs.last()) }
 }
 
 /// Whether the frames carry exactly these packets and receipts, in order.
@@ -343,12 +279,6 @@ pub(crate) open spec fn tell(frames: Seq<Frame>, packets: Seq<Packet>, receipts:
     }
 }
 
-/// What the client read since `start`.
-pub(crate) open spec fn told(source: Source, start: Source, packets: Seq<Packet>, receipts: Seq<u64>) -> bool {
-    &&& extends(frames(source), frames(start))
-    &&& tell(since(frames(source), frames(start)), packets, receipts)
-}
-
 pub(crate) open spec fn outs(packets: Seq<Packet>) -> Seq<Out> {
     packets.map_values(|packet: Packet| Out::Packet(packet))
 }
@@ -367,28 +297,74 @@ pub(crate) open spec fn message(message: ClientMessage) -> Seq<Packet> {
     )
 }
 
-pub(crate) open spec fn packets(outgoing: Outgoing) -> Seq<Packet> {
-    match outgoing {
-        Outgoing::Pong(data) => seq![Packet::Pong(data)],
-        Outgoing::Message(m) => message(m),
+/// What a session has to say, in this order.
+pub(crate) enum Work {
+    Message(ClientMessage),
+    Pong(ByteString),
+    Upgrade,
+    Close,
+}
+
+pub(crate) open spec fn packets(work: Work) -> Seq<Packet> {
+    match work {
+        Work::Message(m) => message(m),
+        Work::Pong(data) => seq![Packet::Pong(data)],
+        Work::Upgrade => seq![Packet::Upgrade],
+        Work::Close => seq![Packet::Close],
     }
 }
 
-pub(crate) open spec fn receipt(outgoing: Outgoing) -> Option<u64> {
-    match outgoing {
-        Outgoing::Pong(_) => None,
-        Outgoing::Message(m) => m.receipt,
+pub(crate) open spec fn receipt(work: Work) -> Option<u64> {
+    match work {
+        Work::Message(m) => m.receipt,
+        _ => None,
     }
 }
 
-/// All that the server gets for what the engine took.
-pub(crate) open spec fn wire(taken: Seq<Outgoing>) -> Seq<Out>
-    decreases taken.len(),
+/// The part of the work that the manager gave.
+pub(crate) open spec fn messages(work: Seq<Work>) -> Seq<ClientMessage>
+    decreases work.len(),
 {
-    if taken.len() == 0 {
+    if work.len() == 0 {
         Seq::empty()
     } else {
-        wire(taken.drop_last()) + outs(packets(taken.last())) + asked(receipt(taken.last()))
+        messages(work.drop_last()) + match work.last() {
+            Work::Message(m) => seq![m],
+            _ => Seq::empty(),
+        }
+    }
+}
+
+/// What a session read, was to say, and said.
+pub(crate) struct Log {
+    pub read: Seq<Packet>,
+    pub work: Seq<Work>,
+    pub out: Seq<Out>,
+}
+
+pub(crate) fn new_log() -> (out: Ghost<Log>)
+    ensures
+        out@ == (Log { read: seq![], work: seq![], out: seq![] }),
+{
+    Ghost(Log { read: seq![], work: seq![], out: seq![] })
+}
+
+pub(crate) proof fn one_more(work: Seq<Work>, next: Work)
+    ensures
+        wire(work.push(next)) == wire(work) + outs(packets(next)) + asked(receipt(next)),
+        messages(work.push(next)) == messages(work) + match next { Work::Message(m) => seq![m], _ => seq![] },
+{
+    assert(work.push(next).drop_last() =~= work);
+}
+
+/// All that the server gets for the work.
+pub(crate) open spec fn wire(work: Seq<Work>) -> Seq<Out>
+    decreases work.len(),
+{
+    if work.len() == 0 {
+        Seq::empty()
+    } else {
+        wire(work.drop_last()) + outs(packets(work.last())) + asked(receipt(work.last()))
     }
 }
 
@@ -396,20 +372,18 @@ pub(crate) open spec fn joined<T>(all: Seq<T>, before: Seq<T>, last: Seq<T>) -> 
     all == before + last
 }
 
-/// Whether the posts carry exactly `out`, in order.
-pub(crate) open spec fn carry(posts: Seq<Post>, out: Seq<Out>) -> bool
-    decreases posts.len(),
+/// Whether the POSTs carry exactly the packets of `out`, in order.
+pub(crate) open spec fn carry(posts: Seq<Seq<char>>, out: Seq<Out>) -> bool
+    decreases out.len(),
 {
-    if posts.len() == 0 {
-        out.len() == 0
+    if out.len() == 0 {
+        posts.len() == 0
+    } else if out.last() is Receipt {
+        carry(posts, out.drop_last())
     } else {
-        match posts.last() {
-            Post::Receipt(receipt) => {
-                out.len() > 0 && out.last() == Out::Receipt(receipt) && carry(posts.drop_last(), out.drop_last())
-            },
-            Post::Body(body) => exists|before: Seq<Out>, packets: Seq<Packet>| {
-                #[trigger] joined(out, before, outs(packets)) && body == batch(packets) && carry(posts.drop_last(), before)
-            },
+        exists|before: Seq<Out>, packets: Seq<Packet>| {
+            &&& #[trigger] joined(out, before, outs(packets)) && packets.len() > 0
+            &&& posts.len() > 0 && posts.last() == batch(packets) && carry(posts.drop_last(), before)
         }
     }
 }
@@ -449,61 +423,31 @@ pub(crate) open spec fn given(packets: Seq<Packet>) -> Seq<ServerMessage>
     }
 }
 
-/// The pongs that the packets ask for.
-pub(crate) open spec fn pongs(packets: Seq<Packet>) -> Seq<ByteString>
-    decreases packets.len(),
-{
-    if packets.len() == 0 {
-        Seq::empty()
-    } else {
-        pongs(packets.drop_last()) + match packets.last() {
-            Packet::Ping(data) => seq![data],
-            _ => Seq::empty(),
-        }
+/// The message that waits for room at the manager.
+pub(crate) open spec fn waiting(inbox: Option<ServerMessage>) -> Seq<ServerMessage> {
+    match inbox {
+        Some(message) => seq![message],
+        None => Seq::empty(),
     }
 }
 
-/// `new` goes on from `old`.
-pub(crate) open spec fn extends<T>(new: Seq<T>, old: Seq<T>) -> bool {
-    old.len() <= new.len() && new.take(old.len() as int) == old
-}
-
-/// What `new` adds to `old`.
-pub(crate) open spec fn since<T>(new: Seq<T>, old: Seq<T>) -> Seq<T> {
-    new.skip(old.len() as int)
-}
-
-pub(crate) proof fn wire_grows(taken: Seq<Outgoing>, next: Outgoing)
-    ensures
-        wire(taken.push(next)) == wire(taken) + outs(packets(next)) + asked(receipt(next)),
-{
-    assert(taken.push(next).drop_last() =~= taken);
+/// Every packet read went to the manager or waits for room there, unless it is
+/// gone, and every message of the manager went into the session.
+pub(crate) open spec fn linked(session: Session, ports: Ports) -> bool {
+    &&& gone(ports.server_tx) || sent(ports.server_tx) + waiting(session.waits()) == given(session.log().read)
+    &&& taken(ports.client_rx) == messages(session.log().work)
 }
 
 /// The next body takes `packets`.
-pub(crate) proof fn carry_body(posts: Seq<Post>, start: Seq<Post>, out: Seq<Out>, packets: Seq<Packet>)
+pub(crate) proof fn carry_body(posts: Seq<Seq<char>>, out: Seq<Out>, packets: Seq<Packet>)
     requires
-        extends(posts, start),
-        carry(since(posts, start), out),
+        carry(posts, out),
+        packets.len() > 0,
     ensures
-        extends(posts.push(Post::Body(batch(packets))), start),
-        carry(since(posts.push(Post::Body(batch(packets))), start), out + outs(packets)),
+        carry(posts.push(batch(packets)), out + outs(packets)),
 {
-    let body = Post::Body(batch(packets));
-    pushed(posts, start, body);
     assert(joined(out + outs(packets), out, outs(packets)));
-}
-
-pub(crate) proof fn carry_receipt(posts: Seq<Post>, start: Seq<Post>, out: Seq<Out>, receipt: u64)
-    requires
-        extends(posts, start),
-        carry(since(posts, start), out),
-    ensures
-        extends(posts.push(Post::Receipt(receipt)), start),
-        carry(since(posts.push(Post::Receipt(receipt)), start), out + asked(Some(receipt))),
-{
-    pushed(posts, start, Post::Receipt(receipt));
-    assert((out + asked(Some(receipt))).drop_last() =~= out);
+    assert(posts.push(batch(packets)).drop_last() =~= posts);
 }
 
 pub(crate) proof fn arrive_body(all: Seq<Packet>, first: Seq<Packet>, bodies: Seq<bytes::Bytes>, body: bytes::Bytes, last: Seq<Packet>)
@@ -515,64 +459,6 @@ pub(crate) proof fn arrive_body(all: Seq<Packet>, first: Seq<Packet>, bodies: Se
 {
     assert(bodies.push(body).drop_last() =~= bodies);
     assert(joined(all + last, all, last));
-}
-
-/// What one more frame adds to every account of the frames before it.
-pub(crate) proof fn read_more(new: Source, old: Source, frame: Frame)
-    requires
-        frames(new) == frames(old).push(frame),
-    ensures
-        forall|start: Source, packets: Seq<Packet>, receipts: Seq<u64>| #[trigger]
-            told(old, start, packets, receipts) ==> match frame {
-                Frame::Text(text) => forall|packet: Packet| #[trigger]
-                    packet.is_read(utf8(text)) ==> told(new, start, packets.push(packet), receipts),
-                Frame::Binary(bytes) => told(new, start, packets.push(Packet::Binary(bytes)), receipts),
-                Frame::Pong(data) => match receipt_of(data) {
-                    Some(receipt) => told(new, start, packets, receipts.push(receipt)),
-                    None => told(new, start, packets, receipts),
-                },
-                _ => told(new, start, packets, receipts),
-            },
-{
-    assert forall|start: Source, packets: Seq<Packet>, receipts: Seq<u64>| #[trigger]
-        told(old, start, packets, receipts) implies match frame {
-        Frame::Text(text) => forall|packet: Packet| #[trigger]
-            packet.is_read(utf8(text)) ==> told(new, start, packets.push(packet), receipts),
-        Frame::Binary(bytes) => told(new, start, packets.push(Packet::Binary(bytes)), receipts),
-        Frame::Pong(data) => match receipt_of(data) {
-            Some(receipt) => told(new, start, packets, receipts.push(receipt)),
-            None => told(new, start, packets, receipts),
-        },
-        _ => told(new, start, packets, receipts),
-    } by {
-        pushed(frames(old), frames(start), frame);
-        assert forall|packet: Packet| (#[trigger] packets.push(packet)).drop_last() == packets by {
-            assert(packets.push(packet).drop_last() =~= packets);
-        }
-        assert forall|receipt: u64| (#[trigger] receipts.push(receipt)).drop_last() == receipts by {
-            assert(receipts.push(receipt).drop_last() =~= receipts);
-        }
-    }
-}
-
-pub(crate) proof fn told_none(source: Source)
-    ensures
-        told(source, source, seq![], seq![]),
-{
-    assert(frames(source).take(frames(source).len() as int) =~= frames(source));
-}
-
-pub(crate) proof fn pushed<T>(new: Seq<T>, old: Seq<T>, item: T)
-    requires
-        extends(new, old),
-    ensures
-        extends(new.push(item), old),
-        since(new.push(item), old) == since(new, old).push(item),
-        since(new.push(item), old).drop_last() == since(new, old),
-{
-    assert(since(new.push(item), old) =~= since(new, old).push(item));
-    assert(since(new.push(item), old).drop_last() =~= since(new, old));
-    assert(new.push(item).take(old.len() as int) =~= new.take(old.len() as int));
 }
 
 } // verus!

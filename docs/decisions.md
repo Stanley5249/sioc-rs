@@ -20,7 +20,7 @@ The [design](design.md) describes the result, and the [protocol comparison](pari
 
 - Engine.IO is a private module since [a0d9a07]. The separate `eioc` crate exposed channels, errors and handshake types for its only consumer. Revisit if another crate needs Engine.IO alone.
 - Handles change a shared core under a mutex, since [#40]. The actor of [#11] split one transition across loops and needed a three-step handshake to agree on who owns a namespace.
-- One session task runs the reader and the writer. The engine actor of [#13] needed a watch channel, a forwarded Close packet and transport channels to report the same end.
+- One session task runs one loop. The engine actor of [#13] needed a watch channel, a forwarded Close packet and transport channels to report the same end. A reader and a writer inside one task still had to agree on which of them pauses or ends first, and a proof could only say what each had done once it returned. The loop keeps all of that in `Session`, so its promises hold at every step.
 
 ## Queues
 
@@ -38,8 +38,8 @@ The [design](design.md) describes the result, and the [protocol comparison](pari
 - Backoff doubles a `Duration`. Verus hardly reasons about floats, and a limit below a millisecond used to round down to zero.
 - After its close frame, a WebSocket session reads until the server's. Dropping a socket with unread frames makes the OS reset the connection, and the server then loses packets sent just before.
 - The driver enforces the close timeout by aborting the session. When the writer enforced it, a full channel or a peer that stopped reading held `Client::join` open.
-- The WebSocket writer batches ready messages since [ad14f6a], because a flush per frame slowed bursts of small requests. It flushes after a pong, so the heartbeat never waits for a full batch.
-- The heartbeat window saturates. A hostile handshake with huge ping values would otherwise overflow and panic the client.
+- The WebSocket loop batches ready messages since [ad14f6a], because a flush per frame slowed bursts of small requests. It flushes after a pong, so the heartbeat never waits for a full batch.
+- The heartbeat window is at most 30 years long. A hostile handshake with huge ping values would otherwise overflow and panic the client.
 
 ## Dependencies
 
@@ -52,7 +52,7 @@ The [design](design.md) describes the result, and the [protocol comparison](pari
 - Verus proves the code that ships, so each rule is stated once in prose and once in Verus. A Lean proof, a TLA+ model and an exhaustive checker came first. Each stated the rules again in its own words, and only a program or a review linked them to the code. Revisit if Verus stops following the Rust versions that this crate supports.
 - The annotations are attributes behind `cfg(verus_only)`. A normal build has no trace of them and no dependency on `vstd`.
 - Trusted functions are a few lines long. When they covered whole loops, one contract claimed that a polling writer never pauses before the reader, which was wrong.
-- Two loops that run together meet in `io::race`, a trusted function around `tokio::select!`, because Verus cannot read the macro. It needs boxed futures, which cost a few allocations per session. `futures_util::future::select` always polls the same side first, so a flood from the server used up Tokio's budget and no pong went out. Revisit when Verus reads `select!`.
+- Each loop waits in one trusted function, `Http::next` or `Socket::next`, because Verus cannot read `tokio::select!`. Both directions of a WebSocket need the same stream, so `Socket` polls them by hand and lets them take turns. When reads always went first, a flood from the server used up Tokio's budget and no pong went out. Revisit when Verus reads `select!`.
 - **Maintainer.** Proved code stays proved. A change that breaks a proof comes with the repaired proof. If the repair would hurt the API, the readability or the speed, change the code. Only the maintainer may drop a theorem, turn a proved function into a trusted one, or weaken a rule in the [specification](spec.md) to make a proof pass. Stop and ask, because otherwise any rule could lose its proof whenever a repair looks expensive. A theorem may move to another function if it promises as much there.
 - Loom tries the interleavings of `shared.rs`. [Shuttle](https://github.com/awslabs/shuttle) needs renamed Tokio crates in the source, and its `shuttle-tokio-impl-inner` 0.1.8 keeps a channel open after a cancelled `reserve_owned`, which looks like a deadlock in the manager.
 - [Kani](https://github.com/model-checking/kani) 0.69 did not finish `write` in minutes because of the maps and queues of the standard library. It could still check small functions that Verus only trusts.

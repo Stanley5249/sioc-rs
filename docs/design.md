@@ -26,8 +26,8 @@ Server
 - The public API speaks Socket.IO only. Engine.IO, the wire codec and the channels between the layers are private.
 - `Core` makes every Socket.IO decision and performs no I/O. It does not know Tokio, so tests, Loom and Verus can run it.
 - The driver is one task. It asks `Core` for the next step, performs it, waits for one event and reports that event back.
-- The engine is one task per session with a reader and a writer. It knows Engine.IO and nothing about namespaces.
-- `engine/io.rs` and `manager/io.rs` hold the calls into Tokio, reqwest and Tungstenite that Verus cannot read. Those functions are short and leave the protocol to their callers.
+- The engine is one task per session. It knows Engine.IO and nothing about namespaces. `Session` decides what a packet, a message or a missed deadline means and performs no I/O. The loop of each transport asks it what to wait for and what to send.
+- `engine/io.rs` and `manager/io.rs` hold the calls into Tokio, reqwest and Tungstenite that Verus cannot read. Those functions are a few lines long, and their callers say what to wait for and what to send.
 
 ## State
 
@@ -44,7 +44,8 @@ Server
 - `Core` holds at most one packet for a full receiver, and the driver reads nothing more from the engine until it is delivered (A7). Writes, receipts and commands from handles go on.
 - The end of a session waits behind the packets read before it, so a slow receiver still gets them.
 - A loop that has other inputs never awaits a send. It waits for room as one of its branches.
-- The reader passes pongs to the writer through one slot and keeps the unsent one (P5).
+- Next to its queues, an engine holds one packet for the manager, and over polling the rest of its GET. For the server it holds one message, and over polling about one POST before it.
+- A pong goes out right behind what the engine already took from its queue. If more pings arrive until then, the first one gets the answer (P5).
 
 ## Sessions
 
@@ -69,12 +70,9 @@ No wait depends on the network alone. Where a limit is missing, the application 
 | --- | --- | --- |
 | `engine::open` | The handshake | `ClientBuilder::timeout` |
 | The driver after a lost connection | The next attempt | The delay of `Backoff` |
-| The reader | A packet, or the answer to its GET | The ping deadline |
-| The reader with a message | Room in the engine queue | The ping deadline |
-| The writer in a POST or a frame | The server to take it | The reader ends |
-| The last POST after Close, or before an upgrade takes over | Its answer | The ping deadline |
+| The engine | A packet, a message, the answer to a request, or room at either end | The ping deadline |
 | The probe of an upgrade | Its answer | Polling ends, which goes on meanwhile |
-| `Engine::close` | The server's answer to Close | `CLOSE_TIMEOUT` |
+| The engine after Close | The server to take and answer it | `CLOSE_TIMEOUT` in `Engine::close` |
 | The driver with a held packet | The application to read or drop the receiver | No limit (A7) |
 | `emit` and `acknowledge` | A slot in the send buffer | The socket ends, or the connection that asked |
 | `AckHandle` | The ack | The connection that carried the request ends, or the socket |

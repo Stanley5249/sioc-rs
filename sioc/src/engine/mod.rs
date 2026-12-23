@@ -1,18 +1,18 @@
 //! Engine.IO protocol revision 4, following engine.io-client's `Socket`.
 //!
-//! [`open`] completes the handshake and spawns one session task. Its reader
-//! and writer run independently. The reader enforces the ping deadline even
-//! while it waits for room in the manager channel. A ping behind an unread
-//! message cannot reset the deadline.
+//! [`open`] completes the handshake and spawns one session task. Its loop asks
+//! [`session::Session`] what to wait for. The ping deadline goes on while a
+//! message waits for room at the manager, and a ping behind that message cannot
+//! move it.
 //!
-//! Either loop can end the session. The reader stops at Close or EOF. The
-//! writer flushes accepted packets and sends Close when the manager drops
-//! its sender. The manager observes task completion and drains the messages
-//! the reader delivered.
+//! The session ends when the server closes it, or once Close is out because the
+//! manager dropped its sender. The manager sees the task end and drains the
+//! messages that the engine delivered.
 
 pub(crate) mod io;
 pub(crate) mod packet;
 mod polling;
+pub(crate) mod session;
 mod websocket;
 
 use std::sync::Arc;
@@ -21,19 +21,18 @@ use std::time::Duration;
 use bytes::Bytes;
 use bytestring::ByteString;
 use tokio::sync::{mpsc, watch};
-use tokio::time::Instant;
 use url::Url;
 #[cfg(verus_only)]
 use {crate::spec::engine::*, vstd::prelude::*};
 
-use self::io::{Queue, Task};
-use self::packet::{Handshake, Packet};
+use self::io::{Http, Ports, Task};
+use self::session::Session;
 pub use self::websocket::WebSocketStream;
 pub(crate) use self::websocket::{Connector, connect};
-use crate::error::SessionError;
+use crate::error::{SessionError, TerminalError};
 
-/// How long a closing session may take to send Close before it is aborted,
-/// like the `closeTimeout` of `ws`. A socket that accepts no writes, or a
+/// How long a session may take to close before it is aborted, like the
+/// `closeTimeout` of `ws`. A socket that accepts no writes, or a
 /// polling server that never answers, would otherwise hold the close open.
 #[cfg_attr(verus_only, verus_verify(external_body))]
 pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -144,7 +143,7 @@ pub(crate) struct Engine {
 
 #[cfg_attr(verus_only, verus_verify)]
 impl Engine {
-    /// Drops the channels, so the writer sends Close.
+    /// Drops the channels, so the session sends Close.
     #[cfg_attr(verus_only, verus_spec(task => ensures task == self.task))]
     fn hang_up(self) -> Task {
         self.task
@@ -155,14 +154,14 @@ impl Engine {
     #[cfg_attr(verus_only, verus_verify)]
     pub async fn close(self) {
         let mut task = self.hang_up();
-        match io::before(io::after(CLOSE_TIMEOUT), &mut task).await {
+        match tokio::time::timeout(CLOSE_TIMEOUT, &mut task).await {
             // Nobody waits for a session that is closing, so how it failed
             // changes nothing.
             Ok(Ok(_)) => {}
             Ok(Err(error)) => {
                 io::stopped(error);
             }
-            Err(error) => io::warn("engine close timed out", &error),
+            Err(_) => io::warn("engine close timed out", &TerminalError::Transport.into()),
         }
     }
 }
@@ -174,18 +173,23 @@ pub(crate) async fn open(config: Arc<Config>) -> Result<Engine, SessionError> {
     let (server_tx, server_rx) = mpsc::channel(config.capacity);
     let (receipts_tx, receipts) = watch::channel(0);
     let transport = config.transport;
+    let ports = Ports {
+        server_tx,
+        client_rx,
+        receipts_tx,
+        timer: Box::pin(tokio::time::sleep(Duration::from_millis(0))),
+    };
     let task = match transport {
         Transport::Polling => {
-            let (gets, posts, handshake, rest) = polling::handshake(&config).await?;
-            let (reader, writer) = channels(&handshake, server_tx, client_rx, receipts_tx);
-            let session = polling::run(config, gets, posts, handshake, rest, reader, writer);
+            let (handshake, unread) = polling::handshake(&config).await?;
+            let http = Http::new(&config, &handshake.sid)?;
+            let session = polling::run(config, http, handshake, unread, ports);
             io::spawn(transport, session)
         }
         Transport::WebSocket => {
-            let (sink, source, handshake) = websocket::handshake(&config).await?;
-            let (reader, writer) = channels(&handshake, server_tx, client_rx, receipts_tx);
-            let session = websocket::run(sink, source, false, reader, writer);
-            io::spawn(transport, session)
+            let (socket, handshake) = websocket::handshake(&config).await?;
+            let session = Session::new(&handshake);
+            io::spawn(transport, websocket::run(socket, session, ports))
         }
     };
     Ok(Engine {
@@ -194,172 +198,6 @@ pub(crate) async fn open(config: Arc<Config>) -> Result<Engine, SessionError> {
         receipts,
         task,
     })
-}
-
-/// Both transports use the same channels and heartbeat across an upgrade.
-#[cfg_attr(verus_only, verus_verify)]
-fn channels(
-    handshake: &Handshake,
-    server_tx: mpsc::Sender<ServerMessage>,
-    client_rx: mpsc::Receiver<ClientMessage>,
-    receipts_tx: watch::Sender<u64>,
-) -> (Reader, Writer) {
-    let (pong_tx, pong_rx) = mpsc::channel(1);
-    let reader = Reader {
-        server_tx,
-        pong_tx,
-        heartbeat: Heartbeat::new(handshake),
-    };
-    let writer = Writer {
-        queue: Queue { client_rx, pong_rx },
-        receipts_tx,
-    };
-    (reader, writer)
-}
-
-#[cfg_attr(verus_only, verus_verify)]
-struct Reader {
-    server_tx: mpsc::Sender<ServerMessage>,
-    pong_tx: mpsc::Sender<ByteString>,
-    heartbeat: Heartbeat,
-}
-
-#[cfg(verus_only)]
-verus! {
-
-impl Reader {
-    /// P5 and P6: `self` handled `packets` after `old`. Each message went to
-    /// the manager, each ping asked for its pong, and nothing else moved the
-    /// deadline.
-    spec fn handled(self, old: Self, packets: Seq<Packet>) -> bool {
-        &&& sent(self.server_tx) == sent(old.server_tx) + given(packets)
-        &&& sent(self.pong_tx) == sent(old.pong_tx) + pongs(packets)
-        &&& self.heartbeat.window == old.heartbeat.window
-        &&& if pongs(packets).len() == 0 {
-            self.heartbeat.deadline == old.heartbeat.deadline
-        } else {
-            renewed(self.heartbeat.deadline, self.heartbeat.window)
-        }
-    }
-
-    /// Nothing happened yet.
-    proof fn handled_none(self)
-        ensures
-            self.handled(self, seq![]),
-    {
-        assert(sent(self.server_tx) + given(seq![]) =~= sent(self.server_tx));
-        assert(sent(self.pong_tx) + pongs(seq![]) =~= sent(self.pong_tx));
-    }
-
-    proof fn handled_more(self, mid: Self, old: Self, packets: Seq<Packet>, packet: Packet)
-        requires
-            mid.handled(old, packets),
-            self.handled(mid, seq![packet]),
-        ensures
-            self.handled(old, packets.push(packet)),
-    {
-        reveal_with_fuel(given, 2);
-        reveal_with_fuel(pongs, 2);
-        assert(packets.push(packet).drop_last() =~= packets);
-        assert(seq![packet].drop_last() =~= Seq::empty());
-        assert(given(packets.push(packet)) =~= given(packets) + given(seq![packet]));
-        assert(pongs(packets.push(packet)) =~= pongs(packets) + pongs(seq![packet]));
-        assert(sent(self.server_tx) =~= sent(old.server_tx) + given(packets.push(packet)));
-        assert(sent(self.pong_tx) =~= sent(old.pong_tx) + pongs(packets.push(packet)));
-    }
-}
-
-} // verus!
-
-#[cfg_attr(verus_only, verus_verify)]
-impl Reader {
-    /// Handles one server packet, like `Socket._onPacket`, and returns `false`
-    /// at Close. Packets out of place are ignored, like the JS client does.
-    #[cfg_attr(verus_only, verus_spec(out =>
-        ensures out is Ok ==> final(self).handled(*old(self), seq![packet]) && out->Ok_0 == !(packet is Close),
-    ))]
-    async fn on_packet(&mut self, packet: Packet) -> Result<bool, SessionError> {
-        proof! {
-            let (messages, asked) = (sent(self.server_tx), sent(self.pong_tx));
-            reveal_with_fuel(given, 2);
-            reveal_with_fuel(pongs, 2);
-            assert(seq![packet].drop_last() =~= Seq::empty());
-            assert(messages + given(seq![packet]) =~= match packet {
-                Packet::Message(text) => messages.push(ServerMessage::Text(text)),
-                Packet::Binary(bytes) => messages.push(ServerMessage::Binary(bytes)),
-                _ => messages,
-            });
-            assert(asked + pongs(seq![packet]) =~= match packet {
-                Packet::Ping(data) => asked.push(data),
-                _ => asked,
-            });
-        }
-        let (kind, _) = packet.describe();
-        let message = match packet {
-            Packet::Message(text) => ServerMessage::Text(text),
-            Packet::Binary(bytes) => ServerMessage::Binary(bytes),
-            Packet::Ping(data) => {
-                self.heartbeat.reset();
-                io::offer(&mut self.pong_tx, data);
-                return Ok(true);
-            }
-            Packet::Close => return Ok(false),
-            Packet::Noop => return Ok(true),
-            Packet::Open(_) | Packet::Pong(_) | Packet::Upgrade => {
-                io::ignored(kind);
-                return Ok(true);
-            }
-        };
-        let delivery = io::deliver(&mut self.server_tx, message);
-        if !io::before(self.heartbeat.deadline, delivery).await? {
-            std::future::pending::<()>().await;
-        }
-        Ok(true)
-    }
-}
-
-#[cfg_attr(verus_only, verus_verify)]
-struct Writer {
-    queue: Queue,
-    receipts_tx: watch::Sender<u64>,
-}
-
-/// The longest heartbeat window in milliseconds, 30 years. A server may
-/// announce more than an `Instant` can hold.
-#[cfg_attr(verus_only, verus_verify)]
-const MAX_WINDOW: u64 = 30 * 365 * 86_400_000;
-
-/// The ping deadline, like `_pingTimeoutTimer`.
-#[cfg_attr(verus_only, verus_verify)]
-struct Heartbeat {
-    window: Duration,
-    deadline: Instant,
-}
-
-#[cfg_attr(verus_only, verus_verify)]
-impl Heartbeat {
-    #[cfg_attr(verus_only, verus_spec(out => ensures renewed(out.deadline, out.window)))]
-    fn new(handshake: &Handshake) -> Self {
-        let mut millis = handshake
-            .ping_interval
-            .saturating_add(handshake.ping_timeout);
-        if millis > MAX_WINDOW {
-            millis = MAX_WINDOW;
-        }
-        let window = Duration::from_millis(millis);
-        Self {
-            window,
-            deadline: io::after(window),
-        }
-    }
-
-    #[cfg_attr(verus_only, verus_spec(ensures
-        final(self).window == old(self).window,
-        renewed(final(self).deadline, final(self).window),
-    ))]
-    fn reset(&mut self) {
-        self.deadline = io::after(self.window);
-    }
 }
 
 #[cfg(test)]

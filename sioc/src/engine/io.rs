@@ -1,63 +1,39 @@
 //! The I/O and the waits of the engine. Verus takes each function here as its
 //! contract says, so decisions belong elsewhere or need a test of their own.
 
+use std::future::poll_fn;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
 use bytestring::ByteString;
-use futures_util::future::Either;
-use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::future::BoxFuture;
+use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt, SinkExt, StreamExt};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinError;
-use tokio::time::Instant;
-use tokio_tungstenite::tungstenite::error::ProtocolError::SendAfterClosing;
-use tokio_tungstenite::tungstenite::{self, Error as WsError, Message as Frame, Utf8Bytes};
-use tokio_util::sync::CancellationToken;
+use tokio::time::{Instant, Sleep};
+use tokio_tungstenite::tungstenite::{self, Message as Frame, Utf8Bytes};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
 use url::Url;
 #[cfg(verus_only)]
-use {crate::spec::engine::*, crate::spec::outside::*, vstd::future::*, vstd::prelude::*};
+use {crate::spec::engine::*, crate::spec::outside::*, vstd::prelude::*};
 
 use super::packet::Packet;
-use super::{ClientMessage, Config, Connector, ServerMessage, Transport, WebSocketStream};
+use super::session::{Signal, Wants};
+use super::{
+    ClientMessage, Config, Connector, ServerMessage, Transport, WebSocketStream, websocket,
+};
 use crate::error::{SessionError, TerminalError};
 
 #[cfg_attr(verus_only, verus_verify(external_body))]
 #[cfg_attr(verus_only, verus_spec(out => ensures renewed(out, window)))]
 pub(crate) fn after(window: Duration) -> Instant {
     Instant::now() + window
-}
-
-#[cfg_attr(verus_only, verus_spec(out => ensures
-    out is Ok ==> future.awaited() && (future.obeys_future_laws() ==> out->Ok_0 == future@),
-))]
-pub(crate) async fn before<F: Future>(
-    deadline: Instant,
-    future: F,
-) -> Result<F::Output, SessionError> {
-    proof! { broadcast use into_itself; }
-    match tokio::time::timeout_at(deadline, future).await {
-        Ok(out) => Ok(out),
-        Err(_) => Err(TerminalError::HeartbeatTimeout.into()),
-    }
-}
-
-/// Waits for the first of two futures and returns the other as it is. Polls
-/// them in a random order, because the one that goes first may use up Tokio's
-/// budget for the task each time and leave none for the other.
-#[cfg_attr(verus_only, verus_verify(external_body))]
-#[cfg_attr(verus_only, verus_spec(out => ensures raced(a, b, out)))]
-pub(crate) async fn race<A, B>(mut a: A, mut b: B) -> Either<(A::Output, B), (B::Output, A)>
-where
-    A: Future + Unpin,
-    B: Future + Unpin,
-{
-    tokio::select! {
-        out = &mut a => Either::Left((out, b)),
-        out = &mut b => Either::Right((out, a)),
-    }
 }
 
 /// Logs the type and length, which never show application data.
@@ -68,8 +44,8 @@ pub(crate) fn trace(event: &'static str, packet: &Packet) {
 }
 
 #[cfg_attr(verus_only, verus_verify(external_body))]
-pub(crate) fn ignored(kind: &'static str) {
-    tracing::warn!(kind, "ignored a packet out of place");
+pub(crate) fn ignored(packet: &Packet) {
+    tracing::warn!(kind = packet.describe().0, "ignored a packet out of place");
 }
 
 #[cfg_attr(verus_only, verus_verify(external_body))]
@@ -98,183 +74,314 @@ pub(crate) fn stopped(error: JoinError) -> SessionError {
     }
 }
 
-/// Hands a message to the manager, or returns `false` if it is gone.
-#[cfg_attr(verus_only, verus_verify(external_body))]
-#[cfg_attr(verus_only, verus_spec(out => ensures out ==> sent(*final(tx)) == sent(*old(tx)).push(message)))]
-pub(crate) async fn deliver(tx: &mut mpsc::Sender<ServerMessage>, message: ServerMessage) -> bool {
-    tx.send(message).await.is_ok()
-}
-
-/// The server needs one pong per window, so the slot keeps the first. The
-/// contract counts a later one as sent, because pings may share a pong (P5).
-#[cfg_attr(verus_only, verus_verify(external_body))]
-#[cfg_attr(verus_only, verus_spec(ensures sent(*final(tx)) == sent(*old(tx)).push(pong)))]
-pub(crate) fn offer(tx: &mut mpsc::Sender<ByteString>, pong: ByteString) {
-    let _ = tx.try_send(pong);
-}
-
-#[cfg_attr(verus_only, verus_verify(external_body))]
-#[cfg_attr(verus_only, verus_spec(ensures reported(*final(tx)) == reported(*old(tx)).push(receipt)))]
-pub(crate) fn report(tx: &mut watch::Sender<u64>, receipt: u64) {
-    tx.send_replace(receipt);
-}
-
-/// What the engine sends for the manager, and the pongs.
-pub(crate) struct Queue {
+/// The manager's side of a session.
+#[cfg_attr(verus_only, verus_verify)]
+pub(crate) struct Ports {
+    pub server_tx: mpsc::Sender<ServerMessage>,
     pub client_rx: mpsc::Receiver<ClientMessage>,
-    pub pong_rx: mpsc::Receiver<ByteString>,
-}
-
-pub(crate) enum Outgoing {
-    Pong(ByteString),
-    Message(ClientMessage),
+    pub receipts_tx: watch::Sender<u64>,
+    /// Set to the deadline before each wait.
+    pub timer: Pin<Box<Sleep>>,
 }
 
 #[cfg_attr(verus_only, verus_verify)]
-impl Queue {
-    /// Waits for the next message, pongs first, or `None` once `pause` is
-    /// cancelled or the manager hung up. Cancel safe.
+impl Ports {
+    /// Hands over the message, if there is room for it. A manager that is gone
+    /// needs none.
     #[cfg_attr(verus_only, verus_verify(external_body))]
-    #[cfg_attr(verus_only, verus_spec(out => ensures took(*final(self), *old(self), out)))]
-    pub(crate) async fn next(&mut self, pause: &CancellationToken) -> Option<Outgoing> {
-        tokio::select! {
-            biased;
-            () = pause.cancelled() => None,
-            Some(data) = self.pong_rx.recv() => Some(Outgoing::Pong(data)),
-            message = self.client_rx.recv() => message.map(Outgoing::Message),
+    #[cfg_attr(verus_only, verus_spec(ensures
+        *final(inbox) is None || *final(inbox) == *old(inbox),
+        gone(old(self).server_tx) ==> gone(final(self).server_tx),
+        gone(final(self).server_tx)
+            || sent(final(self).server_tx) + waiting(*final(inbox)) == sent(old(self).server_tx) + waiting(*old(inbox)),
+        taken(final(self).client_rx) == taken(old(self).client_rx),
+        reported(final(self).receipts_tx) == reported(old(self).receipts_tx),
+    ))]
+    pub(super) fn deliver(&mut self, inbox: &mut Option<ServerMessage>) {
+        if let Some(message) = inbox.take()
+            && let Err(TrySendError::Full(message)) = self.server_tx.try_send(message)
+        {
+            *inbox = Some(message);
         }
     }
 
-    /// Like [`next`](Self::next), without waiting.
     #[cfg_attr(verus_only, verus_verify(external_body))]
-    #[cfg_attr(verus_only, verus_spec(out => ensures took(*final(self), *old(self), out)))]
-    pub(crate) fn try_next(&mut self, pause: &CancellationToken) -> Option<Outgoing> {
-        self.next(pause).now_or_never().flatten()
+    #[cfg_attr(verus_only, verus_spec(ensures
+        final(self).same(*old(self)),
+        reported(final(self).receipts_tx) == reported(old(self).receipts_tx).push(receipt),
+    ))]
+    pub(super) fn report(&mut self, receipt: u64) {
+        self.receipts_tx.send_replace(receipt);
+    }
+
+    /// A message that is there already, so a batch fills before it goes out.
+    #[cfg_attr(verus_only, verifier::external)]
+    fn ready(&mut self, wants: &Wants) -> Option<Signal> {
+        let message = wants.take.then(|| self.client_rx.try_recv().ok())?;
+        message.map(Signal::Message)
+    }
+
+    /// Waits for the manager or the deadline. Cancel safe.
+    #[cfg_attr(verus_only, verifier::external)]
+    async fn next(&mut self, wants: &Wants) -> Signal {
+        if let Some(until) = wants.until
+            && self.timer.deadline() != until
+        {
+            self.timer.as_mut().reset(until);
+        }
+        tokio::select! {
+            _ = self.server_tx.reserve(), if wants.room => Signal::Room,
+            message = self.client_rx.recv(), if wants.take => {
+                message.map_or(Signal::HungUp, Signal::Message)
+            }
+            () = self.timer.as_mut(), if wants.until.is_some() => Signal::Timeout,
+            else => std::future::pending().await,
+        }
     }
 }
 
-/// The GETs of a session. It has one of these, and [`get`](Self::get) borrows
-/// it, so the compiler allows one GET in flight.
-#[cfg_attr(verus_only, verus_verify)]
-pub(crate) struct Gets {
-    client: reqwest::Client,
-    url: Url,
+#[cfg(verus_only)]
+verus! {
+
+impl Ports {
+    pub(crate) open spec fn same(self, old: Self) -> bool {
+        &&& sent(self.server_tx) == sent(old.server_tx) && (gone(old.server_tx) ==> gone(self.server_tx))
+        &&& taken(self.client_rx) == taken(old.client_rx)
+    }
+
+    /// The signal is one that `wants` asked for, and only a message leaves the
+    /// queue.
+    pub(crate) open spec fn signalled(self, old: Self, wants: Wants, signal: Option<Signal>) -> bool {
+        &&& sent(self.server_tx) == sent(old.server_tx) && (gone(old.server_tx) ==> gone(self.server_tx))
+        &&& reported(self.receipts_tx) == reported(old.receipts_tx)
+        &&& taken(self.client_rx) == taken(old.client_rx) + match signal {
+            Some(Signal::Message(message)) => seq![message],
+            _ => seq![],
+        }
+        &&& match signal {
+            Some(Signal::Message(_) | Signal::HungUp) => wants.take,
+            Some(Signal::Timeout) => wants.until is Some,
+            _ => true,
+        }
+    }
 }
 
-/// The POSTs of a session, one in flight like [`Gets`].
-#[cfg_attr(verus_only, verus_verify)]
-pub(crate) struct Posts {
-    client: reqwest::Client,
-    url: Url,
-}
-
-#[cfg_attr(verus_only, verus_verify)]
-pub(crate) fn http(config: &Config, sid: Option<&str>) -> Result<(Gets, Posts), SessionError> {
-    let url = config.url(Transport::Polling, sid)?;
-    let (client, other) = (config.http.clone(), config.http.clone());
-    let gets = Gets {
-        client,
-        url: url.clone(),
-    };
-    Ok((gets, Posts { client: other, url }))
-}
+} // verus!
 
 async fn answer(request: reqwest::RequestBuilder) -> Result<Bytes, SessionError> {
     Ok(request.send().await?.error_for_status()?.bytes().await?)
 }
 
-#[cfg_attr(verus_only, verus_verify)]
-impl Gets {
-    #[cfg_attr(verus_only, verus_verify(external_body))]
-    #[cfg_attr(verus_only, verus_spec(out => ensures
-        out is Ok ==> got(*final(self)) == got(*old(self)).push(out->Ok_0),
-    ))]
-    pub(crate) async fn get(&mut self) -> Result<Bytes, SessionError> {
-        answer(self.client.get(self.url.clone())).await
-    }
+/// Opens a polling session.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+pub(crate) async fn get(config: &Config) -> Result<Bytes, SessionError> {
+    answer(config.http.get(config.url(Transport::Polling, None)?)).await
+}
+
+/// The requests of a polling session.
+pub(crate) struct Http {
+    client: reqwest::Client,
+    url: Url,
+    /// What is on its way.
+    requests: FuturesUnordered<BoxFuture<'static, Polled>>,
 }
 
 #[cfg_attr(verus_only, verus_verify)]
-impl Posts {
-    /// Returns whether the server took the body.
+pub(crate) enum Polled {
+    Got(Result<Bytes, SessionError>),
+    /// The manager has nothing more to send now.
+    Idle,
+    Posted(Result<Bytes, SessionError>),
+    Probed(Result<Socket, SessionError>),
+    Signal(Signal),
+}
+
+#[cfg_attr(verus_only, verus_verify)]
+impl Http {
     #[cfg_attr(verus_only, verus_verify(external_body))]
-    #[cfg_attr(verus_only, verus_spec(out => ensures
-        out == Ok::<_, SessionError>(true) ==> posted(*final(self)) == posted(*old(self)).push(Post::Body(body@)),
-    ))]
-    pub(crate) async fn post(&mut self, body: String) -> Result<bool, SessionError> {
-        let answer = answer(self.client.post(self.url.clone()).body(body)).await?;
-        // python-engineio sends uppercase OK.
-        Ok(answer.eq_ignore_ascii_case(b"ok"))
+    #[cfg_attr(verus_only, verus_spec(out => ensures out is Ok ==> {
+        let http = out->Ok_0;
+        !getting(http) && !posting(http) && got(http) == Seq::<Bytes>::empty() && posted(http) == Seq::<Seq<char>>::empty()
+    }))]
+    pub(super) fn new(config: &Config, sid: &str) -> Result<Self, SessionError> {
+        Ok(Self {
+            client: config.http.clone(),
+            url: config.url(Transport::Polling, Some(sid))?,
+            requests: FuturesUnordered::new(),
+        })
     }
 
-    /// The answer to a POST is the receipt of its packets.
     #[cfg_attr(verus_only, verus_verify(external_body))]
-    #[cfg_attr(verus_only, verus_spec(ensures posted(*final(self)) == posted(*old(self)).push(Post::Receipt(receipt))))]
-    pub(crate) fn report(&mut self, tx: &watch::Sender<u64>, receipt: u64) {
-        tx.send_replace(receipt);
+    #[cfg_attr(verus_only, verus_spec(
+        requires !getting(*old(self)),
+        ensures getting(*final(self)), posting(*final(self)) == posting(*old(self)),
+            got(*final(self)) == got(*old(self)), posted(*final(self)) == posted(*old(self)),
+    ))]
+    pub(super) fn get(&mut self) {
+        let answer = answer(self.client.get(self.url.clone()));
+        self.requests.push(answer.map(Polled::Got).boxed());
+    }
+
+    #[cfg_attr(verus_only, verus_verify(external_body))]
+    #[cfg_attr(verus_only, verus_spec(
+        requires !posting(*old(self)),
+        ensures posting(*final(self)), getting(*final(self)) == getting(*old(self)),
+            got(*final(self)) == got(*old(self)), posted(*final(self)) == posted(*old(self)).push(body@),
+    ))]
+    pub(super) fn post(&mut self, body: String) {
+        let answer = answer(self.client.post(self.url.clone()).body(body));
+        self.requests.push(answer.map(Polled::Posted).boxed());
+    }
+
+    /// Opens a WebSocket for this session on the side.
+    #[cfg_attr(verus_only, verus_verify(external_body))]
+    #[cfg_attr(verus_only, verus_spec(ensures
+        getting(*final(self)) == getting(*old(self)), posting(*final(self)) == posting(*old(self)),
+        got(*final(self)) == got(*old(self)), posted(*final(self)) == posted(*old(self)),
+    ))]
+    pub(super) fn probe(&mut self, config: Arc<Config>, sid: ByteString) {
+        let probe = async move { Polled::Probed(websocket::probe(&config, &sid).await) };
+        self.requests.push(probe.boxed());
+    }
+
+    /// Waits for the first of what is on its way and what `wants` says, in a
+    /// random order, because one that is always ready must not hold up the
+    /// others.
+    #[cfg_attr(verus_only, verus_verify(external_body))]
+    #[cfg_attr(verus_only, verus_spec(out => ensures
+        final(ports).signalled(*old(ports), *wants, match out { Polled::Signal(signal) => Some(signal), _ => None }),
+        posted(*final(self)) == posted(*old(self)),
+        got(*final(self)) == match out { Polled::Got(Ok(body)) => got(*old(self)).push(body), _ => got(*old(self)) },
+        getting(*final(self)) == (getting(*old(self)) && !(out is Got)), out is Got ==> getting(*old(self)),
+        posting(*final(self)) == (posting(*old(self)) && !(out is Posted)), out is Posted ==> posting(*old(self)),
+        out is Idle ==> wants.send,
+        out matches Polled::Probed(Ok(socket)) ==> flushed(socket),
+    ))]
+    pub(super) async fn next(&mut self, ports: &mut Ports, wants: &Wants) -> Polled {
+        if let Some(signal) = ports.ready(wants) {
+            return Polled::Signal(signal);
+        }
+        tokio::select! {
+            () = std::future::ready(()), if wants.send => Polled::Idle,
+            signal = ports.next(wants) => Polled::Signal(signal),
+            Some(polled) = self.requests.next() => polled,
+        }
     }
 }
 
-pub(crate) struct Sink(SplitSink<WebSocketStream, Frame>);
-
-pub(crate) struct Source(SplitStream<WebSocketStream>);
+/// An open WebSocket.
+pub(crate) struct Socket {
+    stream: Box<WebSocketStream>,
+    /// Whose turn it is to go first.
+    reads: bool,
+}
 
 #[cfg_attr(verus_only, verus_verify(external_body))]
-pub(crate) async fn open(connector: &Connector, url: Url) -> tungstenite::Result<(Sink, Source)> {
-    let (sink, source) = (connector.0)(url).await?.split();
-    Ok((Sink(sink), Source(source)))
+#[cfg_attr(verus_only, verus_spec(out => ensures out is Ok ==> flushed(out->Ok_0)))]
+pub(crate) async fn open(connector: &Connector, url: Url) -> tungstenite::Result<Socket> {
+    let stream = Box::new((connector.0)(url).await?);
+    Ok(Socket {
+        stream,
+        reads: false,
+    })
 }
 
 #[cfg_attr(verus_only, verus_verify)]
-impl Sink {
-    #[cfg_attr(verus_only, verus_verify(external_body))]
-    #[cfg_attr(verus_only, verus_spec(out => ensures out is Ok ==> fed(*final(self)) == fed(*old(self)).push(frame)))]
-    pub(crate) async fn feed(&mut self, frame: Frame) -> tungstenite::Result<()> {
-        self.0.feed(frame).await
-    }
-
-    #[cfg_attr(verus_only, verus_verify(external_body))]
-    #[cfg_attr(verus_only, verus_spec(ensures fed(*final(self)) == fed(*old(self))))]
-    pub(crate) async fn flush(&mut self) -> tungstenite::Result<()> {
-        self.0.flush().await
-    }
-
-    /// Flushes and sends or answers a close frame.
-    #[cfg_attr(verus_only, verus_verify(external_body))]
-    #[cfg_attr(verus_only, verus_spec(ensures fed(*final(self)) == fed(*old(self))))]
-    pub(crate) async fn close(&mut self) -> tungstenite::Result<()> {
-        self.0.close().await
-    }
-
-    /// Like [`close`](Self::close), if the socket takes it at once.
-    #[cfg_attr(verus_only, verus_verify(external_body))]
-    pub(crate) fn close_now(&mut self) {
-        let _ = self.0.close().now_or_never();
-    }
+pub(crate) enum Streamed {
+    Frame(Option<tungstenite::Result<Frame>>),
+    /// The socket takes another frame, or a flush is done.
+    Ready(tungstenite::Result<()>),
+    Signal(Signal),
 }
 
 #[cfg_attr(verus_only, verus_verify)]
-impl Source {
-    /// Cancel safe.
+impl Socket {
+    /// Waits like [`Http::next`]. Makes room for another frame if `wants` says
+    /// so, or else flushes if `flush` does.
+    #[cfg_attr(verus_only, verus_verify(external_body))]
+    #[cfg_attr(verus_only, verus_spec(out =>
+        // No frame stays behind while the session waits.
+        requires flushed(*old(self)) || flush,
+        ensures
+            final(ports).signalled(*old(ports), *wants, match out { Streamed::Signal(signal) => Some(signal), _ => None }),
+            fed(*final(self)) == fed(*old(self)),
+            match out {
+                Streamed::Frame(Some(Ok(frame))) => frames(*final(self)) == frames(*old(self)).push(frame),
+                _ => frames(*final(self)) == frames(*old(self)),
+            },
+            flushed(*old(self)) || !wants.send && (out matches Streamed::Ready(Ok(_))) ==> flushed(*final(self)),
+            // A full inbox pauses reads (A7).
+            out is Frame ==> !wants.room,
+            out is Ready ==> wants.send || flush,
+    ))]
+    pub(crate) async fn next(&mut self, ports: &mut Ports, wants: &Wants, flush: bool) -> Streamed {
+        if let Some(signal) = ports.ready(wants) {
+            return Streamed::Signal(signal);
+        }
+        tokio::select! {
+            streamed = self.advance(!wants.room, wants.send, flush) => streamed,
+            signal = ports.next(wants) => Streamed::Signal(signal),
+        }
+    }
+
+    /// The directions take turns to go first, because one that is always ready
+    /// would otherwise use up Tokio's budget for the task each time.
+    #[cfg_attr(verus_only, verifier::external)]
+    async fn advance(&mut self, read: bool, send: bool, flush: bool) -> Streamed {
+        self.reads = !self.reads;
+        poll_fn(|cx| {
+            for reads in [self.reads, !self.reads] {
+                let out = match reads {
+                    true if read => self.stream.poll_next_unpin(cx).map(Streamed::Frame),
+                    false if send => self.stream.poll_ready_unpin(cx).map(Streamed::Ready),
+                    false if flush => self.stream.poll_flush_unpin(cx).map(Streamed::Ready),
+                    _ => continue,
+                };
+                if out.is_ready() {
+                    return out;
+                }
+            }
+            Poll::Pending
+        })
+        .await
+    }
+
+    /// Whether the socket takes another frame at once.
+    #[cfg_attr(verus_only, verus_verify(external_body))]
+    #[cfg_attr(verus_only, verus_spec(ensures
+        fed(*final(self)) == fed(*old(self)), frames(*final(self)) == frames(*old(self)),
+        flushed(*old(self)) ==> flushed(*final(self)),
+    ))]
+    pub(crate) fn is_ready(&mut self) -> tungstenite::Result<bool> {
+        let ready = poll_fn(|cx| self.stream.poll_ready_unpin(cx)).now_or_never();
+        Ok(ready.transpose()?.is_some())
+    }
+
+    /// Hands over a frame. The socket keeps what it cannot send now.
     #[cfg_attr(verus_only, verus_verify(external_body))]
     #[cfg_attr(verus_only, verus_spec(out => ensures
-        match out {
-            Some(Ok(frame)) => frames(*final(self)) == frames(*old(self)).push(frame),
-            _ => frames(*final(self)) == frames(*old(self)),
-        },
+        out is Ok ==> fed(*final(self)) == fed(*old(self)).push(frame), frames(*final(self)) == frames(*old(self)),
     ))]
-    pub(crate) async fn next(&mut self) -> Option<tungstenite::Result<Frame>> {
-        self.0.next().await
+    pub(crate) fn feed(&mut self, frame: Frame) -> tungstenite::Result<()> {
+        self.stream.start_send_unpin(frame)
+    }
+
+    /// Sends what it has, and reads a frame.
+    #[cfg_attr(verus_only, verus_verify(external_body))]
+    #[cfg_attr(verus_only, verus_spec(out => ensures out matches Some(Ok(_)) ==> flushed(*final(self))))]
+    pub(crate) async fn ask(&mut self) -> Option<tungstenite::Result<Frame>> {
+        if let Err(error) = self.stream.flush().await {
+            return Some(Err(error));
+        }
+        self.stream.next().await
     }
 }
 
-/// Whether sending failed because the connection was closed.
-#[cfg_attr(verus_only, verus_verify(external_body))]
-pub(crate) fn is_closed(error: &tungstenite::Error) -> bool {
-    matches!(
-        error,
-        WsError::ConnectionClosed | WsError::AlreadyClosed | WsError::Protocol(SendAfterClosing)
-    )
+impl Drop for Socket {
+    /// Sends or answers a close frame, if the socket takes it at once.
+    fn drop(&mut self) {
+        let _ = SinkExt::close(&mut self.stream).now_or_never();
+    }
 }
 
 #[cfg_attr(verus_only, verus_spec(out => ensures ns_text(out) == utf8(frame)))]
@@ -285,7 +392,7 @@ pub(crate) fn text(frame: Utf8Bytes) -> ByteString {
 /// The ping that asks for a receipt. Peers answer control frames in order, and
 /// an Engine.IO ping only flows from the server.
 #[cfg_attr(verus_only, verus_verify(external_body))]
-#[cfg_attr(verus_only, verus_spec(out => ensures out == frame(Out::Receipt(receipt))))]
+#[cfg_attr(verus_only, verus_spec(out => ensures out == Frame::Ping(asking(receipt))))]
 pub(crate) fn ping(receipt: u64) -> Frame {
     Frame::Ping(receipt.to_be_bytes().to_vec().into())
 }

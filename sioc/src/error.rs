@@ -10,6 +10,7 @@ pub use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::oneshot;
 use tokio::time::error::Elapsed;
 use tokio_tungstenite::tungstenite;
+use tokio_tungstenite::tungstenite::error::ProtocolError;
 
 use crate::packet::ConnectError;
 
@@ -226,6 +227,11 @@ impl From<tungstenite::Error> for SessionError {
     fn from(error: tungstenite::Error) -> Self {
         Self::Failure(match error {
             tungstenite::Error::Http(answer) => TerminalError::HttpStatus(answer.status().as_u16()),
+            tungstenite::Error::ConnectionClosed
+            | tungstenite::Error::AlreadyClosed
+            | tungstenite::Error::Protocol(ProtocolError::SendAfterClosing) => {
+                TerminalError::PeerClosed
+            }
             tungstenite::Error::Protocol(_) | tungstenite::Error::Utf8(_) => {
                 TerminalError::Protocol
             }

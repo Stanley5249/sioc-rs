@@ -1,22 +1,24 @@
 //! The WebSocket transport, like engine.io-client's `WS`.
 
-use std::collections::VecDeque;
-
 use bytestring::ByteString;
-use futures_util::future::{BoxFuture, Either};
+use futures_util::future::BoxFuture;
 use tokio::net::TcpStream;
-use tokio::sync::watch;
 use tokio_tungstenite::MaybeTlsStream;
 use tokio_tungstenite::tungstenite::{self, Message as Frame, Utf8Bytes};
-use tokio_util::sync::CancellationToken;
 use url::Url;
 #[cfg(verus_only)]
-use {super::packet::all_sent, crate::spec::engine::*, vstd::prelude::*};
+use {crate::spec::engine::*, vstd::prelude::*};
 
-use super::io::{self, Outgoing, Queue, Sink, Source};
+use super::io::{self, Ports, Socket, Streamed};
 use super::packet::{Handshake, MAX_BATCH, Packet};
-use super::{Config, Reader, Transport, Writer};
-use crate::error::SessionError;
+use super::session::{Out, Session};
+use super::{Config, Transport};
+use crate::error::{SessionError, TerminalError};
+
+/// A batch goes out at the latest once it has as many bytes, or [`MAX_BATCH`]
+/// frames.
+#[cfg_attr(verus_only, verus_verify)]
+const FULL: usize = 64 * 1024;
 
 /// An open WebSocket connection.
 pub type WebSocketStream = tokio_tungstenite::WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -61,106 +63,154 @@ fn rustls() -> tungstenite::Result<tokio_tungstenite::Connector> {
     Ok(tokio_tungstenite::Connector::Rustls(config))
 }
 
-#[cfg(verus_only)]
-verus! {
-
-/// The manager got every packet and receipt read since `old`.
-spec fn all_handled(
-    source: Source,
-    old: Source,
-    reader: Reader,
-    before: Reader,
-    tx: watch::Sender<u64>,
-    had: watch::Sender<u64>,
-) -> bool {
-    exists|packets: Seq<Packet>, receipts: Seq<u64>| {
-        &&& #[trigger] told(source, old, packets, receipts)
-        &&& reader.handled(before, packets)
-        &&& reported(tx) == reported(had) + receipts
-    }
-}
-
-/// The server got all that the engine took since `before`, and then `last`.
-spec fn all_fed(sink: Sink, old: Sink, queue: Queue, before: Queue, last: Seq<Packet>) -> bool {
-    &&& extends(fed(sink), fed(old))
-    &&& extends(taken(queue), taken(before))
-    &&& since(fed(sink), fed(old)) == framed(wire(since(taken(queue), taken(before))) + outs(last))
-}
-
-/// What the message still has to send.
-spec fn due(next: Option<Outgoing>) -> Seq<Out> {
-    match next {
-        Some(outgoing) => outs(packets(outgoing)) + asked(receipt(outgoing)),
-        None => Seq::empty(),
-    }
-}
-
-} // verus!
-
 /// Opens a session over WebSocket from the start.
-#[cfg_attr(verus_only, verus_verify)]
-pub(super) async fn handshake(config: &Config) -> Result<(Sink, Source, Handshake), SessionError> {
+#[cfg_attr(verus_only, verus_spec(out => ensures out is Ok ==> flushed(out->Ok_0.0)))]
+pub(super) async fn handshake(config: &Config) -> Result<(Socket, Handshake), SessionError> {
     let url = config.url(Transport::WebSocket, None)?;
-    let (sink, mut source) = io::open(&config.connector, url).await?;
-    match recv(&mut source).await? {
-        Read::Packet(Packet::Open(handshake)) => Ok((sink, source, handshake)),
+    let mut socket = io::open(&config.connector, url).await?;
+    match first(&mut socket).await? {
+        Packet::Open(handshake) => Ok((socket, handshake)),
         _ => Err(SessionError::Protocol("expected an Open packet")),
     }
 }
 
 /// Opens a WebSocket for the polling session `sid` and checks that the server
 /// answers a ping probe on it.
-#[cfg_attr(verus_only, verus_verify)]
-pub(super) async fn probe(config: &Config, sid: &str) -> Result<(Sink, Source), SessionError> {
+#[cfg_attr(verus_only, verus_spec(out => ensures out is Ok ==> flushed(out->Ok_0)))]
+pub(super) async fn probe(config: &Config, sid: &str) -> Result<Socket, SessionError> {
     let url = config.url(Transport::WebSocket, Some(sid))?;
-    let (mut sink, mut source) = io::open(&config.connector, url).await?;
-    feed(&mut sink, Packet::Ping(ByteString::from_static("probe"))).await?;
-    sink.flush().await?;
-    match recv(&mut source).await? {
-        Read::Packet(Packet::Pong(data)) if data.as_str() == "probe" => Ok((sink, source)),
+    let mut socket = io::open(&config.connector, url).await?;
+    let ping = Packet::Ping(ByteString::from_static("probe"));
+    feed(&mut socket, Out::Packet(ping))?;
+    match first(&mut socket).await? {
+        Packet::Pong(data) if data.as_str() == "probe" => Ok(socket),
         _ => Err(SessionError::Protocol("expected a probe Pong")),
     }
 }
 
-/// Runs the session until either direction ends. After a polling upgrade,
-/// sends Upgrade first. When the manager hangs up, sends Close and a close
-/// frame, then reads until the server answers, like `ws`, because dropping a
-/// socket with unread frames resets it and loses what was just sent.
-/// [`Engine::close`] bounds that wait. Any other end sends or answers a close
-/// frame only if the socket takes it at once.
+/// The first packet of the server.
+#[cfg_attr(verus_only, verifier::exec_allows_no_decreases_clause, verus_spec(out => ensures
+    out is Ok ==> flushed(*final(socket)),
+))]
+async fn first(socket: &mut Socket) -> Result<Packet, SessionError> {
+    loop {
+        if let Read::Packet(packet) = read(socket.ask().await)? {
+            return Ok(packet);
+        }
+    }
+}
+
+/// Runs the session until the server ends it. When the manager hangs up, sends
+/// Close and a close frame, then reads until the server answers, like `ws`,
+/// because dropping a socket with unread frames resets it and loses what was
+/// just sent. [`Engine::close`] bounds that wait. Any other end sends or
+/// answers a close frame only if the socket takes it at once.
 ///
 /// [`Engine::close`]: super::Engine::close
-#[cfg_attr(verus_only, verifier::exec_allows_no_decreases_clause, verus_verify)]
+#[cfg_attr(verus_only, verifier::exec_allows_no_decreases_clause, verus_spec(requires
+    session.wf(), !session.closed(), linked(session, ports), flushed(socket),
+))]
 pub(super) async fn run(
-    mut sink: Sink,
-    mut source: Source,
-    upgraded: bool,
-    mut reader: Reader,
-    writer: Writer,
+    mut socket: Socket,
+    mut session: Session,
+    mut ports: Ports,
 ) -> Result<(), SessionError> {
-    let Writer {
-        mut queue,
-        mut receipts_tx,
-    } = writer;
-    if upgraded {
-        feed(&mut sink, Packet::Upgrade).await?;
-        io::before(reader.heartbeat.deadline, sink.flush()).await??;
+    // The frames since the last flush. Never waits to fill a batch.
+    let mut batch = 0_usize;
+    proof_decl! {
+        let ghost start = (fed(socket), session.log().out, frames(socket), session.log().read, reported(ports.receipts_tx));
+        let ghost mut said = Seq::<Out>::empty();
+        let ghost mut heard = Seq::<Frame>::empty();
+        let ghost mut packets = Seq::<Packet>::empty();
+        let ghost mut receipts = Seq::<u64>::empty();
     }
-    let read = read(&mut source, &mut reader, &mut receipts_tx);
-    let write = write(&mut sink, &mut queue);
-    let awaiting_answer = match io::race(Box::pin(read), Box::pin(write)).await {
-        Either::Left((out, _)) | Either::Right((out, _)) => out,
+    #[cfg_attr(verus_only, verus_spec(invariant
+        session.wf(),
+        linked(session, ports),
+        // The server gets what the session says.
+        session.log().out =~= start.1 + said,
+        fed(socket) =~= start.0 + framed(said),
+        batch == 0 ==> flushed(socket),
+        // The session and the manager get what the server says.
+        frames(socket) =~= start.2 + heard,
+        session.log().read =~= start.3 + packets,
+        reported(ports.receipts_tx) =~= start.4 + receipts,
+        tell(heard, packets, receipts),
+    ))]
+    loop {
+        session.deliver(&mut ports);
+        #[cfg_attr(verus_only, verus_spec(
+            invariant session.wf(),
+            linked(session, ports),
+            session.log().out =~= start.1 + said,
+            fed(socket) =~= start.0 + framed(said),
+            batch == 0 ==> flushed(socket),
+            frames(socket) =~= start.2 + heard,
+            session.log().read =~= start.3 + packets,
+            decreases session.left(),
+        ))]
+        while session.has_out() && socket.is_ready()? {
+            if let Some(out) = session.next() {
+                proof! {
+                    assert(said.push(out).drop_last() =~= said);
+                    said = said.push(out);
+                }
+                batch = batch.saturating_add(cost(&out));
+                feed(&mut socket, out)?;
+            }
+        }
+        let send = session.has_out();
+        let wants = session.wants(!send && batch < FULL && session.has_room(1), send);
+        proof! {
+            // Whatever there is to say wakes the loop, and so does the manager.
+            assert(session.says() ==> wants.send);
+            assert(session.is_open() ==> wants.send || wants.take || batch > 0);
+            assert(wants.until is Some || session.closed());
+        }
+        match socket.next(&mut ports, &wants, batch > 0).await {
+            Streamed::Signal(signal) => session.on_signal(signal)?,
+            Streamed::Ready(ready) => {
+                ready?;
+                if !send {
+                    batch = 0;
+                }
+            }
+            Streamed::Frame(frame) => match read(frame)? {
+                Read::Packet(packet) => session.on_packet(packet)?,
+                Read::Receipt(Some(receipt)) => ports.report(receipt),
+                Read::Receipt(None) => {}
+            },
+        }
+        proof! {
+            // At most one frame came, with at most one packet or receipt.
+            let all = (
+                frames(socket).skip(start.2.len() as int),
+                session.log().read.skip(start.3.len() as int),
+                reported(ports.receipts_tx).skip(start.4.len() as int),
+            );
+            assert(all.0.len() > heard.len() ==> all.0.drop_last() =~= heard);
+            assert(all.1.len() > packets.len() ==> all.1.drop_last() =~= packets);
+            assert(all.2.len() > receipts.len() ==> all.2.drop_last() =~= receipts);
+            assert(all.0.len() == heard.len() ==> all.0 =~= heard);
+            assert(all.1.len() == packets.len() ==> all.1 =~= packets);
+            assert(all.2.len() == receipts.len() ==> all.2 =~= receipts);
+            heard = all.0;
+            packets = all.1;
+            receipts = all.2;
+        }
+    }
+}
+
+/// How much of a batch it fills. A pong ends one, because the heartbeat never
+/// waits.
+#[cfg_attr(verus_only, verus_spec(cost => ensures cost > 0))]
+fn cost(out: &Out) -> usize {
+    let bytes = match out {
+        Out::Packet(Packet::Pong(_)) => FULL,
+        Out::Packet(packet) => packet.describe().1,
+        Out::Receipt(_) => 0,
     };
-    if let Ok(true) = awaiting_answer {
-        while !matches!(
-            source.next().await,
-            None | Some(Err(_) | Ok(Frame::Close(_)))
-        ) {}
-    } else {
-        sink.close_now();
-    }
-    awaiting_answer?;
-    Ok(())
+    bytes.saturating_add(FULL / MAX_BATCH)
 }
 
 /// What a frame from the server says.
@@ -168,266 +218,58 @@ pub(super) async fn run(
 enum Read {
     Packet(Packet),
     /// The server has processed every message up to the one with this receipt.
-    Receipt(u64),
-    /// A close frame, or the end of the stream.
-    End,
+    /// Without one, the frame only concerns WebSocket itself.
+    Receipt(Option<u64>),
 }
 
-/// Reads until a frame says something. Cancel safe.
-#[cfg_attr(verus_only, verifier::exec_allows_no_decreases_clause, verus_spec(out => ensures
-    forall|start: Source, packets: Seq<Packet>, receipts: Seq<u64>| #[trigger]
-        told(*old(source), start, packets, receipts) ==> match out {
-            Ok(Read::Packet(packet)) => told(*final(source), start, packets.push(packet), receipts),
-            Ok(Read::Receipt(receipt)) => told(*final(source), start, packets, receipts.push(receipt)),
-            Ok(Read::End) => told(*final(source), start, packets, receipts),
-            Err(_) => true,
-        },
-))]
-async fn recv(source: &mut Source) -> Result<Read, SessionError> {
-    #[cfg_attr(verus_only, verus_spec(
-        invariant_except_break
-            forall|start: Source, packets: Seq<Packet>, receipts: Seq<u64>| #[trigger]
-                told(*old(source), start, packets, receipts) ==> told(*source, start, packets, receipts),
-        ensures
-            forall|start: Source, packets: Seq<Packet>, receipts: Seq<u64>| #[trigger]
-                told(*old(source), start, packets, receipts) ==> told(*source, start, packets, receipts),
-    ))]
-    loop {
-        proof_decl! { let ghost before = *source; }
-        let Some(frame) = source.next().await else {
-            proof! { assert(frames(*source) == frames(before)); }
-            break;
-        };
-        let frame = frame?;
-        proof! { read_more(*source, before, frame); }
-        match frame {
-            Frame::Text(text) => {
-                let packet = Packet::decode(&io::text(text))?;
-                io::trace("received packet", &packet);
-                return Ok(Read::Packet(packet));
-            }
-            Frame::Binary(bytes) => {
-                let packet = Packet::Binary(bytes);
-                io::trace("received packet", &packet);
-                return Ok(Read::Packet(packet));
-            }
-            Frame::Close(_) => break,
-            Frame::Pong(data) => {
-                if let Some(receipt) = io::pong(data) {
-                    return Ok(Read::Receipt(receipt));
-                }
-            }
-            Frame::Ping(_) | Frame::Frame(_) => {}
-        }
-    }
-    Ok(Read::End)
+#[cfg_attr(verus_only, verus_spec(out => ensures match out {
+    Err(_) => true,
+    Ok(read) => frame is Some && frame->0 is Ok && match (frame->0->Ok_0, read) {
+        (Frame::Text(text), Read::Packet(packet)) => packet.is_read(utf8(text)),
+        (Frame::Binary(bytes), Read::Packet(packet)) => packet == Packet::Binary(bytes),
+        (Frame::Pong(data), Read::Receipt(receipt)) => receipt == receipt_of(data),
+        (Frame::Ping(_) | Frame::Frame(_), Read::Receipt(None)) => true,
+        _ => false,
+    },
+}))]
+fn read(frame: Option<tungstenite::Result<Frame>>) -> Result<Read, SessionError> {
+    let Some(frame) = frame else {
+        return Err(TerminalError::PeerClosed.into());
+    };
+    let packet = match frame? {
+        Frame::Text(text) => Packet::decode(&io::text(text))?,
+        Frame::Binary(bytes) => Packet::Binary(bytes),
+        Frame::Close(_) => return Err(TerminalError::PeerClosed.into()),
+        Frame::Pong(data) => return Ok(Read::Receipt(io::pong(data))),
+        Frame::Ping(_) | Frame::Frame(_) => return Ok(Read::Receipt(None)),
+    };
+    io::trace("received packet", &packet);
+    Ok(Read::Packet(packet))
 }
 
-/// Hands over every packet and receipt it reads until Close or the end of the
-/// stream.
-#[cfg_attr(verus_only, verifier::exec_allows_no_decreases_clause, verus_spec(out => ensures
-    out is Ok ==> !out->Ok_0 && all_handled(*final(source), *old(source), *final(reader), *old(reader), *final(tx), *old(tx)),
-))]
-async fn read(
-    source: &mut Source,
-    reader: &mut Reader,
-    tx: &mut watch::Sender<u64>,
-) -> Result<bool, SessionError> {
-    proof_decl! {
-        let ghost mut packets = Seq::<Packet>::empty();
-        let ghost mut receipts = Seq::<u64>::empty();
-    }
-    proof! {
-        reader.handled_none();
-        told_none(*source);
-        assert(reported(*tx) + receipts =~= reported(*tx));
-    }
-    #[cfg_attr(verus_only, verus_spec(
-        invariant
-            told(*source, *old(source), packets, receipts),
-            reader.handled(*old(reader), packets),
-            reported(*tx) == reported(*old(tx)) + receipts,
-        ensures
-            all_handled(*source, *old(source), *reader, *old(reader), *tx, *old(tx)),
-    ))]
-    loop {
-        match io::before(reader.heartbeat.deadline, recv(source)).await?? {
-            Read::Packet(packet) => {
-                proof_decl! { let ghost before = *reader; }
-                let open = reader.on_packet(packet).await?;
-                proof! {
-                    reader.handled_more(before, *old(reader), packets, packet);
-                    packets = packets.push(packet);
-                }
-                if !open {
-                    break;
-                }
-            }
-            Read::Receipt(receipt) => {
-                io::report(tx, receipt);
-                proof! {
-                    receipts = receipts.push(receipt);
-                    assert(reported(*tx) =~= reported(*old(tx)) + receipts);
-                }
-            }
-            Read::End => break,
-        }
-    }
-    Ok(false)
-}
-
-/// Returns `false` once the connection is closed, which ends the session like
-/// the end of the stream.
-#[cfg_attr(verus_only, verus_spec(out => ensures out == Ok::<_, SessionError>(true) ==> result is Ok))]
-pub(super) fn opened(result: tungstenite::Result<()>) -> Result<bool, SessionError> {
-    match result {
-        Ok(()) => Ok(true),
-        Err(error) if io::is_closed(&error) => Ok(false),
-        Err(error) => Err(error.into()),
-    }
-}
-
+/// Sends a packet or asks for a receipt. A close frame follows Close.
 #[cfg_attr(verus_only, verus_spec(out =>
-    requires packet.is_sent(),
-    ensures out == Ok::<_, SessionError>(true) ==> fed(*final(sink)) == fed(*old(sink)).push(frame(Out::Packet(packet))),
+    requires is_said(what),
+    ensures out is Ok ==> fed(*final(socket)) == fed(*old(socket)) + frame(what),
+        frames(*final(socket)) == frames(*old(socket)),
 ))]
-async fn feed(sink: &mut Sink, packet: Packet) -> Result<bool, SessionError> {
-    io::trace("sent packet", &packet);
-    let frame = match packet {
-        Packet::Binary(bytes) => Frame::Binary(bytes),
-        packet => {
+fn feed(socket: &mut Socket, what: Out) -> Result<(), SessionError> {
+    if let Out::Packet(packet) = &what {
+        io::trace("sent packet", packet);
+    }
+    let last = matches!(what, Out::Packet(Packet::Close));
+    let frame = match what {
+        Out::Receipt(receipt) => io::ping(receipt),
+        Out::Packet(Packet::Binary(bytes)) => Frame::Binary(bytes),
+        Out::Packet(packet) => {
             let mut text = String::new();
             packet.write(&mut text);
             Frame::Text(Utf8Bytes::from(text))
         }
     };
-    opened(sink.feed(frame).await)
-}
-
-/// Sends all that it takes, and Close once the manager hangs up. Returns
-/// whether the server still owes an answer to the close frame.
-#[cfg_attr(verus_only, verifier::exec_allows_no_decreases_clause, verus_spec(out => ensures
-    out == Ok::<_, SessionError>(true) ==> all_fed(*final(sink), *old(sink), *final(queue), *old(queue), seq![Packet::Close]),
-))]
-async fn write(sink: &mut Sink, queue: &mut Queue) -> Result<bool, SessionError> {
-    let never = CancellationToken::new();
-    let mut packets = VecDeque::new();
-    proof_decl! {
-        let ghost start = (fed(*sink), taken(*queue));
-        let ghost mut had = start.1;
-        let ghost mut out = Seq::<Out>::empty();
+    socket.feed(frame)?;
+    if last {
+        socket.feed(Frame::Close(None))?;
     }
-    proof! {
-        assert(start.0.take(start.0.len() as int) =~= start.0);
-        assert(start.1.take(start.1.len() as int) =~= start.1);
-        assert(since(start.0, start.0) =~= framed(out));
-        assert(since(start.1, start.1) =~= seq![]);
-    }
-    #[cfg_attr(verus_only, verus_spec(
-        invariant
-            start == (fed(*old(sink)), taken(*old(queue))),
-            had == taken(*queue),
-            packets@.len() == 0,
-            extends(fed(*sink), start.0),
-            extends(taken(*queue), start.1),
-            since(fed(*sink), start.0) == framed(out),
-            out == wire(since(taken(*queue), start.1)),
-        ensures
-            extends(fed(*sink), start.0),
-            extends(taken(*queue), start.1),
-            since(fed(*sink), start.0) == framed(out),
-            out == wire(since(taken(*queue), start.1)),
-    ))]
-    while let Some(outgoing) = queue.next(&never).await {
-        // Never wait to fill a batch. Flush after a pong or a large message,
-        // keeping each header and its attachments together.
-        let (mut next, mut bytes, mut count) = (Some(outgoing), 0_usize, 0);
-        proof! {
-            pushed(had, start.1, outgoing);
-            wire_grows(since(had, start.1), outgoing);
-            assert(out + due(Some(outgoing)) =~= wire(since(taken(*queue), start.1)));
-        }
-        #[cfg_attr(verus_only, verus_spec(
-            invariant
-                packets@.len() == 0,
-                next is Some ==> count < MAX_BATCH,
-                extends(fed(*sink), start.0),
-                extends(taken(*queue), start.1),
-                since(fed(*sink), start.0) == framed(out),
-                out + due(next) == wire(since(taken(*queue), start.1)),
-            ensures
-                next is None,
-            decreases MAX_BATCH - count,
-        ))]
-        while let Some(outgoing) = next {
-            let pong = matches!(outgoing, Outgoing::Pong(_));
-            let receipt = outgoing.append_to(&mut packets);
-            proof_decl! { let ghost mut left = packets@; }
-            #[cfg_attr(verus_only, verus_spec(
-                invariant
-                    left == packets@,
-                    all_sent(left),
-                    extends(fed(*sink), start.0),
-                    since(fed(*sink), start.0) == framed(out),
-                    out + outs(left) + asked(receipt) == wire(since(taken(*queue), start.1)),
-                ensures
-                    packets@.len() == 0,
-                decreases packets@.len(),
-            ))]
-            while let Some(packet) = packets.pop_front() {
-                bytes = bytes.saturating_add(packet.describe().1);
-                proof! {
-                    let next = Out::Packet(packet);
-                    pushed(fed(*sink), start.0, frame(next));
-                    assert(framed(out.push(next)) =~= framed(out).push(frame(next)));
-                    assert(out + outs(left) =~= out.push(next) + outs(packets@));
-                    out = out.push(next);
-                    left = packets@;
-                }
-                if !feed(sink, packet).await? {
-                    return Ok(false);
-                }
-            }
-            if let Some(receipt) = receipt {
-                proof! {
-                    let next = Out::Receipt(receipt);
-                    pushed(fed(*sink), start.0, frame(next));
-                    assert(framed(out.push(next)) =~= framed(out).push(frame(next)));
-                    assert(out + outs(left) + asked(Some(receipt)) =~= out.push(next));
-                    out = out.push(next);
-                }
-                if !opened(sink.feed(io::ping(receipt)).await)? {
-                    return Ok(false);
-                }
-            }
-            proof! { assert(out =~= wire(since(taken(*queue), start.1))); }
-            count += 1;
-            proof_decl! { let ghost before = taken(*queue); }
-            next = match pong || bytes >= 64 * 1024 || count == MAX_BATCH {
-                true => None,
-                false => queue.try_next(&never),
-            };
-            proof! {
-                if next is Some {
-                    let outgoing = next->0;
-                    pushed(before, start.1, outgoing);
-                    wire_grows(since(before, start.1), outgoing);
-                }
-                assert(out + due(next) =~= wire(since(taken(*queue), start.1)));
-            }
-        }
-        proof! {
-            had = taken(*queue);
-            assert(out + due(None) =~= out);
-        }
-        if !opened(sink.flush().await)? {
-            return Ok(false);
-        }
-    }
-    proof! {
-        let last = Out::Packet(Packet::Close);
-        pushed(fed(*sink), start.0, frame(last));
-        assert(framed(out + outs(seq![Packet::Close])) =~= framed(out).push(frame(last)));
-    }
-    Ok(feed(sink, Packet::Close).await? && opened(sink.close().await)?)
+    Ok(())
 }

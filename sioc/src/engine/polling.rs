@@ -5,464 +5,247 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use bytestring::ByteString;
-use futures_util::future::Either;
-use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
 #[cfg(verus_only)]
-use {
-    super::packet::{all_sent, batch},
-    crate::spec::engine::*,
-    vstd::future::*,
-    vstd::prelude::*,
-};
+use {super::packet::batch, crate::spec::engine::*, vstd::prelude::*};
 
-use super::io::{self, Gets, Outgoing, Posts};
-use super::packet::{Handshake, MAX_BATCH, Packet, encode_payload, unpack};
-use super::{Config, Reader, Writer, websocket};
+use super::io::{self, Http, Polled, Ports, Socket};
+use super::packet::{Handshake, MAX_BATCH, Packet, unpack};
+#[cfg(verus_only)]
+use super::session::Out;
+use super::session::{Session, Wants};
+use super::{Config, websocket};
 use crate::error::SessionError;
-
-#[cfg(verus_only)]
-verus! {
-
-/// Some body held Open and then exactly `rest`.
-pub(super) open spec fn opens(handshake: Handshake, rest: Seq<Packet>) -> bool {
-    exists|body: bytes::Bytes| #[trigger] holds(body, seq![Packet::Open(handshake)] + rest)
-}
-
-} // verus!
 
 /// Sends the first GET. The server may batch packets after Open, which the
 /// session delivers first.
-#[cfg_attr(verus_only, verus_spec(out => ensures
-    out is Ok ==> opens((out->Ok_0).2, (out->Ok_0).3@),
-))]
+#[cfg_attr(verus_only, verus_verify)]
 pub(super) async fn handshake(
     config: &Config,
-) -> Result<(Gets, Posts, Handshake, VecDeque<Packet>), SessionError> {
-    let (mut gets, _) = io::http(config, None)?;
-    let body = gets.get().await?;
-    let mut packets = unpack(body)?;
-    proof_decl! { let ghost all = packets@; }
+) -> Result<(Handshake, VecDeque<Packet>), SessionError> {
+    let mut packets = unpack(io::get(config).await?)?;
     let Some(Packet::Open(handshake)) = packets.pop_front() else {
         return Err(SessionError::Protocol("expected an Open packet"));
     };
-    proof! {
-        assert(all =~= seq![Packet::Open(handshake)] + packets@);
-        assert(holds(body, seq![Packet::Open(handshake)] + packets@));
-        assert(opens(handshake, packets@));
-    }
-    let (gets, posts) = io::http(config, Some(&handshake.sid))?;
-    Ok((gets, posts, handshake, packets))
+    Ok((handshake, packets))
 }
 
 /// Polls until the session ends. When the server offers WebSocket, probes it
-/// meanwhile, like `Socket._probe`, and once the probe answers, lets each loop
-/// finish its request in flight and moves the session over.
-#[cfg_attr(verus_only, verus_verify)]
+/// meanwhile, like `Socket._probe`, and moves the session over once the probe
+/// answers and no request is left. A failed probe keeps polling.
+#[cfg_attr(verus_only, verifier::exec_allows_no_decreases_clause, verus_spec(requires
+    !getting(http), !posting(http), got(http) =~= seq![], posted(http) =~= seq![],
+    sent(ports.server_tx) =~= seq![], taken(ports.client_rx) =~= seq![],
+))]
 pub(super) async fn run(
     config: Arc<Config>,
-    mut gets: Gets,
-    mut posts: Posts,
+    mut http: Http,
     handshake: Handshake,
-    rest: VecDeque<Packet>,
-    mut reader: Reader,
-    mut writer: Writer,
+    unread: VecDeque<Packet>,
+    mut ports: Ports,
 ) -> Result<(), SessionError> {
-    proof_decl! { let ghost start = (gets, posts, rest@, reader, writer); }
-    let pause = CancellationToken::new();
-    let limit = handshake.max_payload.unwrap_or(u64::MAX);
-    let polls = poll(
-        &mut gets,
-        &mut posts,
-        limit,
-        rest,
-        &mut reader,
-        &mut writer,
-        &pause,
-    );
-    if !handshake.offers_websocket() {
-        polls.await?;
-        return Ok(());
-    }
-    let probe = websocket::probe(&config, &handshake.sid);
-    let Some((sink, source)) = upgrade(polls, probe, &pause).await? else {
-        return Ok(());
+    proof_decl! { let ghost first = unread@; }
+    let mut polling = Polling {
+        session: Session::new(&handshake),
+        unread,
+        max_payload: handshake.max_payload.unwrap_or(u64::MAX),
+        getting: false,
+        posting: false,
+        socket: None,
     };
-    io::upgraded();
-    // The WebSocket takes over with nothing left behind on either side.
-    proof! {
-        assert(all_read(gets, start.0, start.2, reader, start.3));
-        assert(all_posted(posts, start.1, writer, start.4, seq![]));
-    }
-    websocket::run(sink, source, true, reader, writer).await
-}
-
-#[cfg(verus_only)]
-verus! {
-
-/// The manager got every packet of `first` and of the bodies since `old`.
-spec fn all_read(gets: Gets, old: Gets, first: Seq<Packet>, reader: Reader, before: Reader) -> bool {
-    exists|seen: Seq<Packet>|
-        {
-            &&& #[trigger] arrive(seen, first, since(got(gets), got(old)))
-            &&& reader.handled(before, seen)
-        }
-}
-
-/// The server got all that the engine took since `old`, and then `last`.
-spec fn all_posted(posts: Posts, old: Posts, writer: Writer, before: Writer, last: Seq<Packet>) -> bool {
-    &&& extends(taken(writer.queue), taken(before.queue))
-    &&& carry(since(posted(posts), posted(old)), wire(since(taken(writer.queue), taken(before.queue))) + outs(last))
-}
-
-} // verus!
-
-#[cfg(verus_only)]
-verus! {
-
-/// Taking one more message puts it behind what is still to post.
-proof fn owed(sent: Seq<Out>, before: Seq<Packet>, had: Seq<Outgoing>, start: Seq<Outgoing>, next: Outgoing, after: Seq<Packet>)
-    requires
-        extends(had, start),
-        sent + outs(before) == wire(since(had, start)),
-        after == before + packets(next),
-    ensures
-        extends(had.push(next), start),
-        sent + outs(after) + asked(receipt(next)) == wire(since(had.push(next), start)),
-        all_sent(packets(next)),
-        packets(next).len() > 0,
-{
-    pushed(had, start, next);
-    wire_grows(since(had, start), next);
-    assert(outs(after) =~= outs(before) + outs(packets(next)));
-    assert(sent + outs(after) =~= sent + outs(before) + outs(packets(next)));
-}
-
-} // verus!
-
-/// Runs the GET and POST loops until both pause or either ends the session.
-#[cfg_attr(verus_only, verus_spec(out => ensures
-    out == Ok::<_, SessionError>(Flow::Paused) ==> {
-        &&& all_read(*final(gets), *old(gets), rest@, *final(reader), *old(reader))
-        &&& all_posted(*final(posts), *old(posts), *final(writer), *old(writer), seq![])
-    },
-))]
-async fn poll(
-    gets: &mut Gets,
-    posts: &mut Posts,
-    max_payload: u64,
-    rest: VecDeque<Packet>,
-    reader: &mut Reader,
-    writer: &mut Writer,
-    pause: &CancellationToken,
-) -> Result<Flow, SessionError> {
-    let reader_paused = CancellationToken::new();
-    let read = read(gets, rest, reader, pause);
-    let write = write(posts, max_payload, writer, &reader_paused);
-    both(read, write, &reader_paused).await
-}
-
-/// Why a loop stopped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(verus_only, verus_verify)]
-enum Flow {
-    /// An upgrade paused it between requests.
-    Paused,
-    /// The session ended.
-    Ended,
-}
-
-/// Runs both loops until both pause, or either ends the session. The writer
-/// pauses last, because the reader first hands over the packets it has, and a
-/// full channel must not hold up writes, pongs or Close.
-#[cfg_attr(verus_only, verus_spec(out =>
-    requires read.obeys_future_laws(), write.obeys_future_laws(),
-    ensures out == Ok::<_, SessionError>(Flow::Paused) ==> {
-        &&& read.awaited() && read@ is Ok && read@->Ok_0 is Some
-        &&& write.awaited() && write@ == out
-    },
-))]
-async fn both<R, W>(
-    read: R,
-    write: W,
-    reader_paused: &CancellationToken,
-) -> Result<Flow, SessionError>
-where
-    R: Future<Output = Result<Option<Instant>, SessionError>>,
-    W: Future<Output = Result<Flow, SessionError>>,
-{
-    proof! { broadcast use boxed_future; }
-    let (deadline, write) = match io::race(Box::pin(read), Box::pin(write)).await {
-        Either::Left((deadline, write)) => (deadline?, write),
-        Either::Right((flow, _)) => {
-            flow?;
-            return Ok(Flow::Ended);
-        }
-    };
-    let Some(deadline) = deadline else {
-        return Ok(Flow::Ended);
-    };
-    reader_paused.cancel();
-    // No more GETs will enforce the deadline while the last POST drains.
-    io::before(deadline, write).await?
-}
-
-/// Polls while the probe runs. Once the probe answers, pauses the loops and
-/// returns its result. A failed probe keeps polling.
-#[cfg_attr(verus_only, verus_spec(out =>
-    requires polls.obeys_future_laws(), probe.obeys_future_laws(),
-    ensures out is Ok && out->Ok_0 is Some ==> {
-        &&& polls.awaited() && polls@ == Ok::<_, SessionError>(Flow::Paused)
-        &&& probe.awaited() && probe@ == Ok::<_, SessionError>(out->Ok_0->0)
-    },
-))]
-async fn upgrade<T, L, P>(
-    polls: L,
-    probe: P,
-    pause: &CancellationToken,
-) -> Result<Option<T>, SessionError>
-where
-    L: Future<Output = Result<Flow, SessionError>>,
-    P: Future<Output = Result<T, SessionError>>,
-{
-    proof! { broadcast use boxed_future; }
-    let (probed, polls) = match io::race(Box::pin(polls), Box::pin(probe)).await {
-        Either::Left((flow, _)) => {
-            flow?;
-            return Ok(None);
-        }
-        Either::Right(out) => out,
-    };
-    match &probed {
-        Ok(_) => pause.cancel(),
-        Err(error) => io::warn("failed to upgrade, continuing to poll", error),
-    }
-    match (polls.await?, probed) {
-        (Flow::Paused, Ok(out)) => Ok(Some(out)),
-        _ => Ok(None),
-    }
-}
-
-#[cfg_attr(verus_only, verus_spec(out => ensures
-    out is Ok ==> posted(*final(posts)) == posted(*old(posts)).push(Post::Body(body@)),
-))]
-async fn post(posts: &mut Posts, body: String) -> Result<(), SessionError> {
-    if posts.post(body).await? {
-        Ok(())
-    } else {
-        Err(SessionError::Protocol("unexpected polling response"))
-    }
-}
-
-/// Hands over every packet it reads. Pauses only between requests, because the
-/// server answers the GET in flight once the probe succeeds, and that answer
-/// may carry packets. Returns the ping deadline then, or `None` at Close.
-#[cfg_attr(verus_only, verifier::exec_allows_no_decreases_clause, verus_spec(out => ensures
-    match out {
-        Ok(Some(_)) => all_read(*final(gets), *old(gets), rest@, *final(reader), *old(reader)),
-        _ => true,
-    },
-))]
-async fn read(
-    gets: &mut Gets,
-    rest: VecDeque<Packet>,
-    reader: &mut Reader,
-    pause: &CancellationToken,
-) -> Result<Option<Instant>, SessionError> {
-    let mut packets = rest;
-    proof_decl! {
-        let ghost first = packets@;
-        let ghost mut seen = Seq::<Packet>::empty();
-        let ghost mut left = first;
-    }
-    proof! {
-        assert(seen + packets@ =~= first);
-        assert(since(got(*gets), got(*old(gets))) =~= seq![]);
-        assert(got(*gets).take(got(*gets).len() as int) =~= got(*gets));
-        reader.handled_none();
+    if handshake.offers_websocket() {
+        http.probe(config, handshake.sid);
     }
     #[cfg_attr(verus_only, verus_spec(invariant
-        extends(got(*gets), got(*old(gets))),
-        arrive(seen + packets@, first, since(got(*gets), got(*old(gets)))),
-        reader.handled(*old(reader), seen),
-        left == packets@,
-        first == rest@,
+        polling.wf(),
+        linked(polling.session, ports),
+        polling.socket is Some ==> flushed(polling.socket->0),
+        polling.getting == getting(http),
+        polling.posting == posting(http),
+        // The session gets what the server says.
+        arrive(polling.session.log().read + polling.unread@, first, got(http)),
+        // The server gets what the session says.
+        carry(posted(http), polling.session.log().out),
     ))]
     loop {
-        #[cfg_attr(verus_only, verus_spec(invariant
-            extends(got(*gets), got(*old(gets))),
-            arrive(seen + packets@, first, since(got(*gets), got(*old(gets)))),
-            reader.handled(*old(reader), seen),
-            left == packets@,
-        ensures
-            packets@.len() == 0,
-        decreases packets@.len(),
-        ))]
-        while let Some(packet) = packets.pop_front() {
-            proof_decl! { let ghost before = *reader; }
+        polling.session.deliver(&mut ports);
+        if polling.session.is_read() {
+            proof_decl! { let ghost all = polling.session.log().read + polling.unread@; }
+            if let Some(packet) = polling.unread.pop_front() {
+                polling.session.on_packet(packet)?;
+                proof! { assert(polling.session.log().read + polling.unread@ =~= all); }
+                continue;
+            }
+        }
+        if let Some(socket) = polling.done() {
+            io::upgraded();
             proof! {
-                assert(seen.push(packet) + packets@ =~= seen + left);
-                left = packets@;
+                // The WebSocket takes over with nothing left behind.
+                assert(!getting(http) && !posting(http));
+                assert(polling.session.log().read + polling.unread@ =~= polling.session.log().read);
+                assert(gone(ports.server_tx) || sent(ports.server_tx) =~= given(polling.session.log().read));
             }
-            if !reader.on_packet(packet).await? {
-                return Ok(None);
-            }
-            proof! {
-                reader.handled_more(before, *old(reader), seen, packet);
-                seen = seen.push(packet);
-            }
+            polling.session.upgrade();
+            return websocket::run(socket, polling.session, ports).await;
+        }
+        if polling.is_read() && polling.socket.is_none() {
+            polling.getting = true;
+            http.get();
         }
         proof! {
-            assert(seen + packets@ =~= seen);
-            assert(arrive(seen, first, since(got(*gets), got(*old(gets)))));
+            // Packets wait only for the manager, and the server is heard unless
+            // they do or an upgrade waits.
+            assert(polling.unread@.len() > 0 ==> polling.session.waits() is Some);
+            assert(getting(http) || polling.session.waits() is Some || polling.socket is Some);
         }
-        proof_decl! { let ghost asked = got(*gets); }
-        if pause.is_cancelled() {
-            return Ok(Some(reader.heartbeat.deadline));
+        proof_decl! {
+            let ghost bodies = got(http);
+            let ghost waiting = polling.unread@;
         }
-        let body = io::before(reader.heartbeat.deadline, gets.get()).await??;
-        packets = unpack(body)?;
-        proof! {
-            pushed(asked, got(*old(gets)), body);
-            arrive_body(seen, first, since(asked, got(*old(gets))), body, packets@);
-            left = packets@;
-        }
-    }
-}
-
-/// Batches packets into POSTs, and posts Close once the manager hangs up.
-/// Pauses only once every packet it took is posted. The answer to a POST is
-/// the receipt of its packets, so a message that asks for one is posted last.
-#[cfg_attr(verus_only, verifier::exec_allows_no_decreases_clause, verus_spec(out => ensures
-    out is Ok ==> all_posted(*final(posts), *old(posts), *final(writer), *old(writer), match out->Ok_0 {
-        Flow::Paused => seq![],
-        Flow::Ended => seq![Packet::Close],
-    }),
-))]
-async fn write(
-    posts: &mut Posts,
-    max_payload: u64,
-    writer: &mut Writer,
-    pause: &CancellationToken,
-) -> Result<Flow, SessionError> {
-    let mut packets = VecDeque::new();
-    proof_decl! {
-        let ghost mut sent = Seq::<Out>::empty();
-        let ghost mut had = taken(writer.queue);
-    }
-    proof! {
-        assert(had.take(had.len() as int) =~= had);
-        assert(since(had, had) =~= seq![]);
-        assert(posted(*posts).take(posted(*posts).len() as int) =~= posted(*posts));
-        assert(since(posted(*posts), posted(*posts)) =~= seq![]);
-    }
-    #[cfg_attr(verus_only, verus_spec(invariant
-        packets@.len() == 0,
-        taken(writer.queue) == had,
-        extends(had, taken(old(writer).queue)),
-        extends(posted(*posts), posted(*old(posts))),
-        carry(since(posted(*posts), posted(*old(posts))), sent),
-        sent == wire(since(had, taken(old(writer).queue))),
-    ))]
-    loop {
-        let Some(outgoing) = writer.queue.next(pause).await else {
-            if pause.is_cancelled() {
-                proof! { assert(sent + outs(seq![]) =~= sent); }
-                return Ok(Flow::Paused);
-            }
-            packets.push_back(Packet::Close);
-            let body = encode_payload(&mut packets, max_payload);
-            proof! {
-                assert(batch(seq![Packet::Close]) == body@);
-                carry_body(posted(*posts), posted(*old(posts)), sent, seq![Packet::Close]);
-            }
-            post(posts, body).await?;
-            return Ok(Flow::Ended);
-        };
-        let mut receipt = outgoing.append_to(&mut packets);
-        proof! {
-            owed(sent, seq![], had, taken(old(writer).queue), outgoing, packets@);
-            had = had.push(outgoing);
-        }
-        #[cfg_attr(verus_only, verus_spec(invariant
-            all_sent(packets@),
-            taken(writer.queue) == had,
-            extends(had, taken(old(writer).queue)),
-            extends(posted(*posts), posted(*old(posts))),
-            carry(since(posted(*posts), posted(*old(posts))), sent),
-            sent + outs(packets@) + asked(receipt) == wire(since(had, taken(old(writer).queue))),
-        ensures
-            packets@.len() == 0,
-        ))]
-        while !packets.is_empty() {
-            #[cfg_attr(verus_only, verus_spec(invariant
-                all_sent(packets@),
-                packets@.len() > 0,
-                taken(writer.queue) == had,
-                extends(had, taken(old(writer).queue)),
-                sent + outs(packets@) + asked(receipt) == wire(since(had, taken(old(writer).queue))),
-            decreases if packets@.len() < MAX_BATCH { MAX_BATCH - packets@.len() } else { 0 },
-            ))]
-            while packets.len() < MAX_BATCH && receipt.is_none() {
-                let Some(outgoing) = writer.queue.try_next(pause) else {
-                    break;
-                };
-                proof_decl! { let ghost before = packets@; }
-                receipt = outgoing.append_to(&mut packets);
+        match http.next(&mut ports, &polling.wants()).await {
+            Polled::Signal(signal) => polling.session.on_signal(signal)?,
+            Polled::Got(body) => {
+                let body = body?;
+                polling.getting = false;
+                polling.unread = unpack(body)?;
                 proof! {
-                    owed(sent, before, had, taken(old(writer).queue), outgoing, packets@);
-                    had = had.push(outgoing);
+                    let read = polling.session.log().read;
+                    assert(read + waiting =~= read);
+                    arrive_body(read, first, bodies, body, polling.unread@);
                 }
             }
-            proof_decl! { let ghost before = packets@; }
-            let body = encode_payload(&mut packets, max_payload);
-            proof! {
-                let now = before.take(before.len() - packets@.len());
-                carry_body(posted(*posts), posted(*old(posts)), sent, now);
-                assert(sent + outs(now) + outs(packets@) =~= sent + outs(before));
-                sent = sent + outs(now);
+            Polled::Idle => {
+                proof_decl! { let ghost before = (posted(http), polling.session.log().out); }
+                let body = polling.session.body(polling.max_payload);
+                proof! {
+                    let packets = choose|packets: Seq<Packet>| #![trigger outs(packets)] {
+                        &&& packets.len() > 0 && body@ == batch(packets)
+                        &&& polling.session.log().out == before.1 + outs(packets)
+                    };
+                    carry_body(before.0, before.1, packets);
+                }
+                polling.posting = true;
+                http.post(body);
             }
-            post(posts, body).await?;
-        }
-        if let Some(receipt) = receipt {
-            proof! {
-                carry_receipt(posted(*posts), posted(*old(posts)), sent, receipt);
-                assert(sent + outs(packets@) =~= sent);
-                sent = sent + asked(Some(receipt));
+            Polled::Posted(answer) => {
+                // python-engineio sends uppercase OK.
+                let answer = ByteString::try_from(answer?).unwrap_or_default();
+                if answer.as_str() != "ok" && answer.as_str() != "OK" {
+                    return Err(SessionError::Protocol("unexpected polling response"));
+                }
+                polling.posting = false;
+                proof_decl! { let ghost before = polling.session.log().out; }
+                let receipt = polling.session.posted();
+                proof! {
+                    assert(before + seq![] =~= before);
+                    if receipt is Some {
+                        assert((before + asked(receipt)).drop_last() =~= before);
+                    }
+                }
+                if let Some(receipt) = receipt {
+                    ports.report(receipt);
+                }
+                if polling.session.is_closed() {
+                    return Ok(());
+                }
             }
-            posts.report(&writer.receipts_tx, receipt);
+            Polled::Probed(Ok(socket)) => polling.socket = Some(socket),
+            Polled::Probed(Err(error)) => {
+                io::warn("failed to upgrade, continuing to poll", &error);
+            }
         }
     }
 }
 
+/// The decisions of polling, which has one GET and one POST in flight (P6).
 #[cfg_attr(verus_only, verus_verify)]
-impl Outgoing {
-    /// Adds a packet and the attachments that follow it, and returns the
-    /// receipt that the message asks for.
+struct Polling {
+    session: Session,
+    /// The rest of the body of a GET.
+    unread: VecDeque<Packet>,
+    max_payload: u64,
+    getting: bool,
+    posting: bool,
+    /// Set once the probe answered. No GET follows the one in flight, whose
+    /// answer may carry packets. Once they are handed over, no message
+    /// is taken from the manager either.
+    socket: Option<Socket>,
+}
+
+#[cfg(verus_only)]
+verus! {
+
+impl Polling {
+    spec fn wf(self) -> bool {
+        &&& self.session.wf()
+        // A receipt still waits for a POST, and so does Close.
+        &&& !self.posting ==> self.session.packs() && !self.session.closed()
+        &&& self.session.closed() ==> self.session.unsent().len() == 0
+        // Nothing is read behind the packets that wait.
+        &&& self.getting ==> self.unread@.len() == 0 && self.session.waits() is None
+    }
+
+    spec fn read_all(self) -> bool {
+        !self.getting && self.unread@.len() == 0 && self.session.waits() is None
+    }
+
+    spec fn paused(self) -> bool {
+        self.socket is Some && self.read_all()
+    }
+
+    spec fn is_over(self) -> bool {
+        self.paused() && !self.posting && self.session.unsent().len() == 0
+    }
+}
+
+} // verus!
+
+#[cfg_attr(verus_only, verus_verify)]
+impl Polling {
+    /// Whether every packet read is with the manager.
+    #[cfg_attr(verus_only, verus_spec(out => ensures out == self.read_all()))]
+    fn is_read(&self) -> bool {
+        !self.getting && self.unread.is_empty() && self.session.is_read()
+    }
+
+    /// Whether reading ended for the upgrade. New messages wait only from then
+    /// on, because a full manager must not hold up writes, pongs or Close.
+    #[cfg_attr(verus_only, verus_spec(out => ensures out == self.paused()))]
+    fn is_paused(&self) -> bool {
+        self.socket.is_some() && self.is_read()
+    }
+
+    /// The WebSocket, once it can take over with nothing left behind.
     #[cfg_attr(verus_only, verus_spec(out => ensures
-        final(packets)@ == old(packets)@ + self::packets(self),
-        out == receipt(self),
+        out is Some == old(self).is_over(),
+        out is None ==> *final(self) == *old(self),
+        out is Some ==> out == old(self).socket,
+        *final(self) == (Polling { socket: final(self).socket, ..*old(self) }),
     ))]
-    pub(super) fn append_to(self, packets: &mut VecDeque<Packet>) -> Option<u64> {
-        match self {
-            Self::Pong(data) => {
-                packets.push_back(Packet::Pong(data));
-                None
-            }
-            Self::Message(message) => {
-                packets.push_back(Packet::Message(ByteString::from(message.text)));
-                proof_decl! { let ghost start = packets@; }
-                #[cfg_attr(verus_only, verus_spec(attachments => invariant
-                    packets@ =~= start + attachments.seq().take(attachments.index()).map_values(
-                        |bytes: bytes::Bytes| Packet::Binary(bytes),
-                    ),
-                ))]
-                for bytes in message.attachments {
-                    packets.push_back(Packet::Binary(bytes));
-                }
-                message.receipt
-            }
+    fn done(&mut self) -> Option<Socket> {
+        match self.is_paused() && !self.posting && self.session.is_sent() {
+            true => self.socket.take(),
+            false => None,
         }
+    }
+
+    #[cfg_attr(verus_only, verus_spec(out =>
+        requires self.wf(), !self.is_over(),
+        ensures
+            out.until is Some || self.posting,
+            out.room == self.session.waits() is Some,
+            out.take || out.send ==> !self.posting,
+            out.take ==> self.session.is_open() && self.session.unreceipted(),
+            out.send ==> self.session.says(),
+            // Sending never waits for the manager to read, also not during an
+            // upgrade.
+            self.posting || out.take || out.send,
+            !self.paused() && !self.posting && self.session.says() ==> out.send,
+    ))]
+    fn wants(&self) -> Wants {
+        let (idle, paused) = (!self.posting, self.is_paused());
+        let take = idle && !paused && self.session.has_room(MAX_BATCH);
+        let send = idle && !self.session.is_sent() || idle && !paused && self.session.has_out();
+        self.session.wants(take, send)
     }
 }
 
@@ -470,41 +253,73 @@ impl Outgoing {
 mod tests {
     use std::time::Duration;
 
+    use futures_util::{SinkExt, StreamExt};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::{mpsc, watch};
+    use tokio_tungstenite::tungstenite::Message as Frame;
 
     use super::super::tests::{config, handshake, message};
-    use super::super::{ClientMessage, ServerMessage, channels};
+    use super::super::{ClientMessage, ServerMessage};
     use super::*;
     use crate::error::TerminalError;
 
     struct Rig {
         listener: TcpListener,
-        http: (Gets, Posts),
-        reader: Reader,
-        writer: Writer,
         client_tx: mpsc::Sender<ClientMessage>,
         _server_rx: mpsc::Receiver<ServerMessage>,
     }
 
-    /// The loops of a session whose heartbeat expires after `window`
+    /// A session with `unread` packets, whose heartbeat expires after `window`
     /// milliseconds and whose receiver holds one unread message.
-    async fn rig(window: u64) -> Rig {
+    async fn rig(
+        window: u64,
+        upgrades: bool,
+        unread: &[&'static str],
+    ) -> (Rig, impl Future<Output = Result<(), SessionError>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
-        let handshake = handshake(window, 0);
+        let mut handshake = handshake(window, 0);
+        if upgrades {
+            handshake.upgrades.push("websocket".into());
+        }
         let (server_tx, _server_rx) = mpsc::channel(1);
         let (client_tx, client_rx) = mpsc::channel(4);
-        let (reader, writer) = channels(&handshake, server_tx, client_rx, watch::channel(0).0);
-        Rig {
+        let config = config(&url, 4);
+        let http = Http::new(&config, "1").unwrap();
+        let ports = Ports {
+            server_tx,
+            client_rx,
+            receipts_tx: watch::channel(0).0,
+            timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
+        };
+        let unread = unread.iter().map(|text| Packet::Message((*text).into()));
+        let session = run(config, http, handshake, unread.collect(), ports);
+        let rig = Rig {
             listener,
-            http: io::http(&config(&url, 4), Some("1")).unwrap(),
-            reader,
-            writer,
             client_tx,
             _server_rx,
-        }
+        };
+        (rig, session)
+    }
+
+    /// Accepts the next request, whose line starts with `method`.
+    async fn accept(listener: &TcpListener, method: &str) -> TcpStream {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut line = [0; 4];
+        assert_eq!(socket.peek(&mut line).await.unwrap(), 4);
+        assert!(line.starts_with(method.as_bytes()));
+        socket
+    }
+
+    /// Accepts the WebSocket and answers its probe.
+    async fn accept_probe(listener: &TcpListener) -> tokio_tungstenite::WebSocketStream<TcpStream> {
+        let socket = accept(listener, "GET").await;
+        let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let probe = socket.next().await.unwrap().unwrap();
+        assert_eq!(probe, Frame::text("2probe"));
+        socket.send(Frame::text("3probe")).await.unwrap();
+        socket
     }
 
     async fn expect_post(socket: &mut TcpStream, body: &str) {
@@ -522,36 +337,23 @@ mod tests {
 
     #[tokio::test]
     async fn a_stalled_post_cannot_suspend_the_heartbeat_during_upgrade() {
-        let mut rig = rig(1000).await;
-        rig.client_tx.send(message("0", vec![])).await.unwrap();
-        let pause = CancellationToken::new();
-        let mut paused = false;
+        // The full receiver holds up the first GET until the POST is out.
+        let (mut rig, session) = rig(1000, true, &["first", "second"]).await;
         let server = async {
-            let (mut first, _) = rig.listener.accept().await.unwrap();
-            let (mut second, _) = rig.listener.accept().await.unwrap();
-            let methods = (
-                first.read_u8().await.unwrap(),
-                second.read_u8().await.unwrap(),
-            );
-            let get = match methods {
-                (b'G', b'P') => &mut first,
-                (b'P', b'G') => &mut second,
-                _ => panic!("expected a GET and a POST"),
-            };
-            pause.cancel();
-            answer(get, "6").await;
-            paused = true;
+            let _socket = accept_probe(&rig.listener).await;
+            rig.client_tx.send(message("0", vec![])).await.unwrap();
+            let mut post = accept(&rig.listener, "POST").await;
+            expect_post(&mut post, "40").await;
+            // Reading ends now, and only the POST is left.
+            rig._server_rx.recv().await.unwrap();
+            rig._server_rx.recv().await.unwrap();
             std::future::pending::<()>().await;
         };
-        let rest = VecDeque::new();
-        let (reader, writer) = (&mut rig.reader, &mut rig.writer);
-        let (gets, posts) = (&mut rig.http.0, &mut rig.http.1);
         let result = tokio::select! {
-            result = poll(gets, posts, 1000, rest, reader, writer, &pause) => result,
+            result = session => result,
             () = server => unreachable!(),
             () = tokio::time::sleep(Duration::from_secs(3)) => panic!("heartbeat stalled"),
         };
-        assert!(paused);
         assert!(matches!(
             result,
             Err(SessionError::Failure(TerminalError::HeartbeatTimeout))
@@ -562,13 +364,14 @@ mod tests {
     async fn a_post_needs_the_answer_ok() {
         // python-engineio answers in uppercase.
         for (body, accepted) in [("ok", true), ("OK", true), ("", false), ("6", false)] {
-            let mut rig = rig(70_000).await;
+            let (rig, session) = rig(70_000, false, &["first", "second"]).await;
             let server = async {
-                let (mut socket, _) = rig.listener.accept().await.unwrap();
-                expect_post(&mut socket, "4x").await;
+                drop(rig.client_tx);
+                let mut socket = accept(&rig.listener, "POST").await;
+                expect_post(&mut socket, "1").await;
                 answer(&mut socket, body).await;
             };
-            let (out, ()) = tokio::join!(post(&mut rig.http.1, "4x".into()), server);
+            let (out, ()) = tokio::join!(session, server);
             assert_eq!(out.is_ok(), accepted, "{body:?}");
             assert!(matches!(out, Ok(()) | Err(SessionError::Protocol(_))));
         }
@@ -576,32 +379,27 @@ mod tests {
 
     #[tokio::test]
     async fn a_full_channel_does_not_block_writes_or_close() {
-        // The upgrade must not pause the writer before the reader can pause.
-        for upgrading in [false, true] {
-            let mut rig = rig(70_000).await;
-            let rest = ["first", "second"].map(|text| Packet::Message(text.into()));
-            let pause = CancellationToken::new();
-            if upgrading {
-                pause.cancel();
-            }
+        // The upgrade must not stop the POSTs while packets wait for room.
+        for upgrades in [false, true] {
+            let (rig, session) = rig(70_000, upgrades, &["first", "second"]).await;
             let server = async {
+                let _socket = match upgrades {
+                    true => Some(accept_probe(&rig.listener).await),
+                    false => None,
+                };
                 rig.client_tx.send(message("x", vec![])).await.unwrap();
-                let (mut socket, _) = rig.listener.accept().await.unwrap();
+                let mut socket = accept(&rig.listener, "POST").await;
                 expect_post(&mut socket, "4x").await;
                 drop(rig.client_tx);
                 answer(&mut socket, "ok").await;
                 expect_post(&mut socket, "1").await;
                 answer(&mut socket, "ok").await;
             };
-            let rest = VecDeque::from(rest);
-            let (reader, writer) = (&mut rig.reader, &mut rig.writer);
-            let (gets, posts) = (&mut rig.http.0, &mut rig.http.1);
-            let client = poll(gets, posts, 1000, rest, reader, writer, &pause);
-            let both = async { tokio::join!(client, server) };
-            let (flow, ()) = tokio::time::timeout(Duration::from_secs(5), both)
+            let both = async { tokio::join!(session, server) };
+            let (out, ()) = tokio::time::timeout(Duration::from_secs(5), both)
                 .await
-                .expect("the writer stalled");
-            assert!(matches!(flow, Ok(Flow::Ended)));
+                .expect("the POSTs stalled");
+            assert!(out.is_ok());
         }
     }
 }
