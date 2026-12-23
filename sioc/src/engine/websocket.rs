@@ -357,6 +357,7 @@ async fn write(sink: &mut Sink, queue: &mut Queue) -> Result<bool, SessionError>
                 out + due(next) == wire(since(taken(*queue), start.1)),
             ensures
                 next is None,
+            decreases MAX_BATCH - count,
         ))]
         while let Some(outgoing) = next {
             let pong = matches!(outgoing, Outgoing::Pong(_));
@@ -371,6 +372,7 @@ async fn write(sink: &mut Sink, queue: &mut Queue) -> Result<bool, SessionError>
                     out + outs(left) + asked(receipt) == wire(since(taken(*queue), start.1)),
                 ensures
                     packets@.len() == 0,
+                decreases packets@.len(),
             ))]
             while let Some(packet) = packets.pop_front() {
                 bytes = bytes.saturating_add(packet.describe().1);

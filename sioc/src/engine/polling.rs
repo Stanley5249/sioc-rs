@@ -130,6 +130,7 @@ proof fn owed(sent: Seq<Out>, before: Seq<Packet>, had: Seq<Outgoing>, start: Se
         extends(had.push(next), start),
         sent + outs(after) + asked(receipt(next)) == wire(since(had.push(next), start)),
         all_sent(packets(next)),
+        packets(next).len() > 0,
 {
     pushed(had, start, next);
     wire_grows(since(had, start), next);
@@ -295,6 +296,7 @@ async fn read(
             left == packets@,
         ensures
             packets@.len() == 0,
+        decreases packets@.len(),
         ))]
         while let Some(packet) = packets.pop_front() {
             proof_decl! { let ghost before = *reader; }
@@ -399,6 +401,7 @@ async fn write(
                 taken(writer.queue) == had,
                 extends(had, taken(old(writer).queue)),
                 sent + outs(packets@) + asked(receipt) == wire(since(had, taken(old(writer).queue))),
+            decreases if packets@.len() < MAX_BATCH { MAX_BATCH - packets@.len() } else { 0 },
             ))]
             while packets.len() < MAX_BATCH && receipt.is_none() {
                 let Some(outgoing) = writer.queue.try_next(pause) else {
