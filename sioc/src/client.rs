@@ -124,7 +124,7 @@ impl ClientBuilder {
             url,
             path: "socket.io/".to_owned(),
             http: reqwest::Client::new(),
-            connector: Box::new(|url| engine::connect(url).boxed()),
+            connector: Connector(Box::new(|url| engine::connect(url).boxed())),
             transport: Transport::default(),
             channels: ChannelConfig::default(),
             reconnection: Some(ReconnectionConfig::default()),
@@ -155,7 +155,7 @@ impl ClientBuilder {
     where
         F: Future<Output = tungstenite::Result<WebSocketStream>> + Send + 'static,
     {
-        self.connector = Box::new(move |url| connect(url).boxed());
+        self.connector = Connector(Box::new(move |url| connect(url).boxed()));
         self
     }
 
