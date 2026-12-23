@@ -556,6 +556,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_post_needs_the_answer_ok() {
+        // python-engineio answers in uppercase.
+        for (body, accepted) in [("ok", true), ("OK", true), ("", false), ("6", false)] {
+            let mut rig = rig(70_000).await;
+            let server = async {
+                let (mut socket, _) = rig.listener.accept().await.unwrap();
+                expect_post(&mut socket, "4x").await;
+                answer(&mut socket, body).await;
+            };
+            let (out, ()) = tokio::join!(post(&mut rig.http.1, "4x".into()), server);
+            assert_eq!(out.is_ok(), accepted, "{body:?}");
+            assert!(matches!(out, Ok(()) | Err(SessionError::Protocol(_))));
+        }
+    }
+
+    #[tokio::test]
     async fn a_full_channel_does_not_block_writes_or_close() {
         // The upgrade must not pause the writer before the reader can pause.
         for upgrading in [false, true] {

@@ -20,7 +20,7 @@ use crate::engine::{ClientMessage, Engine, ServerMessage};
 use crate::error::{AckError, CloseReason, SessionError, SocketError, TerminalError, TryRecvError};
 use crate::manager::Backoff;
 use crate::manager::core::Wire;
-use crate::packet::{ClientPacket, DynAck, DynAckId, ServerPacket};
+use crate::packet::{ClientPacket, DynAck, DynAckId, DynEvent, ServerPacket};
 
 pub type Ack = oneshot::Receiver<Result<DynAck, AckError>>;
 
@@ -192,7 +192,7 @@ fn failure(rx: &SocketReceiver) -> Option<TerminalError> {
     }
 }
 
-async fn next_event(rx: &mut SocketReceiver) -> crate::packet::DynEvent {
+async fn next_event(rx: &mut SocketReceiver) -> DynEvent {
     match within(rx.recv()).await {
         Some(ServerPacket::Event(event)) => event,
         other => panic!("expected an event, got {other:?}"),
@@ -434,6 +434,22 @@ async fn a_panic_of_the_engine_reaches_join() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn listen_skips_a_reconnection() {
+    let mut rig = Rig::new();
+    let (_tx, mut rx, session) = rig.confirmed("/").await;
+    session.send("2[1]").await;
+    drop(session);
+    let mut session = rig.accept().await;
+    session.expect("0").await;
+    session.send(r#"0{"sid":"t"}"#).await;
+    session.send("2[2]").await;
+    for payload in ["[1]", "[2]"] {
+        let event = within(rx.listen::<DynEvent>()).await.unwrap();
+        assert_eq!(event.unwrap().payload, payload);
+    }
+}
+
 #[test]
 fn dropping_an_unpolled_driver_closes_its_handles() {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -656,8 +672,14 @@ async fn the_builder_configures_handshakes_and_failures_hide_the_url() {
 }
 
 #[tokio::test]
-async fn invalid_names_never_reach_the_shared_engine() {
+async fn what_a_server_would_close_over_never_reaches_the_shared_engine() {
     let rig = Rig::new();
+    for auth in [json!(null), json!(1), json!("{}"), json!([{}])] {
+        assert!(matches!(
+            rig.client.socket().auth(&auth).connect(),
+            Err(SocketError::Auth)
+        ));
+    }
     for ns in ["", "chat", "/one,two", "/one\x1e41"] {
         assert!(matches!(
             rig.client.connect(ns),

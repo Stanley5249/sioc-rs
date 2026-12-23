@@ -279,7 +279,7 @@ async fn read(
 /// Returns `false` once the connection is closed, which ends the session like
 /// the end of the stream.
 #[cfg_attr(verus_only, verus_spec(out => ensures out == Ok::<_, SessionError>(true) ==> result is Ok))]
-fn opened(result: tungstenite::Result<()>) -> Result<bool, SessionError> {
+pub(super) fn opened(result: tungstenite::Result<()>) -> Result<bool, SessionError> {
     match result {
         Ok(()) => Ok(true),
         Err(error) if io::is_closed(&error) => Ok(false),

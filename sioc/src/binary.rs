@@ -142,6 +142,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_closure_must_attach_something() {
+        let nothing = attach(|_| ());
+        assert!(matches!(
+            nothing,
+            Err(SocketError::AttachmentCount { count: 0 })
+        ));
+        let (slot, attachments) = attach(|a| a.attach(Bytes::from_static(b"a")).slot()).unwrap();
+        assert_eq!((slot, attachments.as_slice()), (0, &["a".into()][..]));
+    }
+
+    #[test]
     fn placeholders_round_trip_and_check_their_slot() {
         let mut builder = AttachmentsBuilder::new();
         let placeholder = builder.attach(Bytes::from_static(b"a"));

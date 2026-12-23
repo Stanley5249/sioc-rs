@@ -4,8 +4,10 @@
 use futures_util::{FutureExt, SinkExt, Stream, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::{self, Message as Frame};
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
+use super::io::Outgoing;
 use super::*;
 use crate::error::TerminalError;
 
@@ -146,10 +148,50 @@ async fn an_upgrade_needs_the_answer_to_its_probe() {
     }
 }
 
+#[tokio::test]
+async fn a_huge_heartbeat_window_does_not_overflow() {
+    let mut heartbeat = Heartbeat::new(&handshake(u64::MAX, u64::MAX));
+    assert_eq!(heartbeat.window, Duration::from_millis(MAX_WINDOW));
+    heartbeat.reset();
+}
+
+/// The heartbeat must not wait for the messages in front of it.
+#[tokio::test]
+async fn a_pong_overtakes_messages() {
+    let (server_tx, _server_rx) = mpsc::channel(1);
+    let (client_tx, client_rx) = mpsc::channel(1);
+    let receipts = watch::channel(0).0;
+    let (mut reader, mut writer) = channels(&handshake(1, 1), server_tx, client_rx, receipts);
+    client_tx.send(message("x", Vec::new())).await.unwrap();
+    assert!(reader.on_packet(Packet::Ping("".into())).await.unwrap());
+
+    let pause = CancellationToken::new();
+    let queue = &mut writer.queue;
+    assert!(matches!(queue.next(&pause).await, Some(Outgoing::Pong(_))));
+    let next = queue.next(&pause).await;
+    assert!(matches!(next, Some(Outgoing::Message(_))));
+    pause.cancel();
+    assert!(queue.next(&pause).await.is_none());
+}
+
+/// The server may close the connection while the writer still sends.
 #[test]
-fn a_huge_heartbeat_window_does_not_overflow() {
-    let handshake = handshake(u64::MAX, u64::MAX);
-    Heartbeat::new(&handshake).reset();
+fn a_connection_that_closed_ends_the_session_without_an_error() {
+    use tungstenite::Error;
+    use tungstenite::error::ProtocolError;
+
+    for (error, ends) in [
+        (Error::ConnectionClosed, true),
+        (Error::AlreadyClosed, true),
+        (Error::Protocol(ProtocolError::SendAfterClosing), true),
+        (Error::Protocol(ProtocolError::ReceivedAfterClosing), false),
+        (std::io::Error::other("reset").into(), false),
+    ] {
+        let what = error.to_string();
+        let open = websocket::opened(Err(error));
+        assert_eq!(matches!(open, Ok(false)), ends, "{what}");
+        assert_eq!(open.is_err(), !ends, "{what}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -167,7 +209,8 @@ async fn close_aborts_a_session_that_never_ends() {
     };
     let start = Instant::now();
     engine.close().await;
-    assert_eq!(start.elapsed(), CLOSE_TIMEOUT);
+    // The documentation of the client names this limit.
+    assert_eq!(start.elapsed(), Duration::from_secs(30));
     tokio::task::yield_now().await;
     assert!(abort.is_finished());
 }
