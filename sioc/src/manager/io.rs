@@ -1,16 +1,16 @@
 //! The lock and the waits of the driver. Verus takes each function here as its
-//! contract says, so decisions belong elsewhere.
+//! contract says, so decisions belong elsewhere or need a test of their own.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 #[cfg(verus_only)]
 use {super::core, super::proof::*, crate::spec::driver::*, vstd::prelude::*};
 
 use super::driver::{Event, Io};
 use super::{Core, Shared};
-use crate::engine::{self, Engine, ServerMessage};
+use crate::engine::{self, ClientMessage, Engine, ServerMessage};
 use crate::error::SessionError;
 use crate::packet::ServerPacket;
 
@@ -71,29 +71,60 @@ pub(crate) enum Ready {
     Event(Event),
 }
 
-/// Waits for the engine. Cancel safe. A held packet pauses reads, and then the
-/// end of the session waits too, behind the packets before it.
+/// Waits for the engine. Cancel safe.
 #[cfg_attr(verus_only, verus_verify(external_body))]
 #[cfg_attr(verus_only, verus_spec(out => ensures match out {
-    Ready::Message(_) => held is None,
-    Ready::Event(event) => event is Receipt || event is Writable || event is Room,
+    Ready::Message(_) => true,
+    Ready::Event(event) => event is Receipt || event is Writable,
 }))]
 pub(crate) async fn ready(
-    engine: &mut Engine,
-    held: Option<&mpsc::Sender<ServerPacket>>,
+    server_rx: &mut mpsc::Receiver<ServerMessage>,
+    sending: Sending<'_>,
     writable: bool,
 ) -> Ready {
-    // A dropped receiver has room too, as it discards packets.
-    let room = async { drop(held.expect("a branch checks it").reserve().await) };
     tokio::select! {
-        message = engine.server_rx.recv(), if held.is_none() => Ready::Message(message),
-        Ok(()) = engine.receipts.changed() => {
-            Ready::Event(Event::Receipt(*engine.receipts.borrow_and_update()))
+        message = server_rx.recv() => Ready::Message(message),
+        event = sending.next(writable) => Ready::Event(event),
+    }
+}
+
+/// Waits until the receiver of a held packet has room, or for what goes on
+/// meanwhile. It gets no hold of `server_rx`, so a held packet pauses reads
+/// (A7). The end of the session waits too, behind the packets before it.
+/// Cancel safe.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(out => ensures out is Receipt || out is Writable || out is Room))]
+pub(crate) async fn room(
+    held: &mpsc::Sender<ServerPacket>,
+    sending: Sending<'_>,
+    writable: bool,
+) -> Event {
+    tokio::select! {
+        // A dropped receiver has room too, as it discards packets.
+        _ = held.reserve() => Event::Room,
+        event = sending.next(writable) => event,
+    }
+}
+
+/// The parts of an engine that go on while a packet is held.
+#[cfg_attr(verus_only, verus_verify)]
+pub(crate) struct Sending<'a> {
+    pub client_tx: &'a mpsc::Sender<ClientMessage>,
+    pub receipts: &'a mut watch::Receiver<u64>,
+}
+
+impl Sending<'_> {
+    /// Waits forever once the engine ended, which `server_rx` reports.
+    async fn next(self, writable: bool) -> Event {
+        tokio::select! {
+            Ok(()) = self.receipts.changed() => {
+                Event::Receipt(*self.receipts.borrow_and_update())
+            }
+            Ok(permit) = self.client_tx.clone().reserve_owned(), if writable => {
+                Event::Writable(permit)
+            }
+            else => std::future::pending().await,
         }
-        Ok(permit) = engine.client_tx.clone().reserve_owned(), if writable => {
-            Ready::Event(Event::Writable(permit))
-        }
-        () = room, if held.is_some() => Ready::Event(Event::Room),
     }
 }
 

@@ -27,7 +27,7 @@ Server
 - `Core` makes every Socket.IO decision and performs no I/O. It does not know Tokio, so tests, Loom and Verus can run it.
 - The driver is one task. It asks `Core` for the next step, performs it, waits for one event and reports that event back.
 - The engine is one task per session with a reader and a writer. It knows Engine.IO and nothing about namespaces.
-- `engine/io.rs` and `manager/io.rs` hold the calls into Tokio, reqwest and Tungstenite that Verus cannot read. Those functions are short and decide nothing.
+- `engine/io.rs` and `manager/io.rs` hold the calls into Tokio, reqwest and Tungstenite that Verus cannot read. Those functions are short and leave the protocol to their callers.
 
 ## State
 

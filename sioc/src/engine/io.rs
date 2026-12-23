@@ -1,5 +1,5 @@
 //! The I/O and the waits of the engine. Verus takes each function here as its
-//! contract says, so decisions belong elsewhere.
+//! contract says, so decisions belong elsewhere or need a test of their own.
 
 use std::time::Duration;
 

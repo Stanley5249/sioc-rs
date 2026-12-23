@@ -68,7 +68,14 @@ impl Session {
     ) -> Option<Event> {
         #[cfg_attr(verus_only, verifier::loop_isolation(false), verus_spec(invariant self.decoder.wf()))]
         loop {
-            let message = match io::ready(&mut self.engine, held.as_ref(), writable).await {
+            let sending = io::Sending {
+                client_tx: &self.engine.client_tx,
+                receipts: &mut self.engine.receipts,
+            };
+            if let Some(held) = &held {
+                return Some(io::room(held, sending, writable).await);
+            }
+            let message = match io::ready(&mut self.engine.server_rx, sending, writable).await {
                 Ready::Message(message) => message?,
                 Ready::Event(event) => return Some(event),
             };

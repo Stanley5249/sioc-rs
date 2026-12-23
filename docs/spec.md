@@ -28,7 +28,7 @@ The last column names the theorem in [`rules.rs`](../sioc/src/spec/rules.rs) or 
 | A4 | `disconnect` on a confirmed namespace first sends what was accepted. Without confirmation the buffer is dropped. | `nothing_lost`, `comes` |
 | A5 | An ack that will not come fails. `NotSent` means that the event never left, and `Lost` that the server may have handled it. | `Core::next_message`, `fate`, tests |
 | A6 | A socket ends once and for one reason. No handle waits for a client that is gone. | `socket_gets_its_own`, tests |
-| A7 | A full receiver pauses reads for every namespace instead of losing packets. They go on once it takes a packet or is dropped. | `Core::receive`, `Core::retry_held`, `comes`, tests |
+| A7 | A full receiver pauses reads for every namespace instead of losing packets. They go on once it takes a packet or is dropped. | `Core::receive`, `Core::retry_held`, the arguments of `room`, `comes`, tests |
 | A8 | A name can connect again right after it disconnected. A name and a connection that nobody uses are released. | `settled`, `comes`, `Core::step` |
 | A9 | Every queue is bounded. Only requests that wait for an ack are not, because the application holds their handles. | `engine::open`, tests |
 
@@ -64,7 +64,7 @@ A7 leaves the pace to the application. Behind a full receiver the queues fill up
 - The server keeps reading, however much it sends, and in the end answers CONNECT.
 - Tokio runs the driver again after a wakeup. Its channels, `Notify`, semaphores and `select!` do what they document.
 - Only the driver starts or ends the engine and holds a packet, so both are as it left them when it takes the lock again.
-- The functions marked `external_body` do what their contracts say. Most sit in [`engine/io.rs`](../sioc/src/engine/io.rs), [`manager/io.rs`](../sioc/src/manager/io.rs) and [`text.rs`](../sioc/src/text.rs), are a few lines long and only call another crate. Tests compare those in `text.rs` with the definitions in `wire.rs`, and the tests of the engine, the driver and real servers run the others.
+- The functions marked `external_body` do what their contracts say. Most sit in [`engine/io.rs`](../sioc/src/engine/io.rs), [`manager/io.rs`](../sioc/src/manager/io.rs) and [`text.rs`](../sioc/src/text.rs), are a few lines long and only call another crate. The few that also decide something, such as which answer to a POST counts, have a test that fails with a wrong decision. Tests compare those in `text.rs` with the definitions in `wire.rs`, and the tests of the engine, the driver and real servers run the others.
 - Verus, its standard library and the compiler are sound, and [`outside.rs`](../sioc/src/spec/outside.rs) describes the types of other crates correctly. Its contracts repeat what the documentation of those crates says, or promise nothing about the result. The axioms in `sioc/src/spec` give a meaning to a name that only the proofs use, or say how Rust reads and prints a `u64`, that a text takes at most `isize::MAX` bytes and that boxing a future does not change it.
 
 ## What is not proved
