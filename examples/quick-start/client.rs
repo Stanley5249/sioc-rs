@@ -100,7 +100,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     println!("client <- ack       join: {members} members");
 
     let png = Bytes::from_static(b"\x89PNG\r\n\x1a\n");
-    tx.emit_binary(|a| Image {
+    tx.emit(|a: &mut AttachmentsBuilder| Image {
         name: "crab.png".into(),
         data: a.attach(png), // slot 0
     })

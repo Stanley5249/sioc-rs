@@ -45,13 +45,13 @@ pub mod __private {
 pub mod prelude {
     pub use sioc_macros::{AckType, DeserializePayload, EventRouter, EventType, SerializePayload};
 
-    pub use crate::ack::{Ack, AckHandle};
+    pub use crate::ack::{Ack, AckHandle, Acknowledge};
     pub use crate::binary::{AttachmentsBuilder, MAX_ATTACHMENTS, Placeholder};
     pub use crate::client::{
         ChannelConfig, Client, ClientBuilder, ReconnectionConfig, SocketBuilder, SocketReceiver,
         SocketSender, Transport, WebSocketStream,
     };
-    pub use crate::event::{Event, EventHandler, EventRouter};
+    pub use crate::event::{Emit, Event, EventHandler, EventRouter};
     pub use crate::marker::{
         AckId, AckMarker, AckType, BinaryMarker, EventType, HasAck, HasBinary, NoAck, NoBinary,
     };

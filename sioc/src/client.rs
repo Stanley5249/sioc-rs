@@ -12,13 +12,13 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite;
 use url::Url;
 
-use crate::ack::AckSender;
-use crate::binary::AttachmentsBuilder;
+use crate::ack::{AckSender, Acknowledge};
 use crate::engine::Connector;
 pub use crate::engine::{Transport, WebSocketStream};
 use crate::error::{CloseReason, SessionError, SocketError, TerminalError, TryRecvError};
+use crate::event::Emit;
 use crate::manager::{Backoff, Core, Handle, Message, Shared, Waiter};
-use crate::marker::{AckId, AckMarker, AckType, EventType, HasBinary, NoBinary};
+use crate::marker::{AckId, AckMarker, AckType, EventType};
 use crate::packet::{ClientPacket, DynAckId, DynEvent, ServerPacket};
 use crate::parser::Payload;
 use crate::payload::{SerializePayload, ack_to_json, event_to_json};
@@ -505,6 +505,10 @@ impl SocketSender {
     /// [`AckHandle`](crate::ack::AckHandle) when the event expects an ack.
     /// Waits while the send buffer is full.
     ///
+    /// Pass a closure for an event with attachments. It adds them to the
+    /// [`AttachmentsBuilder`](crate::binary::AttachmentsBuilder) and returns
+    /// the event.
+    ///
     /// Success means the client accepted the event, which leaves once the
     /// server confirms the namespace, also after a reconnection. Only an ack
     /// shows that the server handled it. It leaves at most once.
@@ -529,87 +533,50 @@ impl SocketSender {
     ///
     /// # Errors
     ///
-    /// Returns [`SocketError::Closed`] once the namespace ended, or an error
-    /// if the payload fails to serialize.
-    pub async fn emit<E>(&self, event: E) -> Result<<E::Ack as AckMarker>::Handle, SocketError>
-    where
-        E: EventType<Binary = NoBinary> + SerializePayload,
-    {
-        self.request(event, Vec::new()).await
-    }
-
-    /// Emits the event that `build` returns, with the attachments it adds,
-    /// like [`emit`](Self::emit).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SocketError::AttachmentCount`] without attachments or with
-    /// more than [`MAX_ATTACHMENTS`](crate::binary::MAX_ATTACHMENTS), or any error of [`emit`](Self::emit).
-    pub async fn emit_binary<E>(
-        &self,
-        build: impl FnOnce(&mut AttachmentsBuilder) -> E,
-    ) -> Result<<E::Ack as AckMarker>::Handle, SocketError>
-    where
-        E: EventType<Binary = HasBinary> + SerializePayload,
-    {
-        let (event, attachments) = attach(build)?;
-        self.request(event, attachments).await
-    }
-
-    async fn request<E: EventType + SerializePayload>(
+    /// Returns [`SocketError::Closed`] once the namespace ended,
+    /// [`SocketError::AttachmentCount`] if a closure adds no attachment or
+    /// more than [`MAX_ATTACHMENTS`](crate::binary::MAX_ATTACHMENTS), or an
+    /// error if the payload fails to serialize.
+    pub async fn emit<E, B>(
         &self,
         event: E,
-        attachments: Vec<Bytes>,
-    ) -> Result<<E::Ack as AckMarker>::Handle, SocketError> {
+    ) -> Result<<<E::Event as EventType>::Ack as AckMarker>::Handle, SocketError>
+    where
+        E: Emit<B>,
+    {
         const {
             assert!(
-                !parser::is_reserved(E::NAME),
+                !parser::is_reserved(<E::Event as EventType>::NAME),
                 "Socket.IO reserves this event name"
             )
         };
-        let payload = event_to_json(&event)?;
-        drop(event);
-        let (ack_tx, handle) = E::Ack::request();
+        let (payload, attachments) = {
+            let (event, attachments) = event.build()?;
+            (event_to_json(&event)?, attachments)
+        };
+        let (ack_tx, handle) = <E::Event as EventType>::Ack::request();
         self.inner.event(&payload, attachments, ack_tx).await?;
         Ok(handle)
     }
 
     /// Replies to a received event. The reply goes only to the connection
     /// that delivered the event, unlike in socket.io-client, whose callback
-    /// writes to whatever connection is current.
+    /// writes to whatever connection is current. Like [`emit`](Self::emit),
+    /// it takes a closure for an ack with attachments.
     ///
     /// # Errors
     ///
-    /// Returns [`SocketError::Closed`] once that connection ended, or an
-    /// error if the payload fails to serialize.
-    pub async fn acknowledge<A>(&self, id: AckId<A>, ack: A) -> Result<(), SocketError>
+    /// Returns [`SocketError::Closed`] once that connection ended, or any
+    /// other error of [`emit`](Self::emit).
+    pub async fn acknowledge<T, A, B>(&self, id: AckId<A>, ack: T) -> Result<(), SocketError>
     where
-        A: AckType<Binary = NoBinary> + SerializePayload,
+        T: Acknowledge<A, B>,
+        A: AckType + SerializePayload,
     {
-        let payload = ack_to_json(&ack)?;
-        drop(ack);
-        self.inner.reply(&payload, Vec::new(), id.into_dyn()).await
-    }
-
-    /// Replies with the ack that `build` returns and the attachments it adds,
-    /// like [`acknowledge`](Self::acknowledge).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SocketError::AttachmentCount`] without attachments or with
-    /// more than [`MAX_ATTACHMENTS`](crate::binary::MAX_ATTACHMENTS), or any error of
-    /// [`acknowledge`](Self::acknowledge).
-    pub async fn acknowledge_binary<A>(
-        &self,
-        id: AckId<A>,
-        build: impl FnOnce(&mut AttachmentsBuilder) -> A,
-    ) -> Result<(), SocketError>
-    where
-        A: AckType<Binary = HasBinary> + SerializePayload,
-    {
-        let (ack, attachments) = attach(build)?;
-        let payload = ack_to_json(&ack)?;
-        drop(ack);
+        let (payload, attachments) = {
+            let (ack, attachments) = ack.build()?;
+            (ack_to_json(&ack)?, attachments)
+        };
         self.inner.reply(&payload, attachments, id.into_dyn()).await
     }
 
@@ -646,18 +613,6 @@ impl SocketSender {
     /// not end it.
     pub async fn closed(&self) -> CloseReason {
         self.inner.reason.wait().await.clone()
-    }
-}
-
-/// Runs the closure of a binary emit or ack.
-fn attach<T>(
-    build: impl FnOnce(&mut AttachmentsBuilder) -> T,
-) -> Result<(T, Vec<Bytes>), SocketError> {
-    let mut builder = AttachmentsBuilder::new();
-    let payload = build(&mut builder);
-    match builder.finish() {
-        empty if empty.is_empty() => Err(SocketError::AttachmentCount { count: 0 }),
-        attachments => Ok((payload, attachments)),
     }
 }
 

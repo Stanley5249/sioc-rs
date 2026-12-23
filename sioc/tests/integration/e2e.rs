@@ -199,7 +199,7 @@ async fn binary_roundtrip() {
         let data = Bytes::from_static(b"binary roundtrip");
         let expected = data.clone();
         let handle = tx
-            .emit_binary(|builder| Blob(builder.attach(data)))
+            .emit(|builder: &mut AttachmentsBuilder| Blob(builder.attach(data)))
             .await
             .unwrap();
         let Some(Received::Blob(event)) = rx.listen::<Received>().await.unwrap() else {
@@ -207,9 +207,11 @@ async fn binary_roundtrip() {
         };
         assert_eq!(event.attachments[event.payload.0.slot()], expected);
         let answer = Bytes::from_static(b"answer");
-        tx.acknowledge_binary(event.id, |builder| BinaryAck(builder.attach(answer)))
-            .await
-            .unwrap();
+        tx.acknowledge(event.id, |builder: &mut AttachmentsBuilder| {
+            BinaryAck(builder.attach(answer))
+        })
+        .await
+        .unwrap();
         let Some(Received::Item(event)) = rx.listen::<Received>().await.unwrap() else {
             panic!("expected the size of the answer");
         };

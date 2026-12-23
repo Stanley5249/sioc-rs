@@ -143,7 +143,7 @@ struct Image {
 }
 
 async fn send_image(client_tx: &SocketSender, png: Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
-    client_tx.emit_binary(|files| Image {
+    client_tx.emit(|files: &mut AttachmentsBuilder| Image {
         name: "crab.png".into(),
         data: files.attach(png.into()),
     })
