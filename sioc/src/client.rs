@@ -4,22 +4,24 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use bytestring::ByteString;
 use futures_util::FutureExt;
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SetOnce, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite;
-use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::ack::Acknowledge;
-use crate::engine::{self, Connector};
+use crate::ack::AckSender;
+use crate::binary::{AttachmentsBuilder, MAX_ATTACHMENTS};
+use crate::engine::{ClientMessage, Connector};
 pub use crate::engine::{Transport, WebSocketStream};
-use crate::error::{SessionError, SocketError, TerminalError, TryRecvError};
-use crate::event::Emit;
-use crate::manager::{Backoff, Handles, Shared};
-use crate::marker::{AckId, AckMarker, AckType, BinaryMarker};
-use crate::packet::{ClientPacket, DynEvent, ServerPacket};
+use crate::error::{CloseReason, SessionError, SocketError, TerminalError, TryRecvError};
+use crate::manager::{Backoff, Handle, Message, Shared};
+use crate::marker::{AckId, AckMarker, AckType, EventType, HasBinary, NoBinary};
+use crate::packet::{ClientPacket, DynAckId, DynEvent, ServerPacket};
+use crate::payload::{SerializePayload, ack_to_json, event_to_json};
+use crate::{engine, parser};
 
 /// Queue capacities in items. A single `usize` sets all three. These limits
 /// do not bound bytes or the number of submitted requests awaiting an ack.
@@ -243,18 +245,18 @@ impl ClientBuilder {
 /// must not share the connection.
 #[derive(Debug)]
 pub struct Client {
-    shared: ClientHandle,
+    pub(crate) shared: ClientHandle,
     task: JoinHandle<()>,
     channels: ChannelConfig,
 }
 
 /// Lets the task end with the last namespace once the client drops.
 #[derive(Debug)]
-struct ClientHandle(Arc<Shared>);
+pub(crate) struct ClientHandle(pub Arc<Shared>);
 
 impl Drop for ClientHandle {
     fn drop(&mut self) {
-        self.0.with(crate::manager::Core::drop_client);
+        self.0.with(|core| core.drop_client());
     }
 }
 
@@ -371,8 +373,9 @@ impl SocketBuilder<'_> {
     /// Connects to the namespace, like `Socket.connect`. The server's answer
     /// arrives on the receiver, and events emitted before it wait in the
     /// send buffer. Keep a [`SocketSender`] alive, because dropping the last
-    /// one disconnects the namespace. If an earlier CONNECT for this name
-    /// is still pending, the new CONNECT waits for its answer or session loss.
+    /// one disconnects the namespace. A name can connect again right after it
+    /// disconnected, and its CONNECT then waits until the server has processed
+    /// the earlier one.
     ///
     /// # Errors
     ///
@@ -387,31 +390,29 @@ impl SocketBuilder<'_> {
             sender, receiver, ..
         } = self.client.channels;
         let capacity = Arc::new(Semaphore::new(sender));
-        let closed = CancellationToken::new();
+        let reason = Arc::new(SetOnce::new());
+        let (connection_tx, connection) = watch::channel(0);
         let (packet_tx, packet_rx) = mpsc::channel(receiver);
-        let (end_tx, end_rx) = oneshot::channel();
-        let handles = Handles {
+        let handle = Handle {
             auth: self.auth?,
             capacity: Arc::clone(&capacity),
-            closed: closed.clone(),
+            connection: connection_tx,
+            reason: Arc::clone(&reason),
             packet_tx,
-            end_tx,
         };
         let shared = &self.client.shared.0;
-        shared.with(|core| core.connect(ns.clone(), handles))?;
+        let id = shared.with(|core| core.connect(ns.clone(), handle))?;
         let sender = SocketSender {
             inner: Arc::new(Inner {
                 shared: Arc::clone(shared),
                 ns,
+                id,
                 capacity,
-                closed,
+                connection,
+                reason: Arc::clone(&reason),
             }),
         };
-        let receiver = SocketReceiver {
-            packet_rx,
-            end_rx,
-            terminal_error: None,
-        };
+        let receiver = SocketReceiver { packet_rx, reason };
         Ok((sender, receiver))
     }
 }
@@ -429,15 +430,83 @@ pub struct SocketSender {
 struct Inner {
     shared: Arc<Shared>,
     ns: ByteString,
+    /// Tells this socket from others that use the same name.
+    id: u64,
     capacity: Arc<Semaphore>,
-    closed: CancellationToken,
+    /// The connection that replies can reach, or 0.
+    connection: watch::Receiver<u64>,
+    reason: Arc<SetOnce<CloseReason>>,
 }
 
 impl Inner {
     fn disconnect(&self) {
-        self.shared
-            .with(|core| core.disconnect(&self.ns, &self.capacity));
+        self.shared.with(|core| core.disconnect(&self.ns, self.id));
     }
+
+    fn message(
+        &self,
+        kind: char,
+        id: Option<u64>,
+        payload: &str,
+        attachments: Vec<Bytes>,
+        slot: OwnedSemaphorePermit,
+    ) -> Message {
+        let packet = ClientMessage {
+            text: parser::encode(kind, &self.ns, attachments.len(), id, payload),
+            attachments,
+            receipt: None,
+        };
+        Message {
+            packet,
+            _slot: slot,
+        }
+    }
+
+    async fn event(
+        &self,
+        payload: &str,
+        attachments: Vec<Bytes>,
+        ack_tx: Option<AckSender>,
+    ) -> Result<(), SocketError> {
+        check(payload, &attachments, true)?;
+        let slot = Arc::clone(&self.capacity).acquire_owned().await;
+        let slot = slot.map_err(|_| SocketError::Closed)?;
+        let encode = |id| self.message(parser::EVENT, id, payload, attachments, slot);
+        let waiter = ack_tx.map(Into::into);
+        self.shared
+            .with(|core| core.emit(&self.ns, self.id, waiter, encode))
+    }
+
+    async fn reply(
+        &self,
+        payload: &str,
+        attachments: Vec<Bytes>,
+        DynAckId { id, connection }: DynAckId,
+    ) -> Result<(), SocketError> {
+        check(payload, &attachments, false)?;
+        // The buffer may stay full across a reconnection, which leaves the
+        // reply without a recipient.
+        let mut current = self.connection.clone();
+        let slot = tokio::select! {
+            _ = current.wait_for(|current| *current != connection) => {
+                return Err(SocketError::Closed);
+            }
+            slot = Arc::clone(&self.capacity).acquire_owned() => slot,
+        };
+        let slot = slot.map_err(|_| SocketError::Closed)?;
+        let message = self.message(parser::ACK, Some(id), payload, attachments, slot);
+        self.shared
+            .with(|core| core.reply(&self.ns, self.id, connection, message))
+    }
+}
+
+/// Checks what the server would answer by closing the whole connection.
+fn check(payload: &str, attachments: &[Bytes], event: bool) -> Result<(), SocketError> {
+    let count = attachments.len();
+    if count > MAX_ATTACHMENTS {
+        return Err(SocketError::AttachmentCount { count });
+    }
+    parser::check_payload(payload, count, event).map_err(|_| SocketError::InvalidPayload)
 }
 
 impl Drop for Inner {
@@ -447,98 +516,132 @@ impl Drop for Inner {
 }
 
 impl SocketSender {
-    /// Sends a packet that [`emit`](Self::emit) or
-    /// [`acknowledge`](Self::acknowledge) built. Waits while the send buffer
-    /// is full.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SocketError::AttachmentCount`] for an invalid number of
-    /// attachments and [`SocketError::InvalidBinaryPayload`] for a malformed
-    /// binary header or placeholder. [`SocketError::Closed`] means the
-    /// namespace ended or the reply belongs to a connection that ended.
-    pub async fn send(&self, packet: ClientPacket) -> Result<(), SocketError> {
-        let Inner {
-            shared,
-            ns,
-            capacity,
-            ..
-        } = &*self.inner;
-        let (payload, attachments) = match &packet {
-            ClientPacket::Event {
-                payload,
-                attachments,
-                ..
-            }
-            | ClientPacket::Ack {
-                payload,
-                attachments,
-                ..
-            } => (payload, attachments),
-        };
-        if let Some(attachments) = attachments {
-            let count = attachments.len();
-            if !(1..=crate::binary::MAX_ATTACHMENTS).contains(&count) {
-                return Err(SocketError::AttachmentCount { count });
-            }
-            crate::parser::check_binary(
-                payload,
-                count,
-                matches!(packet, ClientPacket::Event { .. }),
-            )
-            .map_err(|_| SocketError::InvalidBinaryPayload)?;
-        }
-        let slot = Arc::clone(capacity).acquire_owned();
-        let permit = if let ClientPacket::Ack { id, .. } = &packet {
-            let connection = id.connection.as_ref().ok_or(SocketError::Closed)?;
-            tokio::select! {
-                biased;
-                () = connection.cancelled() => return Err(SocketError::Closed),
-                permit = slot => permit,
-            }
-        } else {
-            slot.await
-        }
-        .map_err(|_| SocketError::Closed)?;
-        shared.with(|core| core.send(ns, packet, permit))
-    }
-
     /// Emits an event and returns `()`, or an
     /// [`AckHandle`](crate::ack::AckHandle) when the event expects an ack.
-    /// Success means the client accepted the event, which waits for the
-    /// namespace's confirmation, also across reconnections.
+    /// Waits while the send buffer is full.
+    ///
+    /// Success means the client accepted the event, which leaves once the
+    /// server confirms the namespace, also after a reconnection. Only an ack
+    /// shows that the server handled it. It leaves at most once.
+    ///
+    /// Socket.IO reserves `connect`, `connect_error`, `disconnect`,
+    /// `disconnecting`, `newListener` and `removeListener`. The JavaScript
+    /// server closes the whole connection if it receives one, so an event
+    /// with such a name does not build.
+    ///
+    /// ```rust,compile_fail
+    /// # use sioc::prelude::*;
+    /// #[derive(EventType, SerializePayload)]
+    /// struct Disconnect;
+    ///
+    /// # async fn run(tx: SocketSender) {
+    /// tx.emit(Disconnect).await;
+    /// # }
+    /// # // Only code that may run evaluates the check.
+    /// # type Task = std::pin::Pin<Box<dyn Future<Output = ()>>>;
+    /// # let _: fn(SocketSender) -> Task = |tx| Box::pin(run(tx));
+    /// ```
     ///
     /// # Errors
     ///
-    /// Returns an error if the payload fails to serialize, or any error of
-    /// [`send`](Self::send).
-    pub async fn emit<E, A, B>(&self, event: E) -> Result<E::Output, SocketError>
+    /// Returns [`SocketError::Closed`] once the namespace ended, or an error
+    /// if the payload fails to serialize.
+    pub async fn emit<E>(&self, event: E) -> Result<<E::Ack as AckMarker>::Handle, SocketError>
     where
-        E: Emit<A, B>,
-        A: AckMarker,
-        B: BinaryMarker,
+        E: EventType<Binary = NoBinary> + SerializePayload,
     {
-        let (packet, output) = event.prepare()?;
-        self.send(packet).await?;
-        Ok(output)
+        self.request(event, Vec::new()).await
+    }
+
+    /// Emits the event that `build` returns, with the attachments it adds,
+    /// like [`emit`](Self::emit).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SocketError::AttachmentCount`] without attachments or with
+    /// more than [`MAX_ATTACHMENTS`], or any error of [`emit`](Self::emit).
+    pub async fn emit_binary<E>(
+        &self,
+        build: impl FnOnce(&mut AttachmentsBuilder) -> E,
+    ) -> Result<<E::Ack as AckMarker>::Handle, SocketError>
+    where
+        E: EventType<Binary = HasBinary> + SerializePayload,
+    {
+        let (event, attachments) = attach(build)?;
+        self.request(event, attachments).await
+    }
+
+    async fn request<E: EventType + SerializePayload>(
+        &self,
+        event: E,
+        attachments: Vec<Bytes>,
+    ) -> Result<<E::Ack as AckMarker>::Handle, SocketError> {
+        const { assert!(!is_reserved(E::NAME), "Socket.IO reserves this event name") };
+        let payload = event_to_json(&event)?;
+        drop(event);
+        let (ack_tx, handle) = E::Ack::request();
+        self.inner.event(&payload, attachments, ack_tx).await?;
+        Ok(handle)
     }
 
     /// Replies to a received event. The reply goes only to the connection
-    /// that delivered the event, so after a reconnection it fails with
-    /// [`SocketError::Closed`], unlike socket.io-client, whose callback
+    /// that delivered the event, unlike in socket.io-client, whose callback
     /// writes to whatever connection is current.
     ///
     /// # Errors
     ///
-    /// Returns an error if the payload fails to serialize, or any error of
-    /// [`send`](Self::send).
-    pub async fn acknowledge<T, A, B>(&self, id: AckId<A>, ack: T) -> Result<(), SocketError>
+    /// Returns [`SocketError::Closed`] once that connection ended, or an
+    /// error if the payload fails to serialize.
+    pub async fn acknowledge<A>(&self, id: AckId<A>, ack: A) -> Result<(), SocketError>
     where
-        T: Acknowledge<A, B>,
-        A: AckType,
-        B: BinaryMarker,
+        A: AckType<Binary = NoBinary> + SerializePayload,
     {
-        self.send(ack.into_client_packet(id)?).await
+        let payload = ack_to_json(&ack)?;
+        drop(ack);
+        self.inner.reply(&payload, Vec::new(), id.into_dyn()).await
+    }
+
+    /// Replies with the ack that `build` returns and the attachments it adds,
+    /// like [`acknowledge`](Self::acknowledge).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SocketError::AttachmentCount`] without attachments or with
+    /// more than [`MAX_ATTACHMENTS`], or any error of
+    /// [`acknowledge`](Self::acknowledge).
+    pub async fn acknowledge_binary<A>(
+        &self,
+        id: AckId<A>,
+        build: impl FnOnce(&mut AttachmentsBuilder) -> A,
+    ) -> Result<(), SocketError>
+    where
+        A: AckType<Binary = HasBinary> + SerializePayload,
+    {
+        let (ack, attachments) = attach(build)?;
+        let payload = ack_to_json(&ack)?;
+        drop(ack);
+        self.inner.reply(&payload, attachments, id.into_dyn()).await
+    }
+
+    /// Sends a packet that carries its own JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SocketError::InvalidPayload`] if the protocol does not allow
+    /// the payload, or any error of the typed methods.
+    pub async fn send(&self, packet: ClientPacket) -> Result<(), SocketError> {
+        match packet {
+            ClientPacket::Event {
+                payload,
+                ack_tx,
+                attachments,
+            } => self.inner.event(&payload, attachments, ack_tx).await,
+            ClientPacket::Ack {
+                payload,
+                id,
+                attachments,
+            } => self.inner.reply(&payload, attachments, id).await,
+        }
     }
 
     /// Disconnects the namespace for every clone, like `Socket.disconnect`.
@@ -548,61 +651,63 @@ impl SocketSender {
         self.inner.disconnect();
     }
 
-    /// Waits until the namespace stops accepting packets: after a disconnect
-    /// by either side, a refused CONNECT, or the end of reconnection. A
-    /// reconnection does not end it.
-    pub async fn closed(&self) {
-        self.inner.closed.cancelled().await;
+    /// Waits until the namespace ends and returns why. A reconnection does
+    /// not end it.
+    pub async fn closed(&self) -> CloseReason {
+        self.inner.reason.wait().await.clone()
     }
 }
 
-/// Receives from one namespace. When a packet cannot fit in the receiver,
-/// delivery stalls for every namespace. A ping trapped behind unread data
-/// can then expire the heartbeat. Drain receivers continuously.
+/// Runs the closure of a binary emit or ack.
+fn attach<T>(
+    build: impl FnOnce(&mut AttachmentsBuilder) -> T,
+) -> Result<(T, Vec<Bytes>), SocketError> {
+    let mut builder = AttachmentsBuilder::new();
+    let payload = build(&mut builder);
+    match builder.finish() {
+        empty if empty.is_empty() => Err(SocketError::AttachmentCount { count: 0 }),
+        attachments => Ok((payload, attachments)),
+    }
+}
+
+const fn is_reserved(name: &str) -> bool {
+    matches!(
+        name.as_bytes(),
+        b"connect"
+            | b"connect_error"
+            | b"disconnect"
+            | b"disconnecting"
+            | b"newListener"
+            | b"removeListener"
+    )
+}
+
+/// Receives from one namespace. When it is full, the whole connection waits
+/// for it to take a packet, and after half of the server's `pingTimeout` the
+/// namespace ends with [`CloseReason::Lagged`]. Drain receivers continuously.
 ///
 /// It yields what the server sends, so a reconnection shows up as another
-/// [`ServerPacket::Connect`]. It ends after a server
-/// [`ServerPacket::Disconnect`] or [`ServerPacket::ConnectError`], a client
-/// disconnect, or the end of reconnection. Dropping it does not disconnect
-/// the namespace. When the engine ends, packets that no longer fit in the
-/// receiver are lost.
+/// [`ServerPacket::Connect`]. It ends with the namespace, after the packets it
+/// already holds. Dropping it does not disconnect the namespace.
 ///
 /// See [Typed events and acks](../index.html#typed-events-and-acks).
 #[derive(Debug)]
 pub struct SocketReceiver {
     packet_rx: mpsc::Receiver<ServerPacket>,
-    end_rx: oneshot::Receiver<Result<ServerPacket, TerminalError>>,
-    terminal_error: Option<TerminalError>,
+    reason: Arc<SetOnce<CloseReason>>,
 }
 
 impl SocketReceiver {
-    /// Returns the last connection failure after [`recv`](Self::recv) or
-    /// [`listen`](Self::listen) returns `None`, or [`try_recv`](Self::try_recv)
-    /// reports disconnection. Returns `None` before then, on local disconnect,
-    /// or when the server ended just this namespace.
+    /// Returns why the namespace ended, or `None` while it is open. Packets
+    /// may still wait in the receiver.
     #[must_use]
-    pub fn terminal_error(&self) -> Option<TerminalError> {
-        self.terminal_error
-    }
-
-    // Handles::end sends the final result before dropping the packet sender.
-    // Once the queue drains, the oneshot is ready or closed.
-    fn finish(&mut self) -> Option<ServerPacket> {
-        match self.end_rx.try_recv().ok()? {
-            Ok(packet) => Some(packet),
-            Err(error) => {
-                self.terminal_error = Some(error);
-                None
-            }
-        }
+    pub fn close_reason(&self) -> Option<&CloseReason> {
+        self.reason.get()
     }
 
     /// Receives the next packet, or `None` at the end. Cancel safe.
     pub async fn recv(&mut self) -> Option<ServerPacket> {
-        if let Some(packet) = self.packet_rx.recv().await {
-            return Some(packet);
-        }
-        self.finish()
+        self.packet_rx.recv().await
     }
 
     /// Receives the next packet without waiting.
@@ -612,18 +717,11 @@ impl SocketReceiver {
     /// Returns [`TryRecvError::Empty`] while no packet is ready, or
     /// [`TryRecvError::Disconnected`] at the end.
     pub fn try_recv(&mut self) -> Result<ServerPacket, TryRecvError> {
-        match self.packet_rx.try_recv() {
-            Ok(packet) => Ok(packet),
-            Err(mpsc::error::TryRecvError::Empty) => Err(TryRecvError::Empty),
-            Err(mpsc::error::TryRecvError::Disconnected) => {
-                self.finish().ok_or(TryRecvError::Disconnected)
-            }
-        }
+        self.packet_rx.try_recv()
     }
 
     /// Returns how many packets wait in the queue that
-    /// [`ChannelConfig::receiver`] bounds. A final `Disconnect` or
-    /// `ConnectError` waits outside it.
+    /// [`ChannelConfig::receiver`] bounds.
     #[must_use]
     pub fn len(&self) -> usize {
         self.packet_rx.len()

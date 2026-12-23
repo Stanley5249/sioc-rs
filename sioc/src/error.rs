@@ -1,14 +1,17 @@
 //! Error types. Each fallible call returns its own type, and [`enum@Error`]
 //! gathers them for applications that want one.
 //!
-//! The client logs connection attempts. After the receiver ends, inspect
-//! [`SocketReceiver::terminal_error`](crate::client::SocketReceiver::terminal_error).
+//! The client logs connection attempts. A [`CloseReason`] tells why a
+//! namespace ended.
 
 use bytestring::ByteString;
 use thiserror::Error;
+pub use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::oneshot;
 use tokio::time::error::Elapsed;
 use tokio_tungstenite::tungstenite;
+
+use crate::packet::ConnectError;
 
 /// Shorthand result type defaulting to [`enum@Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -69,9 +72,11 @@ pub enum SocketError {
     /// by closing the whole connection.
     #[error("auth payload is not a JSON object")]
     Auth,
-    /// A binary packet has a malformed payload or an invalid placeholder.
-    #[error("invalid binary payload or attachment index")]
-    InvalidBinaryPayload,
+    /// An event must be a JSON array that starts with a name and an ack must
+    /// be a JSON array, with a valid index in each placeholder. The server
+    /// closes the whole connection on anything else.
+    #[error("invalid payload or attachment index")]
+    InvalidPayload,
     /// A binary packet has no attachments or more than
     /// [`MAX_ATTACHMENTS`](crate::binary::MAX_ATTACHMENTS).
     #[error("invalid attachment count: {count}")]
@@ -109,11 +114,16 @@ pub enum EventError {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum AckError {
-    /// The namespace closed or the connection dropped before the server
-    /// answered.
-    #[error("socket closed before the ack arrived")]
-    Closed(#[from] oneshot::error::RecvError),
-    /// The deadline passed before the server answered.
+    /// The namespace ended before the event left, so emitting it again cannot
+    /// repeat it.
+    #[error("the event was not sent")]
+    NotSent,
+    /// The connection or the namespace ended before the server answered. The
+    /// server may have handled the event.
+    #[error("the connection ended before the ack arrived")]
+    Lost,
+    /// The deadline passed before the server answered. The event may still
+    /// arrive.
     #[error("ack timed out")]
     Timeout(#[from] Elapsed),
     /// The payload failed to deserialize.
@@ -144,8 +154,36 @@ pub enum AttachmentsError {
     },
 }
 
+impl From<oneshot::error::RecvError> for AckError {
+    fn from(_: oneshot::error::RecvError) -> Self {
+        Self::Lost
+    }
+}
+
+/// Why a namespace ended.
+#[derive(Clone, Debug, Error)]
+#[non_exhaustive]
+pub enum CloseReason {
+    /// This client disconnected, dropped every sender or stopped its runtime.
+    #[error("disconnected by this client")]
+    Local,
+    /// The server disconnected the namespace.
+    #[error("disconnected by the server")]
+    Server,
+    /// The server refused the namespace.
+    #[error("refused by the server: {0}")]
+    Refused(ConnectError),
+    /// The receiver was full and took nothing for half of the server's
+    /// `pingTimeout`. Waiting longer would cost every namespace its
+    /// connection.
+    #[error("the receiver stayed full")]
+    Lagged,
+    /// The connection failed and no attempt was left.
+    #[error("connection failed: {0}")]
+    Connection(TerminalError),
+}
+
 /// The last connection failure when retries were disabled or exhausted.
-/// A namespace refusal arrives separately as [`ServerPacket::ConnectError`](crate::packet::ServerPacket::ConnectError).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
 #[non_exhaustive]
 pub enum TerminalError {
@@ -167,20 +205,6 @@ pub enum TerminalError {
     /// The peer ended the session.
     #[error("the server closed the session")]
     PeerClosed,
-}
-
-/// Why [`SocketReceiver::try_recv`](crate::client::SocketReceiver::try_recv)
-/// returned no packet.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
-pub enum TryRecvError {
-    /// No packet is ready yet.
-    #[error("no packet is ready")]
-    Empty,
-    /// The receiver ended. Its
-    /// [`terminal_error`](crate::client::SocketReceiver::terminal_error)
-    /// tells whether a connection failure ended it.
-    #[error("the receiver ended")]
-    Disconnected,
 }
 
 /// Only static protocol details and sanitized failures reach the manager.

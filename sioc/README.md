@@ -22,9 +22,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (client_tx, mut server_rx) = client.socket().connect()?;
     match server_rx.recv().await {
         Some(ServerPacket::Connect(info)) => println!("connected as {}", info.sid),
-        Some(ServerPacket::ConnectError(error)) => eprintln!("refused: {error}"),
-        None => eprintln!("connection ended: {:?}", server_rx.terminal_error()),
-        _ => eprintln!("unexpected packet before confirmation"),
+        Some(ServerPacket::Event(_)) => unreachable!("events follow the confirmation"),
+        None => eprintln!("not connected: {:?}", server_rx.close_reason()),
     }
     drop(client_tx);
     client.join().await;
@@ -34,11 +33,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Keep a sender alive while receiving events. Dropping the last sender disconnects the namespace. `join` waits for all namespaces and the transport to close.
 
-Use `recv` to check whether the server accepted the namespace. A successful `emit` means the client accepted the event for delivery. After a connection loss, the client sends only buffered events that never reached the engine and whose namespace handles remain live. The typed event loop below uses `listen`, which skips confirmations and refusals.
+Use `recv` to check whether the server accepted the namespace. The typed event loop below uses `listen`, which skips confirmations. A successful `emit` means the client accepted the event for delivery. The client sends each event at most once, in order, and keeps events that never left for the next connection.
 
-After EOF, `terminal_error()` reports the last connection failure if retries ran out or were disabled. Set `RUST_LOG=sioc=warn` with a tracing subscriber to see failed attempts.
+When `recv` returns `None`, `close_reason()` tells why the namespace ended. Set `RUST_LOG=sioc=warn` with a tracing subscriber to see failed connection attempts.
 
-Drain every receiver. Queue capacities count items, so applications must limit payload sizes and the number of requests awaiting an ack. One full receiver can stall all namespaces, and packets that still cannot fit when the session ends are lost.
+Read every receiver continuously. One full receiver pauses all namespaces of the client, and if it stays full for half of the server's `pingTimeout`, its namespace ends. Queue capacities count items, so applications must limit payload sizes and the number of requests awaiting an ack.
 
 ## Typed events and acks
 
@@ -108,7 +107,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-An ack timeout leaves the event queued if the client has yet to send it. Retrying may repeat the operation.
+An ack timeout leaves the event queued if the client has yet to send it, so retrying may repeat the operation. Only `AckError::NotSent` tells that the event never left.
 
 ### Reply to a server event
 
@@ -144,7 +143,7 @@ struct Image {
 }
 
 async fn send_image(client_tx: &SocketSender, png: Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
-    client_tx.emit(|files: &mut AttachmentsBuilder| Image {
+    client_tx.emit_binary(|files| Image {
         name: "crab.png".into(),
         data: files.attach(png.into()),
     })

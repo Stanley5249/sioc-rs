@@ -3,7 +3,6 @@
 use bytes::Bytes;
 use serde_json::json;
 use sioc::error::EventError;
-use sioc::packet::ClientPacket;
 use sioc::prelude::*;
 
 #[derive(Debug, PartialEq, EventType, SerializePayload, DeserializePayload)]
@@ -47,32 +46,6 @@ struct Saved {
 #[sioc(strict)]
 struct StrictAck(bool);
 
-#[derive(Debug, AckType, SerializePayload, DeserializePayload)]
-#[sioc(ack(binary))]
-struct BinaryAck(Placeholder);
-
-#[test]
-fn binary_reply_preserves_id_payload_and_attachment() {
-    let id = HasAck::<BinaryAck>::parse(DynEvent::new("[]", Some(7)).id).unwrap();
-    let data = Bytes::from_static(b"reply");
-    let reply = |builder: &mut AttachmentsBuilder| BinaryAck(builder.attach(data.clone()));
-    let ClientPacket::Ack {
-        id,
-        payload,
-        attachments,
-    } = reply.into_client_packet(id).unwrap()
-    else {
-        panic!("expected an ack");
-    };
-    assert_eq!(id.get(), 7);
-    let ack = Ack::<BinaryAck>::try_from(DynAck {
-        payload,
-        attachments,
-    })
-    .unwrap();
-    assert_eq!(ack.payload.0.get(&ack.attachments).unwrap(), &data);
-}
-
 #[derive(Debug, EventType, DeserializePayload)]
 #[sioc(event(ack = "Saved", binary))]
 struct Upload(Placeholder);
@@ -96,6 +69,10 @@ where
     assert_eq!(event_to_json(event).unwrap(), json);
     assert_eq!(event_from_json::<E>(json).unwrap(), *event);
 }
+
+#[derive(Debug, AckType, SerializePayload, DeserializePayload)]
+#[sioc(ack(binary))]
+struct BinaryAck(Placeholder);
 
 #[test]
 fn events_are_named_arrays_of_their_fields() {
@@ -176,7 +153,7 @@ fn routers_dispatch_by_name() {
     ));
 
     let mut upload = DynEvent::new(r#"["upload",{"_placeholder":true,"num":0}]"#, Some(4));
-    upload.attachments = Some(vec![Bytes::from_static(b"x")]);
+    upload.attachments = vec![Bytes::from_static(b"x")];
     let Router::Upload(upload) = Router::try_from(upload).unwrap() else {
         panic!("expected an upload");
     };
@@ -209,7 +186,7 @@ fn routers_dispatch_by_name() {
 fn routers_check_the_policies() {
     let upload = r#"["upload",{"_placeholder":true,"num":0}]"#;
     let mut with_attachments = DynEvent::new(r#"["hello"]"#, None);
-    with_attachments.attachments = Some(Vec::new());
+    with_attachments.attachments = vec![Bytes::new()];
     for (event, expected) in [
         (DynEvent::new(r#"["hello"]"#, Some(1)), "UnexpectedAckId"),
         (DynEvent::new(upload, None), "MissingAckId"),
