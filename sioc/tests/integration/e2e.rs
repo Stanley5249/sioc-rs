@@ -19,7 +19,7 @@ use bytes::Bytes;
 use sioc::error::CloseReason;
 use sioc::prelude::*;
 
-use self::fixtures::{Count, Server};
+use self::fixtures::{Count, Server, Total};
 
 const FLOOD: u32 = 2_000;
 /// Every case takes well under a second, so this only turns a hang into a
@@ -54,6 +54,9 @@ struct Answer(u32);
 struct Question(u32);
 #[derive(Debug, EventType, SerializePayload)]
 struct CloseEngine;
+#[derive(Debug, EventType, SerializePayload)]
+#[sioc(event(ack = "Total"))]
+struct HangUp;
 #[derive(Debug, EventType, DeserializePayload)]
 struct Upgraded;
 #[derive(Debug, EventRouter)]
@@ -160,6 +163,23 @@ async fn echo_while_receiving_full() {
             FLOOD
         );
         fixtures::finish(client, tx, rx).await;
+    })
+    .await;
+}
+
+/// Dropping the only sender mid-flood still ends the client.
+#[tokio::test]
+#[ignore = "requires bun; run just test-e2e"]
+async fn drop_sender_mid_flood() {
+    run(&PRESSURE, async |server: &Server, transport, capacity| {
+        let client = server.client(transport, capacity);
+        let (tx, mut rx) = fixtures::connected(&client, "/").await;
+        tx.emit(Flood(FLOOD)).await.unwrap();
+        assert!(matches!(rx.recv().await, Some(ServerPacket::Event(_))));
+        drop(tx);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        client.join().await;
+        drain.await.unwrap();
     })
     .await;
 }
@@ -303,6 +323,54 @@ async fn engine_close_reconnects() {
 
         // The server sees a new socket, which has seen nothing yet.
         assert_eq!(tx.emit(Count).await.unwrap().await.unwrap().payload.0, 0);
+        fixtures::finish(client, tx, rx).await;
+    })
+    .await;
+}
+
+/// The server refuses the CONNECT resent after a reconnection, which closes
+/// only that namespace.
+#[tokio::test]
+#[ignore = "requires bun; run just test-e2e"]
+async fn refused_reconnection_closes_namespace() {
+    run(&ORDINARY, async |server: &Server, transport, capacity| {
+        let client = server.client(transport, capacity);
+        let (tx, mut rx) = fixtures::connected(&client, "/").await;
+        let auth = serde_json::json!({ "token": format!("{transport:?}-{capacity}") });
+        let (once_tx, mut once_rx) = client
+            .socket()
+            .namespace("/once")
+            .auth(&auth)
+            .connect()
+            .unwrap();
+        next_connect(&mut once_rx).await;
+
+        tx.emit(CloseEngine).await.unwrap();
+        next_connect(&mut rx).await;
+        assert!(once_rx.recv().await.is_none());
+        assert!(matches!(
+            once_rx.close_reason(),
+            Some(CloseReason::Refused(error)) if error.message == "used"
+        ));
+        assert!(matches!(
+            once_tx.emit(Count).await,
+            Err(sioc::error::SocketError::Closed)
+        ));
+        fixtures::finish(client, tx, rx).await;
+    })
+    .await;
+}
+
+/// An ack the server never sent fails when the session drops.
+#[tokio::test]
+#[ignore = "requires bun; run just test-e2e"]
+async fn pending_ack_fails_on_drop() {
+    run(&ORDINARY, async |server: &Server, transport, capacity| {
+        let client = server.client(transport, capacity);
+        let (tx, mut rx) = fixtures::connected(&client, "/").await;
+        let handle = tx.emit(HangUp).await.unwrap();
+        assert!(matches!(handle.await, Err(sioc::error::AckError::Lost)));
+        next_connect(&mut rx).await;
         fixtures::finish(client, tx, rx).await;
     })
     .await;
