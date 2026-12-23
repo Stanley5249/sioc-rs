@@ -54,7 +54,7 @@ This repository records the current decisions. The cited issues, pull requests a
 
 - A receiver records the final connection failure after EOF. A status code can tell a caller to refresh credentials or correct a path, without exposing a backend error, request URL or response body.
 - Errors are plain `thiserror` types without `miette`. Diagnostic codes and help text added a dependency tree to every build for messages an application rarely shows.
-- A zero channel capacity panics in `open`, like `tokio::sync::mpsc::channel`, because it is a programming error, not a runtime condition.
+- A zero or oversized channel capacity panics in `open`, like `tokio::sync::mpsc::channel`, because it is a programming error, not a runtime condition.
 
 ## Binary
 
