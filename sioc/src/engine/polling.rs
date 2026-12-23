@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use bytestring::ByteString;
-use futures_util::future::{Either, select};
+use futures_util::future::Either;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 #[cfg(verus_only)]
@@ -191,7 +191,7 @@ where
     W: Future<Output = Result<Flow, SessionError>>,
 {
     proof! { broadcast use boxed_future; }
-    let (deadline, write) = match select(Box::pin(read), Box::pin(write)).await {
+    let (deadline, write) = match io::race(Box::pin(read), Box::pin(write)).await {
         Either::Left((deadline, write)) => (deadline?, write),
         Either::Right((flow, _)) => {
             flow?;
@@ -225,7 +225,7 @@ where
     P: Future<Output = Result<T, SessionError>>,
 {
     proof! { broadcast use boxed_future; }
-    let (probed, polls) = match select(Box::pin(polls), Box::pin(probe)).await {
+    let (probed, polls) = match io::race(Box::pin(polls), Box::pin(probe)).await {
         Either::Left((flow, _)) => {
             flow?;
             return Ok(None);
@@ -496,7 +496,7 @@ mod tests {
         let (reader, writer) = channels(&handshake, server_tx, client_rx, watch::channel(0).0);
         Rig {
             listener,
-            http: io::http(&config(&url), Some("1")).unwrap(),
+            http: io::http(&config(&url, 4), Some("1")).unwrap(),
             reader,
             writer,
             client_tx,

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use bytestring::ByteString;
+use futures_util::future::Either;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use tokio::sync::{mpsc, watch};
@@ -42,6 +43,22 @@ pub(crate) async fn before<F: Future>(
     match tokio::time::timeout_at(deadline, future).await {
         Ok(out) => Ok(out),
         Err(_) => Err(TerminalError::HeartbeatTimeout.into()),
+    }
+}
+
+/// Waits for the first of two futures and returns the other as it is. Polls
+/// them in a random order, because the one that goes first may use up Tokio's
+/// budget for the task each time and leave none for the other.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(out => ensures raced(a, b, out)))]
+pub(crate) async fn race<A, B>(mut a: A, mut b: B) -> Either<(A::Output, B), (B::Output, A)>
+where
+    A: Future + Unpin,
+    B: Future + Unpin,
+{
+    tokio::select! {
+        out = &mut a => Either::Left((out, b)),
+        out = &mut b => Either::Right((out, a)),
     }
 }
 

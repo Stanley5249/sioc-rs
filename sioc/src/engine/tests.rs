@@ -35,21 +35,25 @@ pub(super) fn message(text: impl Into<String>, attachments: Vec<Bytes>) -> Clien
     }
 }
 
-pub(super) fn config(url: &str) -> Arc<Config> {
+pub(super) fn config(url: &str, capacity: usize) -> Arc<Config> {
     Arc::new(Config {
         url: Url::parse(url).unwrap(),
         http: reqwest::Client::builder().no_proxy().build().unwrap(),
         connector: Connector(Box::new(|url| connect(url).boxed())),
         transport: Transport::WebSocket,
-        capacity: 4,
+        capacity,
     })
 }
 
 /// Connects an engine to a server that answers the handshake with `first`.
 async fn serve(first: String) -> (Result<Engine, SessionError>, Server) {
+    serve_with(first, 4).await
+}
+
+async fn serve_with(first: String, capacity: usize) -> (Result<Engine, SessionError>, Server) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/socket.io/", listener.local_addr().unwrap());
-    let config = config(&url);
+    let config = config(&url, capacity);
     let server = async {
         let (tcp, _) = listener.accept().await.unwrap();
         let mut server = tokio_tungstenite::accept_async(tcp).await.unwrap();
@@ -243,4 +247,37 @@ async fn a_session_that_ends_otherwise_still_sends_a_close_frame() {
         Ok(Err(SessionError::Failure(TerminalError::HeartbeatTimeout)))
     ));
     assert!(matches!(next(&mut server).await.unwrap(), Frame::Close(_)));
+}
+
+/// Reads that never wait use up Tokio's budget for the task each time, and the
+/// other direction must still get its turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_flood_from_the_server_does_not_hold_up_writes() {
+    let (engine, server) = serve_with(handshake_packet(60_000, 60_000), 4096).await;
+    let Engine {
+        client_tx,
+        mut server_rx,
+        task: _task,
+        ..
+    } = engine.unwrap();
+    let (mut sink, mut source) = server.split();
+    let flood = async {
+        while sink.feed(Frame::text("4x")).await.is_ok() {}
+        panic!("the session ended");
+    };
+    let drain = async {
+        while server_rx.recv().await.is_some() {}
+        panic!("the session ended");
+    };
+    let write = async {
+        for _ in 0..100 {
+            client_tx.send(message("y", vec![])).await.unwrap();
+            assert_eq!(next(&mut source).await.unwrap(), Frame::text("4y"));
+        }
+    };
+    tokio::select! {
+        () = flood => {}
+        () = drain => {}
+        done = tokio::time::timeout(Duration::from_secs(5), write) => done.unwrap(),
+    }
 }
