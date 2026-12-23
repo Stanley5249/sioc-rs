@@ -138,6 +138,18 @@ impl<H, M, W> Name<H, M, W> {
         }
     }
 
+    /// P3 and A5: a request that went out left its waiter behind, unless that
+    /// gave up. Nothing else that goes out touches the waiters.
+    pub(crate) open spec fn waits(self, old: Self) -> bool {
+        match (old.wire, old.socket) {
+            (Wire::Connected { .. }, Some(socket)) => match socket.unsent@[0].1 {
+                Kind::Request(id, waiter) => registered(old.acks(), id, waiter, self.acks()),
+                _ => self.acks() == old.acks(),
+            },
+            _ => self.acks() == old.acks(),
+        }
+    }
+
     /// Holds between any two steps of the name.
     pub(crate) open spec fn wf(self) -> bool {
         &&& self@.valid()
@@ -298,6 +310,7 @@ impl<H, M, W> Core<H, M, W> {
         let (after, message) = old.names@[at]@.write(self.next_id);
         &&& self.names@ == old.names@.remove(at).push(self.names@.last())
         &&& self.names@.last().step(old.names@[at], after)
+        &&& self.names@.last().waits(old.names@[at])
         &&& out.shows(message, old.names@[at])
     }
 

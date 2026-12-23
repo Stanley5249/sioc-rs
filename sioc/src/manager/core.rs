@@ -221,6 +221,7 @@ impl<H: Handle, M, W: Waiter> Name<H, M, W> {
         ensures ({
             let (after, message) = old(self)@.write(*final(next_id));
             &&& final(self).step(*old(self), after)
+            &&& final(self).waits(*old(self))
             &&& out is Some && out->0.shows(message, *old(self))
             &&& *final(next_id) >= *old(next_id)
         })))]
