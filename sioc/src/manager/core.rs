@@ -547,9 +547,7 @@ impl<H: Handle, M, W: Waiter> Core<H, M, W> {
         waiter: Option<W>,
         encode: impl FnOnce(Option<u64>) -> M,
     ) -> Result<(), SocketError> {
-        let Some(at) = self.owned(ns, socket) else {
-            return Err(SocketError::Closed);
-        };
+        let at = self.owned(ns, socket).ok_or(SocketError::Closed)?;
         let accepted = match waiter {
             Some(waiter) => {
                 let id = fresh(&mut self.next_id);
@@ -579,9 +577,7 @@ impl<H: Handle, M, W: Waiter> Core<H, M, W> {
         to: u64,
         message: M,
     ) -> Result<(), SocketError> {
-        let Some(at) = self.owned(ns, socket) else {
-            return Err(SocketError::Closed);
-        };
+        let at = self.owned(ns, socket).ok_or(SocketError::Closed)?;
         if !matches!(self.names[at].wire, Wire::Connected { connection, .. } if connection == to) {
             return Err(SocketError::Closed);
         }
@@ -669,18 +665,7 @@ impl<H: Handle, M, W: Waiter> Core<H, M, W> {
 
     #[cfg_attr(verus_only, verus_spec(wanted => ensures wanted == self.needs_engine()))]
     fn wanted(&self) -> bool {
-        let mut at = 0;
-        #[cfg_attr(verus_only, verus_spec(
-            invariant at <= self.names@.len(), forall|i| 0 <= i < at ==> !(#[trigger] self.names@[i])@.needs_engine(),
-            decreases self.names@.len() - at,
-        ))]
-        while at < self.names.len() {
-            if self.names[at].needs_engine() {
-                return true;
-            }
-            at += 1;
-        }
-        false
+        self.names.iter().any(Name::needs_engine)
     }
 
     #[cfg_attr(verus_only, verus_spec(requires old(self).wf(), ensures
@@ -741,22 +726,10 @@ impl<H: Handle, M, W: Waiter> Core<H, M, W> {
         out is None ==> !self.has_ready(),
     ))]
     fn next_ready(&self) -> Option<usize> {
-        if !matches!(self.engine, Engine::Open) {
-            return None;
+        match self.engine {
+            Engine::Open => self.names.iter().position(Name::ready),
+            _ => None,
         }
-        let mut at = 0;
-        #[cfg_attr(verus_only, verus_spec(
-            invariant self.engine is Open, at <= self.names@.len(),
-                forall|i| 0 <= i < at ==> !(#[trigger] self.names@[i])@.ready(),
-            decreases self.names@.len() - at,
-        ))]
-        while at < self.names.len() {
-            if self.names[at].ready() {
-                return Some(at);
-            }
-            at += 1;
-        }
-        None
     }
 
     #[cfg_attr(verus_only, verus_spec(ready => ensures ready == self.has_ready()))]

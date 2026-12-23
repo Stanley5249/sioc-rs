@@ -33,15 +33,9 @@ pub(crate) struct Handshake {
 impl Handshake {
     #[cfg_attr(verus_only, verus_verify)]
     pub(crate) fn offers_websocket(&self) -> bool {
-        let mut at = 0;
-        #[cfg_attr(verus_only, verus_spec(decreases self.upgrades.len() - at))]
-        while at < self.upgrades.len() {
-            if self.upgrades[at].as_str() == "websocket" {
-                return true;
-            }
-            at += 1;
-        }
-        false
+        self.upgrades
+            .iter()
+            .any(|name| name.as_str() == "websocket")
     }
 }
 

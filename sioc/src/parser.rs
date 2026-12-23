@@ -155,11 +155,11 @@ impl Decoder {
 }
 
 /// What a packet says, apart from its attachments and JSON.
-pub(crate) open spec fn reads(out: (ByteString, Decoded, usize), frame: Frame) -> bool {
-    &&& ns_text(out.0) == frame.ns
-    &&& out.2 == frame.attachments
-    &&& match attached(out.1) { Some(attachments) => attachments.len() == 0, None => out.2 == 0 }
-    &&& match out.1 {
+spec fn reads(out: Pending, frame: Frame) -> bool {
+    &&& ns_text(out.ns) == frame.ns
+    &&& out.remaining == frame.attachments
+    &&& match attached(out.packet) { Some(attachments) => attachments.len() == 0, None => out.remaining == 0 }
+    &&& match out.packet {
         Decoded::Connect(_) => frame.kind == '0',
         Decoded::Disconnect => frame.kind == '1',
         Decoded::Event(event) => frame.kind == '2' && ns_text(event.payload) == frame.data
@@ -201,19 +201,8 @@ impl Decoder {
         &mut self,
         message: ServerMessage,
     ) -> Result<Option<(ByteString, Decoded)>, SessionError> {
-        match (message, self.pending.take()) {
-            (ServerMessage::Text(text), None) => {
-                let (ns, packet, remaining) = decode(&text)?;
-                if remaining == 0 {
-                    return Ok(Some((ns, packet)));
-                }
-                self.pending = Some(Pending {
-                    ns,
-                    packet,
-                    remaining,
-                });
-                Ok(None)
-            }
+        let pending = match (message, self.pending.take()) {
+            (ServerMessage::Text(text), None) => decode(&text)?,
             (ServerMessage::Binary(bytes), Some(mut pending)) => {
                 match &mut pending.packet {
                     Decoded::Event(event) => event.attachments.push(bytes),
@@ -221,27 +210,30 @@ impl Decoder {
                     _ => unreachable!("only events and acks have attachments"),
                 }
                 pending.remaining -= 1;
-                if pending.remaining == 0 {
-                    return Ok(Some((pending.ns, pending.packet)));
-                }
-                self.pending = Some(pending);
-                Ok(None)
+                pending
             }
             (ServerMessage::Text(_), Some(_)) => {
-                Err(protocol("text while reassembling a binary packet"))
+                return Err(protocol("text while reassembling a binary packet"));
             }
-            (ServerMessage::Binary(_), None) => Err(protocol("binary without a binary packet")),
+            (ServerMessage::Binary(_), None) => {
+                return Err(protocol("binary without a binary packet"));
+            }
+        };
+        if pending.remaining == 0 {
+            return Ok(Some((pending.ns, pending.packet)));
         }
+        self.pending = Some(pending);
+        Ok(None)
     }
 }
 
 /// Decodes one text packet and returns its attachment count, like
 /// `Decoder.decodeString`.
 #[cfg_attr(verus_only, verus_spec(out => ensures
-    out is Ok ==> out->Ok_0.2 <= MAX_ATTACHMENTS,
+    out is Ok ==> out->Ok_0.remaining <= MAX_ATTACHMENTS,
     out is Ok ==> wire::parse(ns_text(*text)) is Some && reads(out->Ok_0, wire::parse(ns_text(*text))->0),
 ))]
-fn decode(text: &ByteString) -> Result<(ByteString, Decoded, usize), SessionError> {
+fn decode(text: &ByteString) -> Result<Pending, SessionError> {
     let Some((kind, mut rest)) = text::pop(text.as_str()) else {
         return Err(protocol("empty packet"));
     };
@@ -282,7 +274,7 @@ fn decode(text: &ByteString) -> Result<(ByteString, Decoded, usize), SessionErro
         check_payload(data.as_str(), attachments, matches!(kind, '2' | '5'))?;
     }
 
-    let decoded = match kind {
+    let packet = match kind {
         '0' => Decoded::Connect(serde_json::from_str(data.as_str())?),
         '1' if data.as_str().is_empty() && id.is_none() => Decoded::Disconnect,
         '1' => return Err(protocol("unexpected data on DISCONNECT")),
@@ -304,7 +296,11 @@ fn decode(text: &ByteString) -> Result<(ByteString, Decoded, usize), SessionErro
         '4' => Decoded::ConnectError(serde_json::from_str(data.as_str())?),
         _ => return Err(protocol("unknown Socket.IO packet type")),
     };
-    Ok((ns, decoded, attachments))
+    Ok(Pending {
+        ns,
+        packet,
+        remaining: attachments,
+    })
 }
 
 /// An event or ack that no server answers by closing the connection (C4).

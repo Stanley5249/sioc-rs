@@ -88,36 +88,18 @@ pub fn ack_from_json<A: AckType + DeserializePayload>(json: &str) -> Result<A, P
 /// Returns an error if the payload is not an array that starts with a
 /// string.
 pub fn event_name(json: &str) -> Result<String, PayloadError> {
-    struct First;
+    from_json_seed(json, Fields(None, PhantomData)).map(|First(name)| name)
+}
 
-    impl<'de> Visitor<'de> for First {
-        type Value = String;
+struct First(String);
 
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("an event array")
-        }
-
-        fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<String, S::Error> {
-            let name = seq
-                .next_element()?
-                .ok_or_else(|| de::Error::invalid_length(0, &"an event name"))?;
-            while seq.next_element::<de::IgnoredAny>()?.is_some() {}
-            Ok(name)
-        }
+impl DeserializePayload for First {
+    fn deserialize_payload<'de, S: SeqAccess<'de>>(seq: &mut S) -> Result<Self, S::Error> {
+        let name = seq.next_element()?;
+        <()>::deserialize_payload(seq)?;
+        name.map(Self)
+            .ok_or_else(|| de::Error::invalid_length(0, &"an event name"))
     }
-
-    impl<'de> DeserializeSeed<'de> for First {
-        type Value = String;
-
-        fn deserialize<D: de::Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> Result<String, D::Error> {
-            deserializer.deserialize_seq(self)
-        }
-    }
-
-    from_json_seed(json, First)
 }
 
 pub(crate) fn to_json<T: serde::Serialize>(value: &T) -> Result<String, PayloadError> {
