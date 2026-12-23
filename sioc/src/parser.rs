@@ -289,15 +289,17 @@ mod tests {
         };
         assert_eq!((&*ns, &*ack.payload), ("/", "[1]"));
 
-        let (_, Decoded::Packet(ServerPacket::ConnectError(error))) =
-            add(text(r#"4{"message":"no","data":1}"#))
-        else {
-            panic!("expected a connect error");
-        };
-        assert_eq!(
-            (&*error.message, &error.extra["data"]),
-            ("no", &serde_json::json!(1))
-        );
+        for (packet, message, data) in [
+            (r#"4{"message":"no","data":1}"#, "no", Some(1)),
+            (r#"4{"data":1}"#, "", Some(1)),
+            (r#"4"no""#, "no", None),
+        ] {
+            let (_, Decoded::Packet(ServerPacket::ConnectError(error))) = add(text(packet)) else {
+                panic!("expected a connect error");
+            };
+            assert_eq!(error.message, message);
+            assert_eq!(error.extra.get("data"), data.map(Into::into).as_ref());
+        }
     }
 
     #[test]
@@ -308,6 +310,7 @@ mod tests {
             "é",
             "🦀[]",
             "0not json",
+            "4[]",
             "3[]",
             "1/a,{}",
             "51-[]",
