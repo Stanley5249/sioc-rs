@@ -1,70 +1,78 @@
-//! Runs the real [`Core`] under Loom, which tries every interleaving of
-//! handles and a driver that shares it like `Shared` does. A lost wakeup
-//! shows up as a deadlock.
+//! Runs the real [`Core`] and [`Shared`] under Loom, which tries every
+//! interleaving of handles and a driver. A lost wakeup shows up as a deadlock.
 //!
 //! Loom cannot look into Tokio, so Loom's `Notify` stands in for Tokio's. Both
 //! store one permit for one waiter.
 
-use loom::sync::{Arc, Mutex, Notify};
+use loom::sync::Arc;
 use loom::thread;
 
-use super::checker::{Inbox, NAMES, Request};
+use super::conformance::{Inbox, NAMES};
 use super::core::{Core, Step, Write};
 use crate::parser::Decoded;
 
-struct Shared {
-    core: Mutex<Core<Inbox, (), Request>>,
-    wake: Notify,
-}
+#[expect(clippy::duplicate_mod, reason = "Loom replaces its lock and wakeup")]
+#[path = "shared.rs"]
+mod shared;
 
-impl Shared {
-    /// Changes the core and then wakes the driver.
-    fn with<R>(&self, f: impl FnOnce(&mut Core<Inbox, (), Request>) -> R) -> R {
-        let result = f(&mut self.core.lock().unwrap());
-        self.wake.notify();
-        result
-    }
+mod sync {
+    pub use loom::sync::{Mutex, MutexGuard};
 
-    /// Takes one step per lock until the core has nothing to do, and returns
-    /// whether it is done for good.
-    fn settle(&self) -> bool {
-        loop {
-            let mut core = self.core.lock().unwrap();
-            match core.step() {
-                Step::Open => core.opened(),
-                Step::Finish => return true,
-                Step::Wait if core.has_message() => match core.next_message().unwrap() {
-                    Write::Connect(ns, _) => {
-                        let connect = serde_json::from_str(r#"{"sid":""}"#).unwrap();
-                        core.receive(&ns, Decoded::Connect(connect), 1);
-                    }
-                    Write::Message(()) => {}
-                    Write::Disconnect(_, receipt) => core.processed(receipt),
-                },
-                Step::Wait => return false,
-                Step::Cancel | Step::Close => {}
-            }
+    pub struct Notify(loom::sync::Notify);
+
+    impl Notify {
+        pub fn new() -> Self {
+            Self(loom::sync::Notify::new())
+        }
+
+        pub fn notify_one(&self) {
+            self.0.notify();
+        }
+
+        pub fn wait(&self) {
+            self.0.wait();
         }
     }
 }
 
-type Change = fn(&mut Core<Inbox, (), Request>);
+type Shared = shared::Shared<Core<Inbox, (), ()>>;
+
+/// Takes one step per lock like the driver until the core has nothing to do,
+/// and returns whether it is done for good.
+fn settle(shared: &Shared) -> bool {
+    loop {
+        let mut core = shared.lock();
+        match core.step() {
+            Step::Open => core.opened(),
+            Step::Finish => return true,
+            Step::Wait if core.has_message() => match core.next_message().unwrap() {
+                Write::Connect(ns, _) => {
+                    let connect = serde_json::from_str(r#"{"sid":""}"#).unwrap();
+                    core.receive(&ns, Decoded::Connect(connect), 1);
+                }
+                Write::Message(()) => {}
+                Write::Disconnect(_, receipt) => core.processed(receipt),
+            },
+            Step::Wait => return false,
+            Step::Cancel | Step::Close => {}
+        }
+    }
+}
+
+type Change = fn(&mut Core<Inbox, (), ()>);
 
 /// Each thread makes its changes to socket 1 while the driver runs.
 fn no_wakeup_is_lost<const N: usize>(threads: [&'static [Change]; N]) {
     loom::model(move || {
-        let shared = Arc::new(Shared {
-            core: Mutex::new(Core::new()),
-            wake: Notify::new(),
-        });
-        let connect = |core: &mut Core<_, _, _>| core.connect(NAMES[0].into(), Inbox::new(1));
+        let shared = Arc::new(Shared::new(Core::new()));
+        let connect = |core: &mut Core<_, _, _>| core.connect(NAMES[0].into(), Inbox::new());
         assert_eq!(shared.with(connect).unwrap(), 1);
-        assert!(!shared.settle());
+        assert!(!settle(&shared));
         let threads = threads.map(|changes| {
             let shared = Arc::clone(&shared);
             thread::spawn(move || changes.iter().for_each(|change| shared.with(change)))
         });
-        while !shared.settle() {
+        while !settle(&shared) {
             shared.wake.wait();
         }
         for thread in threads {

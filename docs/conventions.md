@@ -30,9 +30,9 @@
 ## Tests
 
 - Unit tests sit at the bottom of their file or in the module's `tests.rs`. Derive and end-to-end tests share the `sioc/tests/integration` binary. Put performance measurements in Cargo benchmark targets under `sioc/benches`.
-- Test a rule at the layer that decides it. The checker covers the core's decisions, so manager tests only drive the client against a fake engine for what the driver and the handles add, engine tests run against local HTTP and WebSocket servers, and end-to-end tests check interoperability with the reference server.
-- Change a rule in the [specification](spec.md) before the code. A decision belongs in `manager/core.rs`, where the checker reaches it, and new state there needs the checker's `World` to follow. Run `just prove` after such a change.
-- Keep the checker honest. A new situation or assumption needs an entry in `situations` or `Fault`, or the checker can pass without reaching it.
+- Test a rule at the layer that decides it. The proofs cover the core's decisions, so manager tests only drive the client against a fake engine for what the driver and the handles add, engine tests run against local HTTP and WebSocket servers, and end-to-end tests check interoperability with the reference server.
+- Change a rule in the [specification](spec.md) before the code, first in `docs/spec.md` and then in `sioc/src/spec`. Put a decision in synchronous code, where Verus reaches it, and run `just prove`.
+- Never weaken a rule to make its proof pass. Break the code on purpose once, and check that the proof fails.
 - Name each test after the contract it protects, and assert the whole outcome, including order and the absence of extra outputs.
 - Synchronize on an explicit event or Tokio's paused clock, never a fixed wait.
 

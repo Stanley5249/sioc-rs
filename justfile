@@ -72,10 +72,10 @@ test-all: (_nextest "--run-ignored all") _doctest
 test-e2e: (_nextest "--run-ignored all -E 'test(/^e2e::/) | binary(pipelined_acks)'")
 
 # docs/spec.md lists what each part shows.
-[doc("Prove the specification with Verus, Lean and TLC, and check the manager against it.")]
+[doc("Prove the code with Verus, and try every interleaving of two handles.")]
 [group("tests")]
 [parallel]
-prove: _refine (_pixi "tlc") (_pixi "verus")
+prove: (_pixi "verus") _loom
 
 # Build the documentation.
 [group("docs")]
@@ -123,13 +123,10 @@ _clippy-sioc *args:
 _nextest *args:
     cargo nextest run --workspace --all-targets {{ args }}
 
-# The checker writes the steps of the core that `refine` reads.
-_prove-core $SIOC_STEPS=(justfile_directory() / "target/proof"):
-    cargo nextest run --release -p sioc --lib --run-ignored all --ignore-default-filter -E 'test(/^manager::(checker|wake)::/)'
+_loom:
+    cargo nextest run --release -p sioc --lib --run-ignored all --ignore-default-filter -E 'test(/^manager::wake::/)'
 
-_refine: _prove-core (_pixi "refine")
-
-# spec/pixi.toml holds the tasks, and pixi installs their tools on first use.
+# spec/pixi.toml holds the task, and pixi installs its tools on first use.
 _pixi *args:
     pixi run --manifest-path spec/pixi.toml {{ args }}
 

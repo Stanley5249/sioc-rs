@@ -22,8 +22,6 @@ jobs:
   prove:
     timeout-minutes: 30
     runs-on: ubuntu-latest
-    env:
-      SIOC_STEPS: ${{ github.workspace }}/target/proof
     steps:
       - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v2
@@ -32,13 +30,9 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      - run: cargo nextest run --locked --release -p sioc --lib --run-ignored all --ignore-default-filter -E 'test(/^manager::(checker|wake)::/)'
+      - run: cargo nextest run --locked --release -p sioc --lib --run-ignored all --ignore-default-filter -E 'test(/^manager::wake::/)'
       - uses: prefix-dev/setup-pixi@v0.11.4
         with:
           manifest-path: spec/pixi.toml
           locked: true
-      - run: pixi run --locked --manifest-path spec/pixi.toml refine
-      - if: ${{ !cancelled() }}
-        run: pixi run --locked --manifest-path spec/pixi.toml tlc
-      - if: ${{ !cancelled() }}
-        run: pixi run --locked --manifest-path spec/pixi.toml verus
+      - run: pixi run --locked --manifest-path spec/pixi.toml verus

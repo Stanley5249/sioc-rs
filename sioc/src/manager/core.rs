@@ -1,6 +1,6 @@
 //! Every decision of the manager, as state without I/O. `docs/spec.md` lists
 //! the rules. Verus proves that each function here changes a name exactly as
-//! `spec/client.rs` says, and `checker.rs` runs the same code against a server.
+//! `spec/client.rs` says.
 //!
 //! Each [`Name`] decides from its own fields alone, so namespaces only meet
 //! in the order of submission, the held packet and the engine they share.
