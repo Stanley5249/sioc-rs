@@ -27,7 +27,7 @@ pub(crate) uninterp spec fn auth_of<H>(handle: H) -> ByteString;
 pub(crate) uninterp spec fn request<W>(waiter: W) -> int;
 
 /// Whether the server may have seen the waiter's request.
-pub(crate) uninterp spec fn left<W>(waiter: W) -> bool;
+pub uninterp spec fn left<W>(waiter: W) -> bool;
 
 pub(crate) uninterp spec fn gave_up<W>(waiter: W) -> bool;
 

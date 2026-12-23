@@ -224,27 +224,22 @@ impl SessionError {
 
 impl From<tungstenite::Error> for SessionError {
     fn from(error: tungstenite::Error) -> Self {
-        match error {
-            tungstenite::Error::Http(response) => {
-                TerminalError::HttpStatus(response.status().as_u16())
-            }
+        Self::Failure(match error {
+            tungstenite::Error::Http(answer) => TerminalError::HttpStatus(answer.status().as_u16()),
             tungstenite::Error::Protocol(_) | tungstenite::Error::Utf8(_) => {
                 TerminalError::Protocol
             }
             _ => TerminalError::Transport,
-        }
-        .into()
+        })
     }
 }
 
 impl From<reqwest::Error> for SessionError {
     fn from(error: reqwest::Error) -> Self {
-        error
-            .status()
-            .map_or(TerminalError::Transport, |status| {
-                TerminalError::HttpStatus(status.as_u16())
-            })
-            .into()
+        Self::Failure(match error.status() {
+            Some(status) => TerminalError::HttpStatus(status.as_u16()),
+            None => TerminalError::Transport,
+        })
     }
 }
 

@@ -28,6 +28,7 @@ This file records the reasons behind the current design, and the [specification]
 
 ## Manager and namespaces
 
+- Backoff doubles a `Duration` instead of a float. Verus hardly reasons about floats, and a limit below a millisecond used to round down to zero. Only the random share is still a float.
 - A fresh connection from idle resets the retry budget. Cancelling a backoff or handshake used to cost the next namespace one of its retries.
 - Before confirmation, only CONNECT_ERROR refuses a namespace. A DISCONNECT can cross the next CONNECT when both peers disconnect at once.
 - The engine opens with the first namespace and closes after the last, once queued packets are sent. Connecting when the client opens, like JS, kept an engine for a client with no namespace.
@@ -50,6 +51,8 @@ This file records the reasons behind the current design, and the [specification]
 - A failed WebSocket upgrade keeps polling, and out-of-place Open, Pong, and Upgrade packets are ignored, like JS. Failing the session on either ended working connections.
 - The reader answers pings through a one-slot channel that keeps the pong it holds. The server needs one pong per window, and a bounded channel cannot queue one per ping.
 - Keep session ids, namespaces and backend error text out of traces. Redacting the URL alone left other ways to log credentials or payload fragments.
+
+- The query of the server URL is encoded again for every request. Copying it unchanged when it held no protocol parameter was a second path that only tests could check.
 
 ## Errors
 
@@ -85,6 +88,8 @@ This file records the reasons behind the current design, and the [specification]
 - The MSRV job also checks the published crates against the latest dependency versions. The MSRV-aware lockfile kept an older `bytestring` and hid that a new dependent needed a newer Rust.
 - The manager's decisions live in a synchronous core, so [Verus](https://github.com/verus-lang/verus) can prove the code that ships. A Lean proof, a TLA+ model and an exhaustive checker came first. Each stated the rules again in its own words, and the link between them and the code was another program or a review.
 - The annotations are attributes behind `cfg(verus_only)`, so a normal build has no trace of them and no dependency on `vstd`. Verus lacks `let` chains, `retain` and some match forms, and the core avoids them.
+- Waits and I/O that Verus cannot read sit in `engine/io.rs` and `manager/io.rs`, and the loops around them are proved. Each trusted function is a few lines long and decides nothing. When the trusted code still covered whole loops, one contract claimed that a polling writer never pauses before the reader, which was wrong.
+- Two loops that run together meet in `futures_util::future::select` over boxed futures, because Verus has no `select!`. The boxes cost a few allocations per session.
 - The proofs have their own workflow, which runs when `sioc/src` or `spec` changes, because they download a second compiler. If a new rule breaks a proof and the repair is not worth it, mark the function `external_body` and list it under "What is not proved" in the [specification](spec.md).
 - Pixi manages Verus, so one lock file pins it and its compiler on every platform. No conda channel has it, so a small recipe in `spec/tools` packages the release with its checksums. This uses the `pixi-build` preview.
 - [Kani](https://github.com/model-checking/kani) 0.69 proved the transition of a leaving namespace with one-slot queues, but `write` did not finish in minutes because of the maps and queues of the standard library.

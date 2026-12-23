@@ -6,6 +6,8 @@
 //! acks are arrays, and leaves their elements to the typed conversion.
 
 use bytestring::ByteString;
+use serde::de::IgnoredAny;
+use serde_json::Value;
 #[cfg(verus_only)]
 use {
     crate::spec::outside::ns_text,
@@ -97,7 +99,7 @@ pub(crate) enum Decoded {
 
 /// Decodes messages into packets and reassembles binary packets, like
 /// socket.io-parser's `Decoder` and its `BinaryReconstructor`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 #[cfg_attr(verus_only, verus_verify)]
 pub(crate) struct Decoder {
     pending: Option<Pending>,
@@ -153,11 +155,11 @@ impl Decoder {
 }
 
 /// What a packet says, apart from its attachments and JSON.
-pub(crate) open spec fn reads(out: (ByteString, Decoded, usize), frame: Frame) -> bool {
-    &&& ns_text(out.0) == frame.ns
-    &&& out.2 == frame.attachments
-    &&& match attached(out.1) { Some(attachments) => attachments.len() == 0, None => out.2 == 0 }
-    &&& match out.1 {
+spec fn reads(out: Pending, frame: Frame) -> bool {
+    &&& ns_text(out.ns) == frame.ns
+    &&& out.remaining == frame.attachments
+    &&& match attached(out.packet) { Some(attachments) => attachments.len() == 0, None => out.remaining == 0 }
+    &&& match out.packet {
         Decoded::Connect(_) => frame.kind == '0',
         Decoded::Disconnect => frame.kind == '1',
         Decoded::Event(event) => frame.kind == '2' && ns_text(event.payload) == frame.data
@@ -171,6 +173,11 @@ pub(crate) open spec fn reads(out: (ByteString, Decoded, usize), frame: Frame) -
 
 #[cfg_attr(verus_only, verus_verify)]
 impl Decoder {
+    #[cfg_attr(verus_only, verus_spec(out => ensures out.wf(), out.waits() is None))]
+    pub(crate) const fn new() -> Self {
+        Self { pending: None }
+    }
+
     /// Returns a packet once it is complete.
     #[cfg_attr(verus_only, verus_spec(out =>
         requires old(self).wf(),
@@ -194,19 +201,8 @@ impl Decoder {
         &mut self,
         message: ServerMessage,
     ) -> Result<Option<(ByteString, Decoded)>, SessionError> {
-        match (message, self.pending.take()) {
-            (ServerMessage::Text(text), None) => {
-                let (ns, packet, remaining) = decode(&text)?;
-                if remaining == 0 {
-                    return Ok(Some((ns, packet)));
-                }
-                self.pending = Some(Pending {
-                    ns,
-                    packet,
-                    remaining,
-                });
-                Ok(None)
-            }
+        let pending = match (message, self.pending.take()) {
+            (ServerMessage::Text(text), None) => decode(&text)?,
             (ServerMessage::Binary(bytes), Some(mut pending)) => {
                 match &mut pending.packet {
                     Decoded::Event(event) => event.attachments.push(bytes),
@@ -214,27 +210,30 @@ impl Decoder {
                     _ => unreachable!("only events and acks have attachments"),
                 }
                 pending.remaining -= 1;
-                if pending.remaining == 0 {
-                    return Ok(Some((pending.ns, pending.packet)));
-                }
-                self.pending = Some(pending);
-                Ok(None)
+                pending
             }
             (ServerMessage::Text(_), Some(_)) => {
-                Err(protocol("text while reassembling a binary packet"))
+                return Err(protocol("text while reassembling a binary packet"));
             }
-            (ServerMessage::Binary(_), None) => Err(protocol("binary without a binary packet")),
+            (ServerMessage::Binary(_), None) => {
+                return Err(protocol("binary without a binary packet"));
+            }
+        };
+        if pending.remaining == 0 {
+            return Ok(Some((pending.ns, pending.packet)));
         }
+        self.pending = Some(pending);
+        Ok(None)
     }
 }
 
 /// Decodes one text packet and returns its attachment count, like
 /// `Decoder.decodeString`.
 #[cfg_attr(verus_only, verus_spec(out => ensures
-    out is Ok ==> out->Ok_0.2 <= MAX_ATTACHMENTS,
+    out is Ok ==> out->Ok_0.remaining <= MAX_ATTACHMENTS,
     out is Ok ==> wire::parse(ns_text(*text)) is Some && reads(out->Ok_0, wire::parse(ns_text(*text))->0),
 ))]
-fn decode(text: &ByteString) -> Result<(ByteString, Decoded, usize), SessionError> {
+fn decode(text: &ByteString) -> Result<Pending, SessionError> {
     let Some((kind, mut rest)) = text::pop(text.as_str()) else {
         return Err(protocol("empty packet"));
     };
@@ -261,7 +260,7 @@ fn decode(text: &ByteString) -> Result<(ByteString, Decoded, usize), SessionErro
     let mut ns = ByteString::from_static("/");
     if let Some(('/', _)) = text::pop(rest) {
         let (name, tail) = text::cut(rest, ',').unwrap_or((rest, ""));
-        ns = text::slice(text, name);
+        ns = text.slice_ref(name);
         rest = tail;
     }
 
@@ -270,13 +269,13 @@ fn decode(text: &ByteString) -> Result<(ByteString, Decoded, usize), SessionErro
     if id.is_none() && !digits.is_empty() {
         return Err(protocol("invalid packet id"));
     }
-    let data = text::slice(text, data);
+    let data = text.slice_ref(data);
     if matches!(kind, '2' | '3' | '5' | '6') {
         check_payload(data.as_str(), attachments, matches!(kind, '2' | '5'))?;
     }
 
-    let decoded = match kind {
-        '0' => Decoded::Connect(text::json(data.as_str())?),
+    let packet = match kind {
+        '0' => Decoded::Connect(serde_json::from_str(data.as_str())?),
         '1' if data.as_str().is_empty() && id.is_none() => Decoded::Disconnect,
         '1' => return Err(protocol("unexpected data on DISCONNECT")),
         '2' | '5' => Decoded::Event(DynEvent {
@@ -294,10 +293,14 @@ fn decode(text: &ByteString) -> Result<(ByteString, Decoded, usize), SessionErro
             };
             Decoded::Ack(id, ack)
         }
-        '4' => Decoded::ConnectError(text::json(data.as_str())?),
+        '4' => Decoded::ConnectError(serde_json::from_str(data.as_str())?),
         _ => return Err(protocol("unknown Socket.IO packet type")),
     };
-    Ok((ns, decoded, attachments))
+    Ok(Pending {
+        ns,
+        packet,
+        remaining: attachments,
+    })
 }
 
 /// An event or ack that no server answers by closing the connection (C4).
@@ -373,67 +376,116 @@ impl<'a> Payload<'a> {
 ))]
 fn names_reserved(json: &str) -> bool {
     // The name may have escapes.
-    let first = json.trim_start().strip_prefix('[').unwrap_or_default();
-    let mut values = serde_json::Deserializer::from_str(first).into_iter::<String>();
+    let mut values = serde_json::Deserializer::from_str(elements(json)).into_iter::<String>();
     matches!(values.next(), Some(Ok(name)) if is_reserved(&name))
 }
 
+/// The names that Socket.IO keeps for itself.
+#[cfg_attr(verus_only, verus_verify)]
+pub(crate) const RESERVED: [&str; 6] = [
+    "connect",
+    "connect_error",
+    "disconnect",
+    "disconnecting",
+    "newListener",
+    "removeListener",
+];
+
 /// Whether the JavaScript server closes the connection over an event with this
 /// name.
+#[cfg_attr(verus_only, verus_spec(out => ensures out <==> exists|i| 0 <= i < 6 && #[trigger] RESERVED@[i]@ == name@))]
 pub(crate) const fn is_reserved(name: &str) -> bool {
-    matches!(
-        name.as_bytes(),
-        b"connect"
-            | b"connect_error"
-            | b"disconnect"
-            | b"disconnecting"
-            | b"newListener"
-            | b"removeListener"
-    )
+    let mut at = 0;
+    #[cfg_attr(verus_only, verus_spec(
+        invariant at <= 6, forall|i| 0 <= i < at ==> #[trigger] RESERVED@[i]@ != name@,
+        decreases 6 - at,
+    ))]
+    while at < RESERVED.len() {
+        if same(RESERVED[at].as_bytes(), name.as_bytes()) {
+            proof! {
+                vstd::utf8::encode_utf8_decode_utf8(RESERVED@[at as int]@);
+                vstd::utf8::encode_utf8_decode_utf8(name@);
+            }
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
+#[cfg_attr(verus_only, verus_spec(out => ensures out == (a@ == b@)))]
+const fn same(a: &[u8], b: &[u8]) -> bool {
+    let mut at = 0;
+    #[cfg_attr(verus_only, verus_spec(
+        invariant at <= a@.len(), at <= b@.len(), forall|i| 0 <= i < at ==> a@[i] == b@[i],
+        decreases a@.len() - at,
+    ))]
+    while at < a.len() && at < b.len() {
+        if a[at] != b[at] {
+            return false;
+        }
+        at += 1;
+    }
+    proof! { assert(a@.len() == b@.len() ==> a@ =~= b@); }
+    a.len() == b.len()
 }
 
 /// Checks what the protocol asks of an event or ack before either peer waits
-/// for attachments. An event is an array that starts with its name, for which
-/// JavaScript also allows a number, and an ack is any array.
-#[cfg_attr(verus_only, verus_verify(external_body), verus_spec(out => ensures
+/// for attachments. An ack is any array.
+#[cfg_attr(verus_only, verus_spec(out => ensures
     out is Ok ==> wire::well_formed(data@, attachments as nat, event),
 ))]
 fn check_payload(data: &str, attachments: usize, event: bool) -> Result<(), SessionError> {
-    use serde::de::IgnoredAny;
+    if !is_array(data) {
+        Err(protocol("expected a JSON array"))
+    } else if event && !is_named(data) {
+        Err(protocol("missing event name"))
+    } else if attachments > 0 && !fits(data, attachments) {
+        Err(protocol("invalid placeholder"))
+    } else {
+        Ok(())
+    }
+}
 
-    serde_json::from_str::<Vec<IgnoredAny>>(data)?;
-    let first = data.trim_start().strip_prefix('[').map(str::trim_start);
-    let named = |first: &str| {
-        first.starts_with(['"', '-']) || first.starts_with(|c: char| c.is_ascii_digit())
-    };
-    if event && !first.is_some_and(named) {
-        return Err(protocol("missing event name"));
+#[cfg_attr(verus_only, verus_verify(external_body), verus_spec(out => ensures out == wire::is_array(data@)))]
+fn is_array(data: &str) -> bool {
+    serde_json::from_str::<Vec<IgnoredAny>>(data).is_ok()
+}
+
+/// The inside of an array, up to the end of the text.
+#[cfg_attr(verus_only, verus_spec(out => ensures out@ == wire::elements(json@)))]
+fn elements(json: &str) -> &str {
+    proof! { reveal_strlit(""); }
+    match text::pop(text::trim(json)) {
+        Some(('[', rest)) => text::trim(rest),
+        _ => "",
     }
-    match attachments {
-        0 => Ok(()),
-        count => check_placeholders(&serde_json::from_str(data)?, count),
-    }
+}
+
+/// Whether the array starts with a name, for which JavaScript also allows a
+/// number.
+#[cfg_attr(verus_only, verus_spec(out => ensures out == wire::is_named(data@)))]
+fn is_named(data: &str) -> bool {
+    matches!(text::pop(elements(data)), Some(('"' | '-' | '0'..='9', _)))
 }
 
 /// Checks every placeholder before any attachment is held, like the index
 /// check of `reconstructPacket`, which JS runs only at the end.
-fn check_placeholders(value: &serde_json::Value, count: usize) -> Result<(), SessionError> {
-    use serde_json::Value;
+#[cfg_attr(verus_only, verus_verify(external_body), verus_spec(out => ensures out == wire::fits(data@, count as nat)))]
+fn fits(data: &str, count: usize) -> bool {
+    serde_json::from_str(data).is_ok_and(|value| slots_fit(&value, count))
+}
 
+fn slots_fit(value: &Value, count: usize) -> bool {
+    let fits = |value| slots_fit(value, count);
     match value {
-        Value::Array(values) => values
-            .iter()
-            .try_for_each(|value| check_placeholders(value, count)),
+        Value::Array(values) => values.iter().all(fits),
         Value::Object(map) if map.get("_placeholder") == Some(&Value::Bool(true)) => {
-            match map.get("num").and_then(Value::as_u64) {
-                Some(slot) if slot < count as u64 => Ok(()),
-                _ => Err(protocol("invalid placeholder")),
-            }
+            let slot = map.get("num").and_then(Value::as_u64);
+            slot.is_some_and(|slot| slot < count as u64)
         }
-        Value::Object(map) => map
-            .values()
-            .try_for_each(|value| check_placeholders(value, count)),
-        _ => Ok(()),
+        Value::Object(map) => map.values().all(fits),
+        _ => true,
     }
 }
 
@@ -468,7 +520,7 @@ mod tests {
 
     #[test]
     fn decodes_namespaces_ids_and_payloads() {
-        let mut decoder = Decoder::default();
+        let mut decoder = Decoder::new();
         let mut add = |message| decoder.add(message).unwrap().unwrap();
 
         let (ns, Decoded::Event(event)) = add(text(r#"2/a-b,12["e"]"#)) else {
@@ -532,19 +584,19 @@ mod tests {
             r#"51-["e",{"_placeholder":true,"num":1}]"#,
             r#"51-["e",{"_placeholder":true}]"#,
         ] {
-            assert!(Decoder::default().add(text(packet)).is_err(), "{packet:?}");
+            assert!(Decoder::new().add(text(packet)).is_err(), "{packet:?}");
         }
-        assert!(Decoder::default().add(binary(b"x")).is_err());
+        assert!(Decoder::new().add(binary(b"x")).is_err());
     }
 
     #[test]
     fn reassembles_binary_packets() {
-        let mut decoder = Decoder::default();
+        let mut decoder = Decoder::new();
         let header = r#"62-/a,4[{"_placeholder":true,"num":0},{"_placeholder":true,"num":1}]"#;
         assert!(decoder.add(text(header)).unwrap().is_none());
         assert!(decoder.add(text("2[]")).is_err(), "text while reassembling");
 
-        let mut decoder = Decoder::default();
+        let mut decoder = Decoder::new();
         decoder.add(text(header)).unwrap();
         assert!(decoder.add(binary(b"x")).unwrap().is_none());
         let Some((_, Decoded::Ack(4, ack))) = decoder.add(binary(b"y")).unwrap() else {

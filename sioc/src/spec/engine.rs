@@ -73,13 +73,9 @@ pub assume_specification[ CancellationToken::cancel ](token: &CancellationToken)
 
 pub assume_specification[ CancellationToken::is_cancelled ](token: &CancellationToken) -> bool;
 
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub(crate) struct ExGets(Gets);
+pub assume_specification[ <url::Url as Clone>::clone ](url: &url::Url) -> url::Url;
 
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub(crate) struct ExPosts(Posts);
+pub assume_specification[ <reqwest::Client as Clone>::clone ](client: &reqwest::Client) -> reqwest::Client;
 
 #[verifier::external_type_specification]
 #[verifier::external_body]
@@ -137,6 +133,15 @@ pub assume_specification[ <ByteString as TryFrom<bytes::Bytes>>::try_from ](body
 >)
     ensures
         out is Ok ==> ns_text(out->Ok_0) == decoded(body),
+        is_text(body) ==> out is Ok,
+;
+
+/// The bytes are UTF-8.
+pub uninterp spec fn is_text(bytes: bytes::Bytes) -> bool;
+
+pub assume_specification[ <bytes::Bytes as From<Utf8Bytes>>::from ](text: Utf8Bytes) -> (out: bytes::Bytes)
+    ensures
+        is_text(out) && decoded(out) == utf8(text),
 ;
 
 #[verifier::external_type_specification]
@@ -159,6 +164,11 @@ pub assume_specification<T>[ core::future::pending::<T> ]() -> (out: core::futur
         !out.awaited(),
 ;
 
+/// The server wants TLS.
+pub open spec fn is_secure(scheme: Seq<char>) -> bool {
+    scheme == "https"@ || scheme == "wss"@
+}
+
 /// What is boxed.
 pub uninterp spec fn unboxed<T>(boxed: Pin<Box<T>>) -> T;
 
@@ -175,6 +185,28 @@ pub broadcast axiom fn boxed_future<F: Future>(boxed: Pin<Box<F>>)
         boxed.awaited() ==> unboxed(boxed).awaited(),
         boxed.obeys_future_laws() == unboxed(boxed).obeys_future_laws(),
         FutureSpec::view(&boxed) == unboxed(boxed)@,
+;
+
+#[verifier::external_type_specification]
+#[verifier::external_body]
+#[verifier::reject_recursive_types(F)]
+pub struct ExTimeout<F>(tokio::time::Timeout<F>);
+
+/// The future that a value turns into, which is itself for a future.
+pub uninterp spec fn into_future<F: IntoFuture>(future: F) -> F::IntoFuture;
+
+pub broadcast axiom fn into_itself<F: Future>(future: F)
+    ensures
+        #[trigger] into_future::<F>(future) == future,
+;
+
+pub assume_specification<F: IntoFuture>[ tokio::time::timeout_at::<F> ](deadline: Instant, future: F) -> (out: tokio::time::Timeout<F::IntoFuture>)
+    ensures
+        out.obeys_future_laws(),
+        out.awaited() && out@ is Ok ==> {
+            &&& into_future(future).awaited()
+            &&& into_future(future).obeys_future_laws() ==> out@->Ok_0 == into_future(future)@
+        },
 ;
 
 /// The first to end, and the other as it is then.
@@ -238,7 +270,7 @@ pub uninterp spec fn sent<T>(tx: mpsc::Sender<T>) -> Seq<T>;
 pub(crate) uninterp spec fn reported(tx: watch::Sender<u64>) -> Seq<u64>;
 
 /// The text of a WebSocket frame.
-pub(crate) uninterp spec fn utf8(text: Utf8Bytes) -> Seq<char>;
+pub uninterp spec fn utf8(text: Utf8Bytes) -> Seq<char>;
 
 pub uninterp spec fn to_utf8(text: Seq<char>) -> Utf8Bytes;
 
