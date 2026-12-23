@@ -391,6 +391,31 @@ async fn namespaces_end_when_reconnection_is_off_or_gives_up() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_socket_tells_what_ended_it() {
+    type Matches = fn(&CloseReason) -> bool;
+    let cases: [(Option<&str>, Matches); 3] = [
+        (None, |reason| matches!(reason, CloseReason::Local)),
+        (Some("1"), |reason| matches!(reason, CloseReason::Server)),
+        (
+            Some(r#"4{"message":"no"}"#),
+            |reason| matches!(reason, CloseReason::Refused(error) if error.message == "no"),
+        ),
+    ];
+    for (packet, expected) in cases {
+        let mut rig = Rig::new();
+        let (tx, mut rx, session) = rig.confirmed("/").await;
+        match packet {
+            Some(packet) => session.send(packet).await,
+            None => tx.disconnect(),
+        }
+        let reason = within(tx.closed()).await;
+        assert!(expected(&reason), "{reason:?} after {packet:?}");
+        assert!(rx.recv().await.is_none());
+        assert!(rx.close_reason().is_some_and(expected));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_protocol_error_closes_the_engine_and_reconnects() {
     let mut rig = Rig::new();
     let (_tx, _rx, mut session) = rig.confirmed("/").await;
