@@ -15,45 +15,62 @@ use tokio::sync::oneshot;
 
 use crate::binary::{self, AttachmentsBuilder};
 use crate::error::{AckError, SocketError};
-use crate::marker::{AckType, BinaryMarker, HasBinary, NoBinary};
-use crate::packet::DynAck;
-use crate::payload::{DeserializePayload, ack_from_json};
+use crate::marker::{AckId, AckType, BinaryMarker, HasBinary, NoBinary};
+use crate::packet::{ClientPacket, DynAck};
+use crate::payload::{DeserializePayload, SerializePayload, ack_from_json, ack_to_json};
 
 /// Resolves one request with the server's ack, or with
 /// [`AckError::NotSent`] or [`AckError::Lost`].
 pub type AckSender = oneshot::Sender<Result<DynAck, AckError>>;
 
-/// What [`acknowledge`](crate::client::SocketSender::acknowledge) takes: an
-/// ack of type `A`, or a closure that builds one with attachments. `B` is the
-/// binary policy of the ack, which keeps the two implementations apart.
+/// Builds the packet of a reply from an ack of type `A`, or from a closure that
+/// builds one with attachments. `B` is the binary policy of the ack, which
+/// keeps the two implementations apart.
 #[diagnostic::on_unimplemented(
     message = "`acknowledge` cannot reply to this event with `{Self}`",
     label = "expected `{A}`, or a closure for an ack with attachments",
     note = "wrap an ack with attachments in `|files: &mut AttachmentsBuilder| ...`"
 )]
-pub trait Acknowledge<A, B> {
-    /// Returns the ack and its attachments.
+pub trait Acknowledge<A: AckType, B: BinaryMarker> {
+    /// Serializes the reply to the event `id`.
     ///
     /// # Errors
     ///
-    /// Returns [`SocketError::AttachmentCount`] if a closure adds none.
-    fn build(self) -> Result<(A, Vec<Bytes>), SocketError>;
+    /// Returns an error if the payload fails to serialize or a closure adds no
+    /// attachment.
+    fn into_client_packet(self, id: AckId<A>) -> Result<ClientPacket, SocketError>;
 }
 
-impl<A: AckType<Binary = NoBinary>> Acknowledge<A, NoBinary> for A {
-    fn build(self) -> Result<(A, Vec<Bytes>), SocketError> {
-        Ok((self, Vec::new()))
+impl<A> Acknowledge<A, NoBinary> for A
+where
+    A: AckType<Binary = NoBinary> + SerializePayload,
+{
+    fn into_client_packet(self, id: AckId<A>) -> Result<ClientPacket, SocketError> {
+        packet(&self, id, Vec::new())
     }
 }
 
 impl<F, A> Acknowledge<A, HasBinary> for F
 where
     F: FnOnce(&mut AttachmentsBuilder) -> A,
-    A: AckType<Binary = HasBinary>,
+    A: AckType<Binary = HasBinary> + SerializePayload,
 {
-    fn build(self) -> Result<(A, Vec<Bytes>), SocketError> {
-        binary::attach(self)
+    fn into_client_packet(self, id: AckId<A>) -> Result<ClientPacket, SocketError> {
+        let (ack, attachments) = binary::attach(self)?;
+        packet(&ack, id, attachments)
     }
+}
+
+fn packet<A: AckType + SerializePayload>(
+    ack: &A,
+    id: AckId<A>,
+    attachments: Vec<Bytes>,
+) -> Result<ClientPacket, SocketError> {
+    Ok(ClientPacket::Ack {
+        payload: ack_to_json(ack)?.into(),
+        id: id.into_dyn(),
+        attachments,
+    })
 }
 
 /// A received acknowledgement of type `A`.

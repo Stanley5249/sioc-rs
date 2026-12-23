@@ -6,7 +6,7 @@ The [design](design.md) describes the result, and the [protocol comparison](pari
 
 ## Public API
 
-- **Maintainer.** `emit` takes a value or a closure through the `Emit` trait, and `acknowledge` does the same through `Acknowledge`. Separate `emit_binary` and `acknowledge_binary` methods were tried and reverted, because the event type already says whether it has attachments. The price is that a closure must name its parameter type, `&mut AttachmentsBuilder`.
+- **Maintainer.** `emit` takes a value or a closure through the `Emit` trait, and `acknowledge` does the same through `Acknowledge`. Separate `emit_binary` and `acknowledge_binary` methods were tried and reverted, because the event type already says whether it has attachments. The price is that a closure must name its parameter type, `&mut AttachmentsBuilder`. The parameters of both traits are public, because applications name them in the bounds of their own wrappers.
 - `connect` returns at once, also for a name that is still disconnecting. In [#39] it waited for the old namespace, which kept one buffer per name but made callers wait for the network. Now each socket has its own buffer.
 - `try_recv` returns Tokio's `TryRecvError`. An error of our own would hide nothing, because `AckHandle::new` and `AckError::Timeout` expose Tokio types too. Revisit if those two go away.
 - A WebSocket connector is a closure behind a box. A trait made the builder and the whole engine generic for one call per connection.
