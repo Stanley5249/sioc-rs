@@ -15,6 +15,24 @@ fn handshake_packet(ping_interval: u64, ping_timeout: u64) -> String {
     )
 }
 
+pub(super) fn handshake(ping_interval: u64, ping_timeout: u64) -> Handshake {
+    Handshake {
+        sid: "s".into(),
+        upgrades: Vec::new(),
+        ping_interval,
+        ping_timeout,
+        max_payload: None,
+    }
+}
+
+pub(super) fn message(text: impl Into<String>, attachments: Vec<Bytes>) -> ClientMessage {
+    ClientMessage {
+        text: text.into(),
+        attachments,
+        receipt: None,
+    }
+}
+
 /// Connects an engine to a server that answers the handshake with `first`.
 async fn serve(first: String) -> (Result<Engine, SessionError>, Server) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -119,14 +137,27 @@ async fn the_handshake_needs_an_open_packet() {
 
 #[test]
 fn a_huge_heartbeat_window_does_not_overflow() {
-    let handshake = Handshake {
-        sid: "s".into(),
-        upgrades: Vec::new(),
-        ping_interval: u64::MAX,
-        ping_timeout: u64::MAX,
-        max_payload: None,
-    };
+    let handshake = handshake(u64::MAX, u64::MAX);
     Heartbeat::new(&handshake).reset();
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_pings_extend_the_heartbeat() {
+    let handshake = handshake(60, 40);
+    let (server_tx, _server_rx) = mpsc::channel(1);
+    let (_client_tx, client_rx) = mpsc::channel(1);
+    let (mut reader, _writer) = channels(&handshake, server_tx, client_rx, watch::channel(0).0);
+    let mut pass = async |packet| {
+        tokio::time::advance(Duration::from_millis(60)).await;
+        assert!(reader.on_packet(packet).await.unwrap());
+        reader.heartbeat.limit(tokio::task::yield_now()).await
+    };
+    for _ in 0..3 {
+        assert!(pass(Packet::Ping("".into())).await.is_ok());
+    }
+    // The session also survives packets that only a server expects.
+    assert!(pass(Packet::Pong("".into())).await.is_ok());
+    assert!(pass(Packet::Upgrade).await.is_err());
 }
 
 #[tokio::test(start_paused = true)]
@@ -192,11 +223,7 @@ async fn websocket_batches_keep_binary_groups_in_order_and_flush_before_close() 
             };
             engine
                 .client_tx
-                .send(ClientMessage {
-                    text: i.to_string(),
-                    attachments,
-                    receipt: None,
-                })
+                .send(message(i.to_string(), attachments))
                 .await
                 .unwrap();
         }
@@ -231,11 +258,7 @@ async fn heartbeat_expires_even_if_the_peer_stops_reading_a_batch() {
     let flood = async {
         while engine
             .client_tx
-            .send(ClientMessage {
-                text: "x".into(),
-                attachments: vec![data.clone()],
-                receipt: None,
-            })
+            .send(message("x", vec![data.clone()]))
             .await
             .is_ok()
         {}
@@ -288,11 +311,7 @@ async fn close_drains_unread_frames_so_the_server_gets_every_packet() {
         }
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let message = ClientMessage {
-        text: "x".into(),
-        attachments: Vec::new(),
-        receipt: None,
-    };
+    let message = message("x", Vec::new());
     engine.client_tx.send(message).await.unwrap();
     let close = tokio::spawn(engine.close());
     // Let a reset, if any, arrive before the server reads.

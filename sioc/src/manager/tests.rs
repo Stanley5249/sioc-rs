@@ -250,26 +250,6 @@ async fn a_confirmed_namespace_exchanges_events_and_acks() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn events_wait_for_the_namespace_confirmation() {
-    let mut rig = Rig::new();
-    let (tx, mut rx) = rig.client.socket().connect().unwrap();
-    // Before the engine opens, and before the server confirms.
-    tx.send(event("[1]")).await.unwrap();
-    let mut session = rig.accept().await;
-    session.expect("0").await;
-    tx.send(event("[2]")).await.unwrap();
-    session.expect_quiet().await;
-
-    session.send(r#"0{"sid":"s"}"#).await;
-    session.expect("2[1]").await;
-    session.expect("2[2]").await;
-    assert!(matches!(
-        within(rx.recv()).await,
-        Some(ServerPacket::Connect(_))
-    ));
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_dropped_session_reconnects_and_keeps_unsent_events() {
     let mut rig = Rig::new();
     let auth = json!({ "token": 1 });
@@ -350,7 +330,9 @@ async fn the_server_ends_a_namespace_with_disconnect_or_connect_error() {
     // With no namespace left, the engine closed, and a new one opens.
     session.expect_closed().await;
     let (_b_tx, _b_rx) = rig.client.connect("/b").unwrap();
-    rig.accept().await.expect("0/b,").await;
+    let mut session = rig.accept().await;
+    session.expect("0/b,").await;
+    session.expect_quiet().await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -374,29 +356,6 @@ async fn a_client_disconnect_flushes_then_closes_the_engine() {
     let (_tx, _rx) = rig.client.connect("/a").unwrap();
     let mut session = rig.accept().await;
     session.expect("0/a,").await;
-    session.expect_quiet().await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_replacement_never_replays_the_previous_sockets_flush() {
-    let mut rig = Rig::new();
-    let (old, _, session) = rig.confirmed("/").await;
-    // Fill the engine channel so the request cannot leave before disconnect.
-    old.send(event("[1]")).await.unwrap();
-    settle().await;
-    let (packet, ack) = event_with_ack("[2]");
-    old.send(packet).await.unwrap();
-    old.disconnect();
-    let (new, _) = rig.client.connect("/").unwrap();
-    drop(old);
-    new.send(event("[3]")).await.unwrap();
-    assert!(within(ack).await.is_err());
-    drop(session);
-
-    let mut session = rig.accept().await;
-    session.expect("0").await;
-    session.send(r#"0{"sid":"new"}"#).await;
-    session.expect("2[3]").await;
     session.expect_quiet().await;
 }
 
@@ -513,17 +472,6 @@ async fn the_client_ends_with_its_last_namespace() {
     within(join).await.unwrap();
 }
 
-#[tokio::test(start_paused = true)]
-async fn acks_fail_when_the_namespace_closes() {
-    let mut rig = Rig::new();
-    let (tx, _rx, mut session) = rig.confirmed("/").await;
-    let (packet, ack) = event_with_ack("[]");
-    tx.send(packet).await.unwrap();
-    session.expect("20[]").await;
-    tx.disconnect();
-    assert!(within(ack).await.is_err());
-}
-
 #[test]
 fn dropping_an_unpolled_driver_closes_its_handles() {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -536,6 +484,7 @@ fn dropping_an_unpolled_driver_closes_its_handles() {
     drop(enter);
     drop(runtime);
     assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+    assert!(matches!(rig.client.connect("/"), Err(SocketError::Closed)));
 }
 
 #[tokio::test]
@@ -624,27 +573,6 @@ async fn a_held_packet_takes_room_made_as_the_session_ends() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn server_termination_cancels_a_local_flush_before_reuse() {
-    let mut rig = Rig::new();
-    let (tx, _, mut session) = rig.confirmed("/a").await;
-    let (_b, _) = rig.client.connect("/b").unwrap();
-    settle().await;
-    tx.send(event("[1]")).await.unwrap();
-    tx.disconnect();
-    let (_new, mut rx) = rig.client.connect("/a").unwrap();
-    session.send("1/a,").await;
-    settle().await;
-    session.expect("0/b,").await;
-    session.expect("0/a,").await;
-    session.send(r#"0/a,{"sid":"new"}"#).await;
-    assert!(matches!(
-        within(rx.recv()).await,
-        Some(ServerPacket::Connect(_))
-    ));
-    session.expect_quiet().await;
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_replacement_connects_once_the_server_processed_disconnect() {
     let mut rig = Rig::new();
     let (root, _, mut session) = rig.confirmed("/").await;
@@ -669,44 +597,6 @@ async fn a_replacement_connects_once_the_server_processed_disconnect() {
         .send(disconnect.receipt.unwrap())
         .unwrap();
     session.expect("0/a,").await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn replacement_auth_waits_for_the_previous_connect_to_settle() {
-    for response in [
-        Some(r#"0/x,{"sid":"old"}"#),
-        Some(r#"4/x,{"message":"no"}"#),
-        None,
-    ] {
-        let mut rig = Rig::new();
-        let (_root, _, mut session) = rig.confirmed("/").await;
-        let (old, _) = rig.client.connect("/x").unwrap();
-        session.expect("0/x,").await;
-        old.disconnect();
-        let (_new, mut rx) = rig
-            .client
-            .socket()
-            .namespace("/x")
-            .auth(&json!({"user":2}))
-            .connect()
-            .unwrap();
-        session.expect_quiet().await;
-        if let Some(response) = response {
-            session.send(response).await;
-            if response.starts_with('0') {
-                session.expect("1/x,").await;
-            }
-        } else {
-            drop(session);
-            session = rig.accept().await;
-            session.expect("0").await;
-        }
-        session.expect(r#"0/x,{"user":2}"#).await;
-        session.send(r#"0/x,{"sid":"new"}"#).await;
-        assert!(
-            matches!(within(rx.recv()).await, Some(ServerPacket::Connect(c)) if c.sid == "new")
-        );
-    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -749,25 +639,6 @@ async fn ack_timeout_stops_waiting_but_keeps_the_event() {
             session.send(r#"0{"sid":"s"}"#).await;
         }
         session.expect(&format!("2{id}[]")).await;
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn concurrent_requests_match_out_of_order_acks() {
-    let mut rig = Rig::new();
-    let (tx, _, mut session) = rig.confirmed("/").await;
-    let mut requests = Vec::new();
-    for id in 0..256 {
-        let (packet, ack) = event_with_ack(r#"["ask"]"#);
-        tx.send(packet).await.unwrap();
-        session.expect(&format!(r#"2{id}["ask"]"#)).await;
-        requests.push((id, ack));
-    }
-    fastrand::Rng::with_seed(42).shuffle(&mut requests);
-    for (id, ack) in requests {
-        let payload = format!("[{id}]");
-        session.send(&format!("3{id}{payload}")).await;
-        assert_eq!(within(ack).await.unwrap().payload, payload);
     }
 }
 
@@ -839,30 +710,6 @@ async fn cancelling_backoff_or_a_retry_restores_the_next_sessions_budget() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_crossed_disconnect_cannot_end_the_replacement_before_confirmation() {
-    let mut rig = Rig::new();
-    let (old, _, mut session) = rig.confirmed("/a").await;
-    assert!(matches!(
-        rig.client.connect("/a"),
-        Err(SocketError::NamespaceConflict { .. })
-    ));
-    let (_b, _) = rig.client.connect("/b").unwrap();
-    session.expect("0/b,").await;
-    old.disconnect();
-    let (_new, mut rx) = rig.client.connect("/a").unwrap();
-    session.expect("1/a,").await;
-    session.expect("0/a,").await;
-    session.send("1/a,").await;
-    session.send(r#"0/a,{"sid":"new"}"#).await;
-    assert!(matches!(within(rx.recv()).await, Some(ServerPacket::Connect(c)) if c.sid == "new"));
-    session.send("1/a,").await;
-    assert!(matches!(
-        within(rx.recv()).await,
-        Some(ServerPacket::Disconnect)
-    ));
-}
-
-#[tokio::test(start_paused = true)]
 async fn terminal_failure_follows_buffered_packets_on_every_receiver() {
     let mut rig = Rig::with(None, ChannelConfig::from(1));
     let (tx, mut a, mut session) = rig.confirmed("/a").await;
@@ -884,29 +731,44 @@ async fn terminal_failure_follows_buffered_packets_on_every_receiver() {
 }
 
 #[tokio::test]
-async fn both_handshakes_report_http_status_without_the_url() {
+async fn the_builder_configures_handshakes_and_failures_hide_the_url() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use crate::client::{ClientBuilder, Transport};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/?token=private", listener.local_addr().unwrap());
-    for (transport, status) in [(Transport::Polling, 401), (Transport::WebSocket, 503)] {
+    let http = reqwest::Client::builder().no_proxy().user_agent("custom");
+    let http = http.build().unwrap();
+    for (transport, status, failure) in [
+        (Transport::Polling, 401, TerminalError::HttpStatus(401)),
+        (Transport::WebSocket, 503, TerminalError::HttpStatus(503)),
+        (Transport::Polling, 0, TerminalError::HandshakeTimeout),
+    ] {
+        let limit = Duration::from_millis(if status == 0 { 500 } else { 20_000 });
         let client = ClientBuilder::new(url.parse().unwrap())
+            .path("custom/")
             .transport(transport)
-            .http_client(reqwest::Client::builder().no_proxy().build().unwrap())
+            .http_client(http.clone())
+            .timeout(Some(limit))
             .reconnection(None)
             .open()
             .unwrap();
         let (_tx, mut rx) = client.connect("/").unwrap();
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut buf = [0; 2048];
-        assert!(stream.read(&mut buf).await.unwrap() > 0);
-        let response =
-            format!("HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-        stream.write_all(response.as_bytes()).await.unwrap();
-        assert!(rx.recv().await.is_none());
-        assert_eq!(rx.terminal_error(), Some(TerminalError::HttpStatus(status)));
+        let len = stream.read(&mut buf).await.unwrap();
+        let request = String::from_utf8_lossy(&buf[..len]);
+        assert!(request.starts_with("GET /custom/?token=private&"));
+        let agent = request.contains("user-agent: custom");
+        assert_eq!(agent, transport == Transport::Polling);
+        if status != 0 {
+            let response =
+                format!("HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+        assert!(within(rx.recv()).await.is_none());
+        assert_eq!(rx.terminal_error(), Some(failure));
         client.join().await;
     }
 }

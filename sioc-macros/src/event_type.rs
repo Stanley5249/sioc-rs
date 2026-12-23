@@ -14,25 +14,17 @@ pub fn expand(input: &syn::DeriveInput) -> darling::Result<TokenStream> {
     let (impl_generics, type_generics, where_clause) = input.generics.split_for_impl();
     let ident = &input.ident;
 
-    let event_name = if let Some(name) = input.event.name {
-        name
-    } else {
-        let name = input.ident.to_string().to_snake_case();
-        let span = input.ident.span();
-        syn::LitStr::new(&name, span)
-    };
+    let event_name = input
+        .event
+        .name
+        .unwrap_or_else(|| syn::LitStr::new(&ident.to_string().to_snake_case(), ident.span()));
 
     let ack_marker = if let Some(ack_type) = input.event.ack {
         quote! { ::sioc::prelude::HasAck<#ack_type> }
     } else {
         quote! { ::sioc::prelude::NoAck }
     };
-
-    let binary_marker = if input.event.binary.is_present() {
-        quote! { ::sioc::prelude::HasBinary }
-    } else {
-        quote! { ::sioc::prelude::NoBinary }
-    };
+    let binary_marker = crate::attrs::binary_marker(input.event.binary);
 
     Ok(quote! {
         impl #impl_generics ::sioc::prelude::EventType for #ident #type_generics #where_clause {

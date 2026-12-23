@@ -64,29 +64,13 @@ pub fn payload_fields(input: &SiocInput) -> darling::Result<&darling::ast::Field
     Ok(fields)
 }
 
-/// Chooses a generated type name outside the caller's generic parameters.
-pub fn fresh_type_ident(generics: &syn::Generics, base: &str) -> syn::Ident {
-    let mut name = base.to_owned();
-    while generics.params.iter().any(|param| match param {
-        syn::GenericParam::Type(param) => param.ident == name,
-        syn::GenericParam::Const(param) => param.ident == name,
-        syn::GenericParam::Lifetime(_) => false,
-    }) {
-        name.push('_');
+/// The marker type of a binary policy.
+pub fn binary_marker(binary: darling::util::Flag) -> proc_macro2::TokenStream {
+    if binary.is_present() {
+        quote::quote!(::sioc::prelude::HasBinary)
+    } else {
+        quote::quote!(::sioc::prelude::NoBinary)
     }
-    syn::Ident::new(&name, proc_macro2::Span::call_site())
-}
-
-/// Chooses a generated lifetime outside the caller's lifetime parameters.
-pub fn fresh_lifetime(generics: &syn::Generics) -> syn::Lifetime {
-    let mut name = "__sioc_de".to_owned();
-    while generics
-        .lifetimes()
-        .any(|param| param.lifetime.ident == name)
-    {
-        name.push('_');
-    }
-    syn::Lifetime::new(&format!("'{name}"), proc_macro2::Span::call_site())
 }
 
 #[cfg(test)]

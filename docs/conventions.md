@@ -30,6 +30,7 @@
 
 - Unit tests sit at the bottom of their file or in the module's `tests.rs`. Derive and end-to-end tests share the `sioc/tests/integration` binary. Put performance measurements in Cargo benchmark targets under `sioc/benches`.
 - Test a rule at the layer that decides it. Manager tests drive the client against a fake engine, engine tests run against local HTTP and WebSocket servers, and end-to-end tests check interoperability with the reference server.
+- When the JavaScript server would close the connection over a packet, teach that rule to the strict server in `manager/model.rs`. It runs random sequences of `Core` calls and prints the seed that failed.
 - Name each test after the contract it protects, and assert the whole outcome, including order and the absence of extra outputs.
 - Synchronize on an explicit event or Tokio's paused clock, never a fixed wait.
 

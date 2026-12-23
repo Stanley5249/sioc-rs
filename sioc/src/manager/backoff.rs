@@ -101,11 +101,15 @@ mod tests {
     #[test]
     fn jitter_stays_within_the_factor() {
         let mut backoff = backoff(Duration::from_secs(1), Duration::from_secs(5), 0.5, None);
-        for _ in 0..100 {
+        let delays: Vec<_> = std::iter::repeat_with(|| {
             backoff.reset();
-            let millis = backoff.next_delay().unwrap().as_millis();
-            assert!((500..=1500).contains(&millis), "{millis}");
-        }
+            backoff.next_delay().unwrap().as_millis()
+        })
+        .take(100)
+        .collect();
+        assert!(delays.iter().all(|delay| (500..=1500).contains(delay)));
+        assert!(delays.iter().any(|delay| *delay < 750));
+        assert!(delays.iter().any(|delay| *delay > 1250));
     }
 
     #[test]
