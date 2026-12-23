@@ -37,7 +37,7 @@ Use `recv` to check whether the server accepted the namespace. The typed event l
 
 When `recv` returns `None`, `close_reason()` tells why the namespace ended. Set `RUST_LOG=sioc=warn` with a tracing subscriber to see failed connection attempts.
 
-Read every receiver continuously. One full receiver pauses all namespaces of the client, and if it stays full for half of the server's `pingTimeout`, its namespace ends. Queue capacities count items, so applications must limit payload sizes and the number of requests awaiting an ack.
+Read every receiver continuously. One full receiver pauses every namespace of the client, and the server may close the connection if that takes too long. Queue capacities count items, so applications must limit payload sizes and the number of requests awaiting an ack.
 
 ## Typed events and acks
 

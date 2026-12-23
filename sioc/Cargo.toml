@@ -53,6 +53,7 @@ vstd.workspace = true
 criterion.workspace = true
 loom.workspace = true
 tokio = { workspace = true, features = ["full", "test-util"] }
+tracing-subscriber = { workspace = true, features = ["fmt"] }
 trybuild.workspace = true
 
 [[bench]]

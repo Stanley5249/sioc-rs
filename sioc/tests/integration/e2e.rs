@@ -13,13 +13,17 @@
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
 use sioc::error::CloseReason;
 use sioc::prelude::*;
+use tracing::Level;
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::layer::SubscriberExt;
 
-use self::fixtures::{Count, Server};
+use self::fixtures::{Count, Server, Total};
 
 const FLOOD: u32 = 2_000;
 /// Every case takes well under a second, so this only turns a hang into a
@@ -54,6 +58,9 @@ struct Answer(u32);
 struct Question(u32);
 #[derive(Debug, EventType, SerializePayload)]
 struct CloseEngine;
+#[derive(Debug, EventType, SerializePayload)]
+#[sioc(event(ack = "Total"))]
+struct HangUp;
 #[derive(Debug, EventType, DeserializePayload)]
 struct Upgraded;
 #[derive(Debug, EventRouter)]
@@ -160,6 +167,23 @@ async fn echo_while_receiving_full() {
             FLOOD
         );
         fixtures::finish(client, tx, rx).await;
+    })
+    .await;
+}
+
+/// Dropping the only sender mid-flood still ends the client.
+#[tokio::test]
+#[ignore = "requires bun; run just test-e2e"]
+async fn drop_sender_mid_flood() {
+    run(&PRESSURE, async |server: &Server, transport, capacity| {
+        let client = server.client(transport, capacity);
+        let (tx, mut rx) = fixtures::connected(&client, "/").await;
+        tx.emit(Flood(FLOOD)).await.unwrap();
+        assert!(matches!(rx.recv().await, Some(ServerPacket::Event(_))));
+        drop(tx);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        client.join().await;
+        drain.await.unwrap();
     })
     .await;
 }
@@ -308,6 +332,54 @@ async fn engine_close_reconnects() {
     .await;
 }
 
+/// The server refuses the CONNECT resent after a reconnection, which closes
+/// only that namespace.
+#[tokio::test]
+#[ignore = "requires bun; run just test-e2e"]
+async fn refused_reconnection_closes_namespace() {
+    run(&ORDINARY, async |server: &Server, transport, capacity| {
+        let client = server.client(transport, capacity);
+        let (tx, mut rx) = fixtures::connected(&client, "/").await;
+        let auth = serde_json::json!({ "token": format!("{transport:?}-{capacity}") });
+        let (once_tx, mut once_rx) = client
+            .socket()
+            .namespace("/once")
+            .auth(&auth)
+            .connect()
+            .unwrap();
+        next_connect(&mut once_rx).await;
+
+        tx.emit(CloseEngine).await.unwrap();
+        next_connect(&mut rx).await;
+        assert!(once_rx.recv().await.is_none());
+        assert!(matches!(
+            once_rx.close_reason(),
+            Some(CloseReason::Refused(error)) if error.message == "used"
+        ));
+        assert!(matches!(
+            once_tx.emit(Count).await,
+            Err(sioc::error::SocketError::Closed)
+        ));
+        fixtures::finish(client, tx, rx).await;
+    })
+    .await;
+}
+
+/// An ack the server never sent fails when the session drops.
+#[tokio::test]
+#[ignore = "requires bun; run just test-e2e"]
+async fn pending_ack_fails_on_drop() {
+    run(&ORDINARY, async |server: &Server, transport, capacity| {
+        let client = server.client(transport, capacity);
+        let (tx, mut rx) = fixtures::connected(&client, "/").await;
+        let handle = tx.emit(HangUp).await.unwrap();
+        assert!(matches!(handle.await, Err(sioc::error::AckError::Lost)));
+        next_connect(&mut rx).await;
+        fixtures::finish(client, tx, rx).await;
+    })
+    .await;
+}
+
 /// A polling session upgrades to WebSocket when the server allows it, and
 /// the namespace keeps working over the new transport.
 #[tokio::test]
@@ -355,4 +427,65 @@ async fn failed_websocket_probe_keeps_polling() {
         fixtures::finish(client, tx, rx).await;
     }).await.unwrap();
     server.stop().await;
+}
+
+/// Collects the log of `sioc` in memory.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// At trace level, the log shows each packet in both directions, but nothing
+/// that the application or the server keeps secret.
+#[tokio::test]
+#[ignore = "requires bun; run just test-e2e"]
+async fn traces_show_every_packet_without_its_content() {
+    run(&ORDINARY, async |server: &Server, transport, capacity| {
+        let log = Log::default();
+        let writer = log.clone();
+        let layer = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(move || writer.clone());
+        let subscriber = tracing_subscriber::registry()
+            .with(Targets::new().with_target("sioc", Level::TRACE))
+            .with(layer);
+        let guard = tracing::subscriber::set_default(subscriber);
+
+        let client = server.client(transport, capacity);
+        let auth = serde_json::json!({ "token": format!("secret-{transport:?}") });
+        let socket = client.socket().namespace("/once").auth(&auth);
+        let (tx, mut rx) = socket.connect().unwrap();
+        let sid = next_connect(&mut rx).await.sid;
+        let (root_tx, root_rx) = fixtures::connected(&client, "/").await;
+        root_tx.emit(Count).await.unwrap().await.unwrap();
+        root_tx.disconnect();
+        drop(root_rx);
+        fixtures::finish(client, tx, rx).await;
+        drop(guard);
+
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        for line in [
+            r#"sent packet header="0/once,""#,
+            r#"received packet header="0/once,""#,
+            r#"sent packet header="2"#,
+            r#"received packet header="3"#,
+            r#"sent packet header="1/once,""#,
+            r#"sent packet kind="message""#,
+            r#"received packet kind="message""#,
+        ] {
+            assert!(log.contains(line), "no {line} in\n{log}");
+        }
+        for secret in ["secret", "count", sid.as_ref()] {
+            assert!(!log.contains(secret), "{secret} in\n{log}");
+        }
+    })
+    .await;
 }

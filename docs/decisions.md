@@ -50,7 +50,7 @@ This file records the reasons behind the current design, and the [specification]
 - The heartbeat window saturates, and a deadline past what `Instant` holds falls back to 30 years. A hostile handshake with huge ping values made the addition overflow and panic the client.
 - A failed WebSocket upgrade keeps polling, and out-of-place Open, Pong, and Upgrade packets are ignored, like JS. Failing the session on either ended working connections.
 - The reader answers pings through a one-slot channel that keeps the pong it holds. The server needs one pong per window, and a bounded channel cannot queue one per ping.
-- Keep session ids, namespaces and backend error text out of traces. Redacting the URL alone left other ways to log credentials or payload fragments.
+- Traces show the start of each packet, up to its payload or the query of its namespace, because several namespaces are hard to tell apart without it. Session ids, payloads and backend error text stay out. Redacting the URL alone left other ways to log credentials or payload fragments.
 
 - The query of the server URL is encoded again for every request. Copying it unchanged when it held no protocol parameter was a second path that only tests could check.
 

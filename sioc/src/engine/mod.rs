@@ -289,6 +289,7 @@ impl Reader {
             });
         }
         io::trace("received packet", &packet);
+        let (kind, _) = packet.describe();
         let message = match packet {
             Packet::Message(text) => ServerMessage::Text(text),
             Packet::Binary(bytes) => ServerMessage::Binary(bytes),
@@ -298,7 +299,11 @@ impl Reader {
                 return Ok(true);
             }
             Packet::Close => return Ok(false),
-            Packet::Open(_) | Packet::Pong(_) | Packet::Upgrade | Packet::Noop => return Ok(true),
+            Packet::Noop => return Ok(true),
+            Packet::Open(_) | Packet::Pong(_) | Packet::Upgrade => {
+                io::ignored(kind);
+                return Ok(true);
+            }
         };
         let delivery = io::deliver(&mut self.server_tx, message);
         if !io::before(self.heartbeat.deadline, delivery).await? {

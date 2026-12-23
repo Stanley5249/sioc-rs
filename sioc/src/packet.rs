@@ -12,7 +12,7 @@ use vstd::prelude::*;
 use crate::ack::AckSender;
 
 /// The server's payload that confirms a namespace connection.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Connect {
     /// The socket id, new for each connection.
     pub sid: ByteString,
@@ -22,7 +22,7 @@ pub struct Connect {
 }
 
 /// The server's payload that refuses a namespace connection.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Error, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Error, Deserialize)]
 #[error("{message}")]
 #[serde(from = "Refusal")]
 pub struct ConnectError {
@@ -57,7 +57,7 @@ impl From<Refusal> for ConnectError {
 }
 
 /// A received event before its conversion into a typed event.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DynEvent {
     /// The JSON array of the event name and arguments.
     pub payload: ByteString,
@@ -85,7 +85,7 @@ impl DynEvent {
 /// It remembers the namespace connection that delivered the event, because a
 /// server may count ack ids per connection, so a reply on a later connection
 /// could answer a different request.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(verus_only, verus_verify)]
 pub struct DynAckId {
     pub(crate) id: u64,
@@ -116,7 +116,7 @@ impl DynAckId {
 }
 
 /// A received acknowledgement before its conversion into a typed one.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DynAck {
     /// The JSON array of the ack arguments.
     pub payload: ByteString,
@@ -129,7 +129,7 @@ pub struct DynAck {
 /// A reconnection shows up as another [`Connect`](Self::Connect) with a new
 /// `sid`. The end of the namespace is not a packet but a
 /// [`CloseReason`](crate::error::CloseReason).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerPacket {
     /// The server confirmed the namespace.
     Connect(Connect),
