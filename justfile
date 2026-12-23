@@ -74,7 +74,8 @@ test-e2e: (_nextest "--run-ignored all -E 'test(/^e2e::/) | binary(pipelined_ack
 # docs/spec.md lists what each part shows.
 [doc("Prove the specification with Lean and TLC, and check the manager against it.")]
 [group("tests")]
-prove: _prove-core (_pixi "refine") (_pixi "tlc")
+[parallel]
+prove: _refine (_pixi "tlc")
 
 # Build the documentation.
 [group("docs")]
@@ -125,6 +126,8 @@ _nextest *args:
 # The checker writes the steps of the core that `refine` reads.
 _prove-core $SIOC_STEPS=(justfile_directory() / "target/proof"):
     cargo nextest run --release -p sioc --lib --run-ignored all --ignore-default-filter -E 'test(/^manager::(checker|wake)::/)'
+
+_refine: _prove-core (_pixi "refine")
 
 # spec/pixi.toml holds the tasks, and pixi installs their tools on first use.
 _pixi *args:
