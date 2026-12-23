@@ -55,7 +55,11 @@ impl Relay {
             let mut seeds = Rng::with_seed(seed);
             let mut connections = JoinSet::new();
             while let Ok((client, _)) = listener.accept().await {
-                let server = TcpStream::connect(target).await.unwrap();
+                // Many runs in a row use up the ports of the system for a
+                // while.
+                let Ok(server) = TcpStream::connect(target).await else {
+                    continue;
+                };
                 let (up, down) = (seeds.fork(), seeds.fork());
                 let is_calm = Arc::clone(&is_calm);
                 connections.spawn(async move {
