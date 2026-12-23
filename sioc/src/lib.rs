@@ -28,6 +28,7 @@ mod manager;
 mod parser;
 #[cfg(verus_only)]
 mod spec;
+mod text;
 
 /// The Socket.IO protocol revision this crate speaks, over Engine.IO
 /// revision 4.

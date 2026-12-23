@@ -13,13 +13,14 @@ use tokio_tungstenite::tungstenite;
 use url::Url;
 
 use crate::ack::AckSender;
-use crate::binary::{AttachmentsBuilder, MAX_ATTACHMENTS};
-use crate::engine::{ClientMessage, Connector};
+use crate::binary::AttachmentsBuilder;
+use crate::engine::Connector;
 pub use crate::engine::{Transport, WebSocketStream};
 use crate::error::{CloseReason, SessionError, SocketError, TerminalError, TryRecvError};
 use crate::manager::{Backoff, Core, Handle, Message, Shared};
 use crate::marker::{AckId, AckMarker, AckType, EventType, HasBinary, NoBinary};
 use crate::packet::{ClientPacket, DynAckId, DynEvent, ServerPacket};
+use crate::parser::Payload;
 use crate::payload::{SerializePayload, ack_to_json, event_to_json};
 use crate::{engine, parser};
 
@@ -383,7 +384,7 @@ impl SocketBuilder<'_> {
     /// namespace is already open, or the client's task has ended.
     pub fn connect(self) -> Result<(SocketSender, SocketReceiver), SocketError> {
         let ns = self.ns;
-        if !ns.starts_with('/') || ns.contains([',', '\x1e']) {
+        if !parser::is_namespace(&ns) {
             return Err(SocketError::InvalidNamespace);
         }
         let ChannelConfig {
@@ -445,19 +446,12 @@ impl Inner {
 
     fn message(
         &self,
-        kind: char,
         id: Option<u64>,
-        payload: &str,
-        attachments: Vec<Bytes>,
+        payload: Payload<'_>,
         slot: OwnedSemaphorePermit,
     ) -> Message {
-        let packet = ClientMessage {
-            text: parser::encode(kind, &self.ns, attachments.len(), id, payload),
-            attachments,
-            receipt: None,
-        };
         Message {
-            packet,
+            packet: payload.into_message(&self.ns, id),
             _slot: slot,
         }
     }
@@ -468,10 +462,10 @@ impl Inner {
         attachments: Vec<Bytes>,
         ack_tx: Option<AckSender>,
     ) -> Result<(), SocketError> {
-        check(payload, &attachments, true)?;
+        let payload = Payload::new(payload, attachments, true)?;
         let slot = Arc::clone(&self.capacity).acquire_owned().await;
         let slot = slot.map_err(|_| SocketError::Closed)?;
-        let encode = |id| self.message(parser::EVENT, id, payload, attachments, slot);
+        let encode = |id| self.message(id, payload, slot);
         let waiter = ack_tx.map(Into::into);
         self.shared
             .with(|core| core.emit(&self.ns, self.id, waiter, encode))
@@ -483,7 +477,7 @@ impl Inner {
         attachments: Vec<Bytes>,
         DynAckId { id, connection }: DynAckId,
     ) -> Result<(), SocketError> {
-        check(payload, &attachments, false)?;
+        let payload = Payload::new(payload, attachments, false)?;
         // The buffer may stay full across a reconnection, which leaves the
         // reply without a recipient.
         let mut current = self.connection.clone();
@@ -494,19 +488,10 @@ impl Inner {
             slot = Arc::clone(&self.capacity).acquire_owned() => slot,
         };
         let slot = slot.map_err(|_| SocketError::Closed)?;
-        let message = self.message(parser::ACK, Some(id), payload, attachments, slot);
+        let message = self.message(Some(id), payload, slot);
         self.shared
             .with(|core| core.reply(&self.ns, self.id, connection, message))
     }
-}
-
-/// Checks what the server would answer by closing the whole connection.
-fn check(payload: &str, attachments: &[Bytes], event: bool) -> Result<(), SocketError> {
-    let count = attachments.len();
-    if count > MAX_ATTACHMENTS {
-        return Err(SocketError::AttachmentCount { count });
-    }
-    parser::check_payload(payload, count, event).map_err(|_| SocketError::InvalidPayload)
 }
 
 impl Drop for Inner {
@@ -559,7 +544,7 @@ impl SocketSender {
     /// # Errors
     ///
     /// Returns [`SocketError::AttachmentCount`] without attachments or with
-    /// more than [`MAX_ATTACHMENTS`], or any error of [`emit`](Self::emit).
+    /// more than [`MAX_ATTACHMENTS`](crate::binary::MAX_ATTACHMENTS), or any error of [`emit`](Self::emit).
     pub async fn emit_binary<E>(
         &self,
         build: impl FnOnce(&mut AttachmentsBuilder) -> E,
@@ -576,7 +561,12 @@ impl SocketSender {
         event: E,
         attachments: Vec<Bytes>,
     ) -> Result<<E::Ack as AckMarker>::Handle, SocketError> {
-        const { assert!(!is_reserved(E::NAME), "Socket.IO reserves this event name") };
+        const {
+            assert!(
+                !parser::is_reserved(E::NAME),
+                "Socket.IO reserves this event name"
+            )
+        };
         let payload = event_to_json(&event)?;
         drop(event);
         let (ack_tx, handle) = E::Ack::request();
@@ -607,7 +597,7 @@ impl SocketSender {
     /// # Errors
     ///
     /// Returns [`SocketError::AttachmentCount`] without attachments or with
-    /// more than [`MAX_ATTACHMENTS`], or any error of
+    /// more than [`MAX_ATTACHMENTS`](crate::binary::MAX_ATTACHMENTS), or any error of
     /// [`acknowledge`](Self::acknowledge).
     pub async fn acknowledge_binary<A>(
         &self,
@@ -636,13 +626,7 @@ impl SocketSender {
                 payload,
                 ack_tx,
                 attachments,
-            } => {
-                // Typed events check their name when they compile.
-                if crate::payload::event_name(&payload).is_ok_and(|name| is_reserved(&name)) {
-                    return Err(SocketError::InvalidPayload);
-                }
-                self.inner.event(&payload, attachments, ack_tx).await
-            }
+            } => self.inner.event(&payload, attachments, ack_tx).await,
             ClientPacket::Ack {
                 payload,
                 id,
@@ -675,18 +659,6 @@ fn attach<T>(
         empty if empty.is_empty() => Err(SocketError::AttachmentCount { count: 0 }),
         attachments => Ok((payload, attachments)),
     }
-}
-
-const fn is_reserved(name: &str) -> bool {
-    matches!(
-        name.as_bytes(),
-        b"connect"
-            | b"connect_error"
-            | b"disconnect"
-            | b"disconnecting"
-            | b"newListener"
-            | b"removeListener"
-    )
 }
 
 /// Receives from one namespace. When it is full, every namespace of the client

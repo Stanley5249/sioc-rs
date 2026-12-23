@@ -73,7 +73,7 @@ impl DynEvent {
     pub fn new(payload: impl Into<ByteString>, id: Option<u64>) -> Self {
         Self {
             payload: payload.into(),
-            id: id.map(|id| DynAckId { id, connection: 0 }),
+            id: id.map(DynAckId::new),
             attachments: Vec::new(),
         }
     }
@@ -100,7 +100,14 @@ impl std::fmt::Debug for DynAckId {
     }
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl DynAckId {
+    /// An id that belongs to no connection yet.
+    #[cfg_attr(verus_only, verus_spec(out => ensures out.id == id && out.connection == 0))]
+    pub(crate) fn new(id: u64) -> Self {
+        Self { id, connection: 0 }
+    }
+
     /// Returns the id on the wire.
     #[must_use]
     pub fn get(&self) -> u64 {
