@@ -6,7 +6,7 @@ error[E0277]: `emit` cannot send `Image`
   |        |
   |        required by a bound introduced by this call
   |
-help: the trait `Emit<_>` is not implemented for `Image`
+help: the trait `Emit<_, _>` is not implemented for `Image`
  --> tests/ui/emit_binary_by_value.rs:5:1
   |
 5 | struct Image(Placeholder);
@@ -18,10 +18,10 @@ note: required by a bound in `sioc::client::SocketSender::emit`
   |
   | impl SocketSender {
 ...
-  |     pub async fn emit<E, B>(
-...
-  |         E: Emit<B>,
-  |            ^^^^^^^ required by this bound in `SocketSender::emit`
+  |     pub async fn emit<E, A, B>(&self, event: E) -> Result<E::Output, SocketError>
+  |     where
+  |         E: Emit<A, B>,
+  |            ^^^^^^^^^^ required by this bound in `SocketSender::emit`
 
 error[E0277]: `emit` cannot send `Image`
  --> tests/ui/emit_binary_by_value.rs:8:5
@@ -29,7 +29,7 @@ error[E0277]: `emit` cannot send `Image`
 8 |     tx.emit(image).await.unwrap();
   |     ^^^^^^^^^^^^^^ expected an event, or a closure for an event with attachments
   |
-help: the trait `Emit<_>` is not implemented for `Image`
+help: the trait `Emit<_, _>` is not implemented for `Image`
  --> tests/ui/emit_binary_by_value.rs:5:1
   |
 5 | struct Image(Placeholder);
@@ -41,10 +41,10 @@ note: required by a bound in `sioc::client::SocketSender::emit`
   |
   | impl SocketSender {
 ...
-  |     pub async fn emit<E, B>(
-...
-  |         E: Emit<B>,
-  |            ^^^^^^^ required by this bound in `SocketSender::emit`
+  |     pub async fn emit<E, A, B>(&self, event: E) -> Result<E::Output, SocketError>
+  |     where
+  |         E: Emit<A, B>,
+  |            ^^^^^^^^^^ required by this bound in `SocketSender::emit`
 
 error[E0277]: `emit` cannot send `Image`
  --> tests/ui/emit_binary_by_value.rs:8:20
@@ -52,7 +52,7 @@ error[E0277]: `emit` cannot send `Image`
 8 |     tx.emit(image).await.unwrap();
   |                    ^^^^^ expected an event, or a closure for an event with attachments
   |
-help: the trait `Emit<_>` is not implemented for `Image`
+help: the trait `Emit<_, _>` is not implemented for `Image`
  --> tests/ui/emit_binary_by_value.rs:5:1
   |
 5 | struct Image(Placeholder);
@@ -64,7 +64,7 @@ note: required by a bound in `sioc::client::SocketSender::emit`
   |
   | impl SocketSender {
 ...
-  |     pub async fn emit<E, B>(
-...
-  |         E: Emit<B>,
-  |            ^^^^^^^ required by this bound in `SocketSender::emit`
+  |     pub async fn emit<E, A, B>(&self, event: E) -> Result<E::Output, SocketError>
+  |     where
+  |         E: Emit<A, B>,
+  |            ^^^^^^^^^^ required by this bound in `SocketSender::emit`

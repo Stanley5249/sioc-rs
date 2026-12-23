@@ -11,51 +11,93 @@ use bytes::Bytes;
 use crate::binary::{self, AttachmentsBuilder};
 use crate::error::{EventError, SocketError};
 use crate::marker::{AckMarker, BinaryMarker, EventType, HasBinary, NoBinary};
-use crate::packet::{DynAckId, DynEvent};
-use crate::payload::{DeserializePayload, SerializePayload, event_from_json};
+use crate::packet::{ClientPacket, DynAckId, DynEvent};
+use crate::parser;
+use crate::payload::{DeserializePayload, SerializePayload, event_from_json, event_to_json};
 
-/// What [`emit`](crate::client::SocketSender::emit) takes: an event, or a
-/// closure that builds one with attachments. `B` is the binary policy of the
-/// event, which keeps the two implementations apart.
+/// Builds the packet of an emit from an event, or from a closure that builds
+/// one with attachments. `A` and `B` are the policies of the event, which keep
+/// the two implementations apart.
+///
+/// A function that wraps `emit` can name them in its bound.
+///
+/// ```rust
+/// use sioc::error::Result;
+/// use sioc::marker::{HasAck, NoBinary};
+/// use sioc::prelude::*;
+///
+/// async fn request<E, A>(tx: &SocketSender, event: E) -> Result<A>
+/// where
+///     E: Emit<HasAck<A>, NoBinary, Output = AckHandle<A>>,
+///     A: AckType + DeserializePayload,
+/// {
+///     Ok(tx.emit(event).await?.await?.payload)
+/// }
+/// ```
 #[diagnostic::on_unimplemented(
     message = "`emit` cannot send `{Self}`",
     label = "expected an event, or a closure for an event with attachments",
     note = "derive `EventType` and `SerializePayload` for an event",
     note = "wrap an event with attachments in `|files: &mut AttachmentsBuilder| ...`"
 )]
-pub trait Emit<B> {
-    /// The event that goes out.
-    type Event: EventType + SerializePayload;
+pub trait Emit<A: AckMarker, B: BinaryMarker> {
+    /// What [`emit`](crate::client::SocketSender::emit) returns: `()`, or an
+    /// [`AckHandle`](crate::ack::AckHandle) when the event expects an ack.
+    type Output;
 
-    /// Returns the event and its attachments.
+    /// Serializes the event.
     ///
     /// # Errors
     ///
-    /// Returns [`SocketError::AttachmentCount`] if a closure adds none.
-    fn build(self) -> Result<(Self::Event, Vec<Bytes>), SocketError>;
+    /// Returns an error if the payload fails to serialize or a closure adds no
+    /// attachment.
+    fn prepare(self) -> Result<(ClientPacket, Self::Output), SocketError>;
 }
 
-impl<E> Emit<NoBinary> for E
+impl<E, A> Emit<A, NoBinary> for E
 where
-    E: EventType<Binary = NoBinary> + SerializePayload,
+    E: EventType<Ack = A, Binary = NoBinary> + SerializePayload,
+    A: AckMarker,
 {
-    type Event = E;
+    type Output = A::Handle;
 
-    fn build(self) -> Result<(E, Vec<Bytes>), SocketError> {
-        Ok((self, Vec::new()))
+    fn prepare(self) -> Result<(ClientPacket, A::Handle), SocketError> {
+        packet(&self, Vec::new())
     }
 }
 
-impl<F, E> Emit<HasBinary> for F
+impl<F, E, A> Emit<A, HasBinary> for F
 where
     F: FnOnce(&mut AttachmentsBuilder) -> E,
-    E: EventType<Binary = HasBinary> + SerializePayload,
+    E: EventType<Ack = A, Binary = HasBinary> + SerializePayload,
+    A: AckMarker,
 {
-    type Event = E;
+    type Output = A::Handle;
 
-    fn build(self) -> Result<(E, Vec<Bytes>), SocketError> {
-        binary::attach(self)
+    fn prepare(self) -> Result<(ClientPacket, A::Handle), SocketError> {
+        let (event, attachments) = binary::attach(self)?;
+        packet(&event, attachments)
     }
+}
+
+fn packet<E: EventType + SerializePayload>(
+    event: &E,
+    attachments: Vec<Bytes>,
+) -> Result<(ClientPacket, <E::Ack as AckMarker>::Handle), SocketError> {
+    const {
+        assert!(
+            !parser::is_reserved(E::NAME),
+            "Socket.IO reserves this event name"
+        )
+    };
+    let payload = event_to_json(event)?.into();
+    let (ack_tx, handle) = E::Ack::request();
+    let packet = ClientPacket::Event {
+        payload,
+        ack_tx,
+        attachments,
+    };
+    Ok((packet, handle))
 }
 
 /// A received event of type `E`, with the ack id and attachments its

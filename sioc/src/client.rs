@@ -18,10 +18,9 @@ pub use crate::engine::{Transport, WebSocketStream};
 use crate::error::{CloseReason, SessionError, SocketError, TerminalError, TryRecvError};
 use crate::event::Emit;
 use crate::manager::{Backoff, Core, Handle, Message, Shared, Waiter};
-use crate::marker::{AckId, AckMarker, AckType, EventType};
+use crate::marker::{AckId, AckMarker, AckType, BinaryMarker};
 use crate::packet::{ClientPacket, DynAckId, DynEvent, ServerPacket};
 use crate::parser::Payload;
-use crate::payload::{SerializePayload, ack_to_json, event_to_json};
 use crate::{engine, parser};
 
 /// Queue capacities in items. A single `usize` sets all three. These limits
@@ -537,26 +536,15 @@ impl SocketSender {
     /// [`SocketError::AttachmentCount`] if a closure adds no attachment or
     /// more than [`MAX_ATTACHMENTS`](crate::binary::MAX_ATTACHMENTS), or an
     /// error if the payload fails to serialize.
-    pub async fn emit<E, B>(
-        &self,
-        event: E,
-    ) -> Result<<<E::Event as EventType>::Ack as AckMarker>::Handle, SocketError>
+    pub async fn emit<E, A, B>(&self, event: E) -> Result<E::Output, SocketError>
     where
-        E: Emit<B>,
+        E: Emit<A, B>,
+        A: AckMarker,
+        B: BinaryMarker,
     {
-        const {
-            assert!(
-                !parser::is_reserved(<E::Event as EventType>::NAME),
-                "Socket.IO reserves this event name"
-            )
-        };
-        let (payload, attachments) = {
-            let (event, attachments) = event.build()?;
-            (event_to_json(&event)?, attachments)
-        };
-        let (ack_tx, handle) = <E::Event as EventType>::Ack::request();
-        self.inner.event(&payload, attachments, ack_tx).await?;
-        Ok(handle)
+        let (packet, output) = event.prepare()?;
+        self.send(packet).await?;
+        Ok(output)
     }
 
     /// Replies to a received event. The reply goes only to the connection
@@ -571,13 +559,10 @@ impl SocketSender {
     pub async fn acknowledge<T, A, B>(&self, id: AckId<A>, ack: T) -> Result<(), SocketError>
     where
         T: Acknowledge<A, B>,
-        A: AckType + SerializePayload,
+        A: AckType,
+        B: BinaryMarker,
     {
-        let (payload, attachments) = {
-            let (ack, attachments) = ack.build()?;
-            (ack_to_json(&ack)?, attachments)
-        };
-        self.inner.reply(&payload, attachments, id.into_dyn()).await
+        self.send(ack.into_client_packet(id)?).await
     }
 
     /// Sends a packet that carries its own JSON.

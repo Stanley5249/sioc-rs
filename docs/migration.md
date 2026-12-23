@@ -24,7 +24,7 @@ Follow the [installation instructions](../README.md#installation) for 0.6. Remov
 | `Signal` and direct access to Tokio's receiver | Match `ServerPacket` through `recv` or `try_recv`. Use `listen` for typed events. |
 | `Directive`, `Ns`, `Packet` and public manager internals | Use `sioc::packet::ClientPacket` with `client_tx.send()` for raw events and replies. The wire codec is private. |
 | `event::EventType` and `ack::AckType` | Import both marker traits from `sioc::marker` or use the prelude. |
-| `client::Emit` and `client::Acknowledge` | Import them from `sioc::event` and `sioc::ack` or use the prelude. `emit` and `acknowledge` take a value or a closure as before, but both traits have new parameters and methods. |
+| `client::Emit` and `client::Acknowledge` | Import them from `sioc::event` and `sioc::ack` or use the prelude. Calls and bounds such as `Emit<HasAck<A>, NoBinary>` stay the same. Your own implementation returns a `ClientPacket`. |
 | Optional attachments in packets | `attachments` is a `Vec<Bytes>` that is empty without any. |
 | One ack error for a lost connection | `AckError::NotSent` means that the event never left, so emitting it again is safe. `AckError::Lost` means that the server may have handled it. |
 | Numeric ack ids in custom handlers | Pass `Option<DynAckId>` to `EventHandler::handle`. A reply on a different connection fails with `SocketError::Closed`. |
