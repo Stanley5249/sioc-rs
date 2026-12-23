@@ -12,6 +12,8 @@ pub mod payload;
 mod engine;
 mod manager;
 mod parser;
+#[cfg(verus_only)]
+mod spec;
 
 /// The Socket.IO protocol revision this crate speaks, over Engine.IO
 /// revision 4.

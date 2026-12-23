@@ -1,0 +1,24 @@
+# The prover of `just prove`. Pixi installs it into `spec/.pixi`.
+[workspace]
+name = "sioc-spec"
+channels = ["conda-forge"]
+platforms = ["linux-64", "osx-arm64", "win-64"]
+preview = ["pixi-build"]
+
+[dependencies]
+# No conda channel has it.
+verus = { path = "tools/verus" }
+
+# Verus runs the compiler of this environment instead of asking rustup.
+[activation.env]
+VERUS_USE_RUSTUP = "0"
+
+# Rustup would tell Verus where the compiler's libraries are.
+[target.linux-64.activation.env]
+LD_LIBRARY_PATH = "$CONDA_PREFIX/lib"
+
+# `focus` proves this crate and trusts the proofs that vstd was released with.
+[tasks.verus]
+cmd = "$CONDA_PREFIX/share/verus/cargo-verus verus focus -p sioc --no-default-features --target-dir target/verus --lib"
+cwd = ".."
+env = { RUSTFLAGS = "--cfg verus_only" }
