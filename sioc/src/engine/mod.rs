@@ -49,17 +49,40 @@ pub enum Transport {
     WebSocket,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl Transport {
+    /// The scheme and the name of this transport for a server URL.
+    #[cfg_attr(verus_only, verus_spec(out => ensures match out {
+        Some((scheme, name)) => {
+            &&& name@ == if self is Polling { "polling"@ } else { "websocket"@ }
+            &&& scheme@ == match (self is Polling, is_secure(base@)) {
+                (true, false) => "http"@,
+                (true, true) => "https"@,
+                (false, false) => "ws"@,
+                (false, true) => "wss"@,
+            }
+            &&& is_secure(base@) || base@ == "http"@ || base@ == "ws"@
+        },
+        None => !is_secure(base@) && base@ != "http"@ && base@ != "ws"@,
+    }))]
+    fn names(self, base: &str) -> Option<(&'static str, &'static str)> {
+        let secure = base == "https" || base == "wss";
+        if !secure && base != "http" && base != "ws" {
+            return None;
+        }
+        Some(match (self, secure) {
+            (Self::Polling, false) => ("http", "polling"),
+            (Self::Polling, true) => ("https", "polling"),
+            (Self::WebSocket, false) => ("ws", "websocket"),
+            (Self::WebSocket, true) => ("wss", "websocket"),
+        })
+    }
+
     /// Like `createTransport`, the transport chooses the scheme and owns the
     /// protocol query parameters. Only a new session has no `sid`.
-    fn url(self, base: &Url, sid: Option<&str>) -> Result<Url, SessionError> {
-        let (scheme, transport) = match (self, base.scheme()) {
-            (Self::Polling, "http" | "ws") => ("http", "polling"),
-            (Self::Polling, "https" | "wss") => ("https", "polling"),
-            (Self::WebSocket, "http" | "ws") => ("ws", "websocket"),
-            (Self::WebSocket, "https" | "wss") => ("wss", "websocket"),
-            _ => return Err(SessionError::Protocol("unsupported server URL scheme")),
-        };
+    #[cfg_attr(verus_only, verus_verify(external_body))]
+    fn url(self, base: &Url, sid: Option<&str>) -> Option<Url> {
+        let (scheme, transport) = self.names(base.scheme())?;
         let own = |key: &str| matches!(key, "EIO" | "transport" | "sid");
         let mut url = base.clone();
         url.set_fragment(None);
@@ -68,9 +91,8 @@ impl Transport {
             .extend_pairs(base.query_pairs().filter(|(key, _)| !own(key)))
             .extend_pairs([("EIO", "4"), ("transport", transport)])
             .extend_pairs(sid.map(|sid| ("sid", sid)));
-        let set = url.set_scheme(scheme);
-        set.map_err(|()| SessionError::Protocol("invalid server URL"))?;
-        Ok(url)
+        url.set_scheme(scheme).ok()?;
+        Some(url)
     }
 }
 
@@ -99,6 +121,16 @@ pub(crate) struct Config {
     pub transport: Transport,
     /// Slots of each channel between the engine and the manager.
     pub capacity: usize,
+}
+
+#[cfg_attr(verus_only, verus_verify)]
+impl Config {
+    /// Where `transport` opens a session or continues `sid`.
+    #[cfg_attr(verus_only, verus_verify)]
+    fn url(&self, transport: Transport, sid: Option<&str>) -> Result<Url, SessionError> {
+        let url = transport.url(&self.url, sid);
+        url.ok_or(SessionError::Protocol("unsupported server URL scheme"))
+    }
 }
 
 /// One open session.

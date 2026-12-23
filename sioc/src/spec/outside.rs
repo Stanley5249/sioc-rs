@@ -4,11 +4,13 @@
 use bytestring::ByteString;
 use vstd::prelude::*;
 use vstd::std_specs::cmp::PartialEqSpec;
+use vstd::string::StringSliceAdditionalSpecFns;
 
 use crate::engine::ServerMessage;
 use crate::error::{CloseReason, SessionError, SocketError, TerminalError};
 use crate::packet::{Connect, ConnectError, DynAck, DynEvent, ServerPacket};
 use crate::parser::Decoded;
+use crate::spec::wire;
 
 verus! {
 
@@ -47,6 +49,11 @@ pub struct ExAttachmentsError(crate::error::AttachmentsError);
 
 #[verifier::external_type_specification]
 pub struct ExReconnectionConfig(crate::client::ReconnectionConfig);
+
+pub assume_specification[ std::process::abort ]() -> !
+    ensures
+        false,
+;
 
 pub uninterp spec fn nanos(duration: core::time::Duration) -> nat;
 
@@ -144,6 +151,45 @@ pub assume_specification<'a>[ core::str::Chars::<'a>::as_str ](chars: &core::str
 
 #[verifier::external_type_specification]
 #[verifier::external_body]
+pub struct ExParseIntError(core::num::ParseIntError);
+
+/// What `parse` reads.
+pub uninterp spec fn parsed<F>(text: Seq<char>) -> Option<F>;
+
+#[verifier::external_trait_specification]
+pub trait ExFromStr: Sized {
+    type ExternalTraitSpecificationFor: core::str::FromStr;
+
+    type Err;
+}
+
+pub assume_specification<F: core::str::FromStr>[ str::parse::<F> ](text: &str) -> (out: Result<F, F::Err>)
+    ensures
+        parsed::<F>(text@) == match out { Ok(value) => Some(value), Err(_) => None },
+;
+
+pub broadcast axiom fn parsed_number(text: Seq<char>)
+    requires
+        wire::all_digits(text),
+    ensures
+        #[trigger] parsed::<u64>(text) == wire::id(text),
+;
+
+pub broadcast axiom fn shown_number(number: u64, text: String)
+    requires
+        #[trigger] vstd::string::to_string_from_display_ensures::<u64>(&number, text),
+    ensures
+        text@ == wire::digits(number as nat),
+;
+
+/// Rust allocates at most `isize::MAX` bytes.
+pub broadcast axiom fn text_size(text: &str)
+    ensures
+        #[trigger] text.spec_bytes().len() <= isize::MAX,
+;
+
+#[verifier::external_type_specification]
+#[verifier::external_body]
 pub struct ExJsonError(serde_json::Error);
 
 pub assume_specification<'a, T: serde::Deserialize<'a>>[ serde_json::from_str::<T> ](text: &'a str) -> Result<T, serde_json::Error>;
@@ -166,6 +212,13 @@ pub assume_specification[ <ByteString as Clone>::clone ](text: &ByteString) -> (
 ;
 
 pub assume_specification[ <CloseReason as Clone>::clone ](reason: &CloseReason) -> CloseReason;
+
+pub assume_specification<T: Default>[ core::mem::take::<T> ](dest: &mut T) -> (out: T)
+    ensures
+        out == *old(dest),
+    opens_invariants none
+    no_unwind
+;
 
 pub assume_specification<T>[ core::mem::replace::<T> ](dest: &mut T, src: T) -> (old_value: T)
     ensures

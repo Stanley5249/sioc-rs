@@ -67,7 +67,10 @@ pub assume_specification<T>[ SetOnce::<T>::set ](cell: &SetOnce<T>, value: T) ->
 #[verifier::reject_recursive_types(T)]
 pub struct ExOneshot<T>(oneshot::Sender<T>);
 
-pub assume_specification<T>[ oneshot::Sender::<T>::send ](tx: oneshot::Sender<T>, value: T) -> Result<(), T>;
+pub assume_specification<T>[ oneshot::Sender::<T>::send ](tx: oneshot::Sender<T>, value: T) -> Result<(), T>
+    opens_invariants none
+    no_unwind
+;
 
 /// Whether the other end is gone.
 pub uninterp spec fn closed<T>(tx: oneshot::Sender<T>) -> bool;
@@ -118,8 +121,16 @@ pub assume_specification[ SessionError::summary ](error: &SessionError) -> Termi
 
 #[verifier::external_type_specification]
 #[verifier::external_body]
-#[verifier::reject_recursive_types(C)]
-pub(crate) struct ExShared<C>(crate::manager::shared::Shared<C>);
+#[verifier::reject_recursive_types(T)]
+pub struct ExMutex<T: ?Sized>(std::sync::Mutex<T>);
+
+pub assume_specification<T>[ std::sync::Mutex::<T>::new ](value: T) -> std::sync::Mutex<T>;
+
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExNotify(tokio::sync::Notify);
+
+pub assume_specification[ tokio::sync::Notify::new ]() -> tokio::sync::Notify;
 
 #[verifier::external_type_specification]
 #[verifier::external_body]

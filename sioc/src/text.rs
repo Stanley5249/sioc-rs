@@ -4,7 +4,7 @@
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use bytes::Bytes;
 #[cfg(verus_only)]
-use {crate::spec::outside::base64, crate::spec::wire, vstd::prelude::*, vstd::utf8::encode_utf8};
+use {crate::spec::outside::*, crate::spec::wire, vstd::prelude::*, vstd::utf8::encode_utf8};
 
 /// The first character and the rest.
 #[cfg_attr(verus_only, verus_spec(out => ensures
@@ -17,6 +17,12 @@ pub(crate) fn pop(text: &str) -> Option<(char, &str)> {
         Some(first) => Some((first, chars.as_str())),
         None => None,
     }
+}
+
+/// The text without the white space before it.
+#[cfg_attr(verus_only, verus_verify(external_body), verus_spec(out => ensures out@ == wire::trimmed(text@)))]
+pub(crate) fn trim(text: &str) -> &str {
+    text.trim_start()
 }
 
 /// The text before and after the first `separator`.
@@ -38,26 +44,29 @@ pub(crate) fn digits(text: &str) -> (&str, &str) {
 }
 
 /// The number that digits stand for, if it fits.
-#[cfg_attr(verus_only, verus_verify(external_body), verus_spec(out =>
+#[cfg_attr(verus_only, verus_spec(out =>
     requires wire::all_digits(text@),
     ensures out == wire::id(text@),
 ))]
 pub(crate) fn number(text: &str) -> Option<u64> {
+    proof! { broadcast use parsed_number; }
     text.parse().ok()
 }
 
-#[cfg_attr(verus_only, verus_verify(external_body), verus_spec(ensures
+#[cfg_attr(verus_only, verus_spec(ensures
     final(text)@ == old(text)@ + wire::digits(number as nat),
 ))]
 pub(crate) fn push_number(text: &mut String, number: u64) {
-    text.push_str(&number.to_string());
+    proof! { broadcast use shown_number; }
+    text.push_str(number.to_string().as_str());
 }
 
 /// How many bytes the text takes.
-#[cfg_attr(verus_only, verus_verify(external_body), verus_spec(out => ensures
+#[cfg_attr(verus_only, verus_spec(out => ensures
     out == encode_utf8(text@).len() && out <= isize::MAX,
 ))]
 pub(crate) fn size(text: &str) -> usize {
+    proof! { broadcast use text_size; }
     text.len()
 }
 

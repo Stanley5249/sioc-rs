@@ -380,8 +380,7 @@ impl<'a> Payload<'a> {
 ))]
 fn names_reserved(json: &str) -> bool {
     // The name may have escapes.
-    let first = json.trim_start().strip_prefix('[').unwrap_or_default();
-    let mut values = serde_json::Deserializer::from_str(first).into_iter::<String>();
+    let mut values = serde_json::Deserializer::from_str(elements(json)).into_iter::<String>();
     matches!(values.next(), Some(Ok(name)) if is_reserved(&name))
 }
 
@@ -457,14 +456,21 @@ fn is_array(data: &str) -> bool {
     serde_json::from_str::<Vec<IgnoredAny>>(data).is_ok()
 }
 
+/// The inside of an array, up to the end of the text.
+#[cfg_attr(verus_only, verus_spec(out => ensures out@ == wire::elements(json@)))]
+fn elements(json: &str) -> &str {
+    proof! { reveal_strlit(""); }
+    match text::pop(text::trim(json)) {
+        Some(('[', rest)) => text::trim(rest),
+        _ => "",
+    }
+}
+
 /// Whether the array starts with a name, for which JavaScript also allows a
 /// number.
-#[cfg_attr(verus_only, verus_verify(external_body), verus_spec(out => ensures out == wire::is_named(data@)))]
+#[cfg_attr(verus_only, verus_spec(out => ensures out == wire::is_named(data@)))]
 fn is_named(data: &str) -> bool {
-    let first = data.trim_start().strip_prefix('[').unwrap_or_default();
-    first
-        .trim_start()
-        .starts_with(|c: char| "\"-0123456789".contains(c))
+    matches!(text::pop(elements(data)), Some(('"' | '-' | '0'..='9', _)))
 }
 
 /// Checks every placeholder before any attachment is held, like the index

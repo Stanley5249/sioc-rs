@@ -399,10 +399,13 @@ fn prune<W: Waiter>(acks: &mut BTreeMap<u64, W>) {
 const CROWD: usize = 32;
 
 /// Nobody counts to 2^64, so the numbers never run out.
-#[cfg_attr(verus_only, verus_verify(external_body), verus_spec(id => ensures id == *final(next_id), id > *old(next_id)))]
+#[cfg_attr(verus_only, verus_spec(id => ensures id == *final(next_id), id > *old(next_id)))]
 fn fresh(next_id: &mut u64) -> u64 {
-    *next_id += 1;
-    *next_id
+    let Some(id) = next_id.checked_add(1) else {
+        std::process::abort();
+    };
+    *next_id = id;
+    id
 }
 
 #[cfg_attr(verus_only, verus_verify)]

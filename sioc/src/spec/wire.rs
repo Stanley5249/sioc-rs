@@ -104,8 +104,20 @@ pub open spec fn well_formed(data: Seq<char>, attachments: nat, event: bool) -> 
 
 pub uninterp spec fn is_array(data: Seq<char>) -> bool;
 
+/// The text without the white space before it.
+pub uninterp spec fn trimmed(s: Seq<char>) -> Seq<char>;
+
+/// The inside of an array, up to the end of the text.
+pub open spec fn elements(data: Seq<char>) -> Seq<char> {
+    let array = trimmed(data);
+    if array.len() > 0 && array[0] == '[' { trimmed(array.drop_first()) } else { seq![] }
+}
+
 /// Whether the first element is a string or a number.
-pub uninterp spec fn is_named(data: Seq<char>) -> bool;
+pub open spec fn is_named(data: Seq<char>) -> bool {
+    let first = elements(data);
+    first.len() > 0 && (first[0] == '"' || first[0] == '-' || '0' <= first[0] <= '9')
+}
 
 /// Whether each placeholder has an attachment.
 pub uninterp spec fn fits(data: Seq<char>, attachments: nat) -> bool;

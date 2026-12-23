@@ -15,7 +15,7 @@ use {super::packet::all_sent, crate::spec::engine::*, vstd::prelude::*};
 
 use super::io::{self, Outgoing, Queue, Sink, Source};
 use super::packet::{Handshake, MAX_BATCH, Packet};
-use super::{Config, Reader, Writer};
+use super::{Config, Reader, Transport, Writer};
 use crate::error::SessionError;
 
 /// An open WebSocket connection.
@@ -46,6 +46,7 @@ fn rustls() -> tungstenite::Result<tokio_tungstenite::Connector> {
     use rustls::ClientConfig;
     use rustls::crypto::{CryptoProvider, aws_lc_rs};
     use rustls_platform_verifier::BuilderVerifierExt;
+    use tungstenite::error::TlsError;
 
     static CONFIG: LazyLock<Result<Arc<ClientConfig>, rustls::Error>> = LazyLock::new(|| {
         let provider = CryptoProvider::get_default()
@@ -57,10 +58,8 @@ fn rustls() -> tungstenite::Result<tokio_tungstenite::Connector> {
             .with_no_client_auth();
         Ok(Arc::new(config))
     });
-    match &*CONFIG {
-        Ok(config) => Ok(tokio_tungstenite::Connector::Rustls(config.clone())),
-        Err(error) => Err(tungstenite::Error::Tls(error.clone().into())),
-    }
+    let config = CONFIG.clone().map_err(TlsError::from)?;
+    Ok(tokio_tungstenite::Connector::Rustls(config))
 }
 
 #[cfg(verus_only)]
@@ -102,7 +101,8 @@ spec fn due(next: Option<Outgoing>) -> Seq<Out> {
 /// Opens a session over WebSocket from the start.
 #[cfg_attr(verus_only, verus_verify)]
 pub(super) async fn handshake(config: &Config) -> Result<(Sink, Source, Handshake), SessionError> {
-    let (sink, mut source) = io::open(config, None).await?;
+    let url = config.url(Transport::WebSocket, None)?;
+    let (sink, mut source) = io::open(&config.connector, url).await?;
     match recv(&mut source).await? {
         Read::Packet(Packet::Open(handshake)) => Ok((sink, source, handshake)),
         _ => Err(SessionError::Protocol("expected an Open packet")),
@@ -113,7 +113,8 @@ pub(super) async fn handshake(config: &Config) -> Result<(Sink, Source, Handshak
 /// answers a ping probe on it.
 #[cfg_attr(verus_only, verus_verify)]
 pub(super) async fn probe(config: &Config, sid: &str) -> Result<(Sink, Source), SessionError> {
-    let (mut sink, mut source) = io::open(config, Some(sid)).await?;
+    let url = config.url(Transport::WebSocket, Some(sid))?;
+    let (mut sink, mut source) = io::open(&config.connector, url).await?;
     feed(&mut sink, Packet::Ping(ByteString::from_static("probe"))).await?;
     sink.flush().await?;
     match recv(&mut source).await? {

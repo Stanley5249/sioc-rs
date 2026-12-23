@@ -9,8 +9,8 @@ use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
-use tokio_tungstenite::tungstenite::error::ProtocolError;
-use tokio_tungstenite::tungstenite::{self, Message as Frame, Utf8Bytes};
+use tokio_tungstenite::tungstenite::error::ProtocolError::SendAfterClosing;
+use tokio_tungstenite::tungstenite::{self, Error as Closed, Message as Frame, Utf8Bytes};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
@@ -19,7 +19,7 @@ use url::Url;
 use {crate::spec::engine::*, crate::spec::outside::*, vstd::future::*, vstd::prelude::*};
 
 use super::packet::Packet;
-use super::{ClientMessage, Config, ServerMessage, Transport, WebSocketStream};
+use super::{ClientMessage, Config, Connector, ServerMessage, Transport, WebSocketStream};
 use crate::error::{SessionError, TerminalError};
 
 /// A server may announce times past what `Instant` can hold.
@@ -28,11 +28,9 @@ const FAR: Duration = Duration::from_secs(86_400 * 365 * 30);
 #[cfg_attr(verus_only, verus_verify(external_body))]
 #[cfg_attr(verus_only, verus_spec(out => ensures renewed(out, window)))]
 pub(crate) fn after(window: Duration) -> Instant {
-    let now = Instant::now();
-    now.checked_add(window).unwrap_or(now + FAR)
+    Instant::now() + window.min(FAR)
 }
 
-#[cfg_attr(verus_only, verus_verify(external_body))]
 #[cfg_attr(verus_only, verus_spec(out => ensures
     out is Ok ==> future.awaited() && (future.obeys_future_laws() ==> out->Ok_0 == future@),
 ))]
@@ -40,8 +38,11 @@ pub(crate) async fn before<F: Future>(
     deadline: Instant,
     future: F,
 ) -> Result<F::Output, SessionError> {
-    let out = tokio::time::timeout_at(deadline, future).await;
-    out.map_err(|_| TerminalError::HeartbeatTimeout.into())
+    proof! { broadcast use into_itself; }
+    match tokio::time::timeout_at(deadline, future).await {
+        Ok(out) => Ok(out),
+        Err(_) => Err(TerminalError::HeartbeatTimeout.into()),
+    }
 }
 
 /// Logs the type and length, which never show application data.
@@ -119,21 +120,23 @@ impl Queue {
 
 /// The GETs of a session. It has one of these, and [`get`](Self::get) borrows
 /// it, so the compiler allows one GET in flight.
+#[cfg_attr(verus_only, verus_verify)]
 pub(crate) struct Gets {
     client: reqwest::Client,
     url: Url,
 }
 
 /// The POSTs of a session, one in flight like [`Gets`].
+#[cfg_attr(verus_only, verus_verify)]
 pub(crate) struct Posts {
     client: reqwest::Client,
     url: Url,
 }
 
-#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_verify)]
 pub(crate) fn http(config: &Config, sid: Option<&str>) -> Result<(Gets, Posts), SessionError> {
-    let url = Transport::Polling.url(&config.url, sid)?;
-    let [client, other] = [&config.http; 2].map(reqwest::Client::clone);
+    let url = config.url(Transport::Polling, sid)?;
+    let (client, other) = (config.http.clone(), config.http.clone());
     let gets = Gets {
         client,
         url: url.clone(),
@@ -182,12 +185,8 @@ pub(crate) struct Sink(SplitSink<WebSocketStream, Frame>);
 pub(crate) struct Source(SplitStream<WebSocketStream>);
 
 #[cfg_attr(verus_only, verus_verify(external_body))]
-pub(crate) async fn open(
-    config: &Config,
-    sid: Option<&str>,
-) -> Result<(Sink, Source), SessionError> {
-    let url = Transport::WebSocket.url(&config.url, sid)?;
-    let (sink, source) = (config.connector.0)(url).await?.split();
+pub(crate) async fn open(connector: &Connector, url: Url) -> tungstenite::Result<(Sink, Source)> {
+    let (sink, source) = (connector.0)(url).await?.split();
     Ok((Sink(sink), Source(source)))
 }
 
@@ -237,15 +236,12 @@ impl Source {
 /// Whether sending failed because the connection was closed.
 #[cfg_attr(verus_only, verus_verify(external_body))]
 pub(crate) fn is_closed(error: &tungstenite::Error) -> bool {
-    use tungstenite::Error::{AlreadyClosed, ConnectionClosed, Protocol};
-
     matches!(
         error,
-        ConnectionClosed | AlreadyClosed | Protocol(ProtocolError::SendAfterClosing)
+        Closed::ConnectionClosed | Closed::AlreadyClosed | Closed::Protocol(SendAfterClosing)
     )
 }
 
-#[cfg_attr(verus_only, verus_verify(external_body))]
 #[cfg_attr(verus_only, verus_spec(out => ensures ns_text(out) == utf8(frame)))]
 pub(crate) fn text(frame: Utf8Bytes) -> ByteString {
     ByteString::try_from(Bytes::from(frame)).expect("tungstenite reads only UTF-8")

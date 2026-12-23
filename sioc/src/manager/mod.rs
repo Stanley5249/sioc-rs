@@ -48,7 +48,11 @@ pub(crate) struct Message {
 }
 
 /// A5: what happened to a request whose ack will not come.
-#[cfg_attr(verus_only, verus_spec(out => ensures out == if submitted { AckError::Lost } else { AckError::NotSent }))]
+#[cfg_attr(verus_only, verus_spec(out =>
+    ensures out == if submitted { AckError::Lost } else { AckError::NotSent }
+    opens_invariants none
+    no_unwind
+))]
 fn fate(submitted: bool) -> AckError {
     if submitted {
         AckError::Lost
@@ -76,9 +80,11 @@ impl Waiter {
     }
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl Drop for Waiter {
+    #[cfg_attr(verus_only, verus_spec(opens_invariants none no_unwind))]
     fn drop(&mut self) {
-        if let Some(tx) = self.tx.take() {
+        if let Some(tx) = std::mem::take(&mut self.tx) {
             let _ = tx.send(Err(fate(self.submitted)));
         }
     }

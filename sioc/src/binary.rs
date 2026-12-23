@@ -62,10 +62,8 @@ impl Placeholder {
 /// JSON carries the marker of a placeholder, which is always true.
 #[cfg(not(verus_only))]
 fn only_true<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
-    match bool::deserialize(deserializer)? {
-        true => Ok(true),
-        false => Err(D::Error::custom("`_placeholder` must be true")),
-    }
+    let marker = bool::deserialize(deserializer)?.then_some(true);
+    marker.ok_or_else(|| D::Error::custom("`_placeholder` must be true"))
 }
 
 #[cfg(verus_only)]
