@@ -344,4 +344,10 @@ fn encode(write: Write<'_, Handle, Message>) -> ClientMessage {
 }
 
 #[cfg(test)]
+mod checker;
+#[cfg(test)]
+mod conformance;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wake;

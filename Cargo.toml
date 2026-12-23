@@ -31,6 +31,7 @@ darling = "0.24"
 fastrand = "2"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 heck = "0.5"
+loom = "0.7"
 proc-macro2 = "1"
 quote = "1"
 reqwest = { version = "0.13", default-features = false }
