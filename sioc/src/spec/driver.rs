@@ -223,6 +223,11 @@ pub(crate) open spec fn control(
     &&& out.receipt == receipt
 }
 
+/// A7: nothing overtakes a held packet, not even the end of the session.
+pub(crate) open spec fn may_tell(core: Core, event: Event) -> bool {
+    event is Packet || event is Failed ==> core.held is None
+}
+
 /// The core learned exactly what the event says.
 pub(crate) open spec fn learned(new: Core, old: Core, event: Event, retry: bool) -> bool {
     match event {

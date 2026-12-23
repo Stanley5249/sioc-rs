@@ -161,7 +161,7 @@ where
         holding(lock) ==> engine(lock) is Open,
     ))]
     loop {
-        let (step, held, writable) = lock.with(look, ());
+        let (step, held, writable) = lock.with(look);
         let next = match step {
             Step::Open => {
                 reset(&mut backoff);
@@ -187,7 +187,13 @@ where
             _ => None,
         };
         let retry = matches!(next, Some(Io::Retrying(_)));
-        lock.with(tell, (event, retry));
+        lock.with(contract!(
+            [
+                requires old(core).wf(), may_tell(*old(core), event),
+                ensures final(core).wf(), learned(*final(core), *old(core), event, retry),
+            ]
+            |core: &mut Core| -> () { tell(core, event, retry) }
+        ));
         io.switch(next, &mut closing);
     }
 }
@@ -226,7 +232,7 @@ fn retry<F>(backoff: &mut Option<Backoff>, error: &SessionError) -> Io<F> {
     out.1 is Some <==> final(core).held is Some,
     out.2 == final(core).has_ready(),
 ))]
-fn look(core: &mut Core, _nothing: ()) -> (Step, Option<mpsc::Sender<ServerPacket>>, bool) {
+fn look(core: &mut Core) -> (Step, Option<mpsc::Sender<ServerPacket>>, bool) {
     let step = core.step();
     let held = core.held().map(|handle| handle.packet_tx.clone());
     (step, held, core.has_message())
@@ -235,15 +241,10 @@ fn look(core: &mut Core, _nothing: ()) -> (Step, Option<mpsc::Sender<ServerPacke
 /// Tells the core what happened, and gives the engine the next message when it
 /// has room.
 #[cfg_attr(verus_only, verus_spec(
-    requires
-        old(core).wf(),
-        args.0 is Packet || args.0 is Failed ==> old(core).held is None,
-    ensures
-        final(core).wf(),
-        learned(*final(core), *old(core), args.0, args.1),
+    requires old(core).wf(), may_tell(*old(core), event),
+    ensures final(core).wf(), learned(*final(core), *old(core), event, retry),
 ))]
-fn tell(core: &mut Core, args: (Event, bool)) {
-    let (event, retry) = args;
+fn tell(core: &mut Core, event: Event, retry: bool) {
     match event {
         Event::Retry => {}
         Event::Opened => core.opened(),

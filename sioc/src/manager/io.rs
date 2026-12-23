@@ -30,14 +30,14 @@ impl<'a> Lock<'a> {
     #[cfg_attr(verus_only, verus_verify(external_body))]
     #[cfg_attr(verus_only, verus_spec(out =>
         requires
-            forall|core: &mut Core| seen(*old(self), *core) ==> #[trigger] f.requires((core, args)),
-            forall|core: &mut Core, out: R| seen(*old(self), *core) && #[trigger] f.ensures((core, args), out) ==> final(core).wf(),
+            forall|core: &mut Core| seen(*old(self), *core) ==> #[trigger] f.requires((core,)),
+            forall|core: &mut Core, out: R| seen(*old(self), *core) && #[trigger] f.ensures((core,), out) ==> final(core).wf(),
         ensures
-            exists|core: &mut Core| seen(*old(self), *core) && #[trigger] f.ensures((core, args), out)
+            exists|core: &mut Core| seen(*old(self), *core) && #[trigger] f.ensures((core,), out)
                 && engine(*final(self)) == final(core).engine && holding(*final(self)) == final(core).held is Some,
     ))]
-    pub(crate) fn with<A, R, F: FnOnce(&mut Core, A) -> R>(&mut self, f: F, args: A) -> R {
-        f(&mut self.0.lock(), args)
+    pub(crate) fn with<R, F: FnOnce(&mut Core) -> R>(&mut self, f: F) -> R {
+        f(&mut self.0.lock())
     }
 }
 
