@@ -221,7 +221,7 @@ impl Model {
 
     fn receive(&mut self, text: String) {
         self.connections += 1;
-        let decoded = Decoder::default().add(ServerMessage::Text(text.into()));
+        let decoded = Decoder::new().add(ServerMessage::Text(text.into()));
         let (ns, packet) = decoded.unwrap().unwrap();
         self.core.receive(&ns, packet, self.connections);
     }

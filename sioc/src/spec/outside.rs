@@ -60,6 +60,10 @@ pub assume_specification[ fastrand::Rng::f64 ](rng: &mut fastrand::Rng) -> f64;
 pub struct ExCloseReason(CloseReason);
 
 #[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExAckError(crate::error::AckError);
+
+#[verifier::external_type_specification]
 pub struct ExSocketError(SocketError);
 
 #[verifier::external_type_specification]

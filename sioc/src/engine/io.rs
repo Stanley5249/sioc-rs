@@ -58,6 +58,7 @@ pub(crate) fn spawn<F>(transport: Transport, session: F) -> Task
 where
     F: Future<Output = Result<(), SessionError>> + Send + 'static,
 {
+    tracing::debug!(?transport, "engine opened");
     let span = tracing::debug_span!("engine", ?transport);
     AbortOnDropHandle::new(tokio::spawn(session.instrument(span)))
 }

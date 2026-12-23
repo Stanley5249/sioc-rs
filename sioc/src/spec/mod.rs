@@ -7,6 +7,7 @@
 //! [`rules`] proves the rules for runs and queues of any length.
 
 pub mod client;
+pub mod driver;
 pub mod engine;
 mod invariant;
 pub mod liveness;

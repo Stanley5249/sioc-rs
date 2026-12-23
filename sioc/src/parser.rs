@@ -97,7 +97,7 @@ pub(crate) enum Decoded {
 
 /// Decodes messages into packets and reassembles binary packets, like
 /// socket.io-parser's `Decoder` and its `BinaryReconstructor`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 #[cfg_attr(verus_only, verus_verify)]
 pub(crate) struct Decoder {
     pending: Option<Pending>,
@@ -171,6 +171,11 @@ pub(crate) open spec fn reads(out: (ByteString, Decoded, usize), frame: Frame) -
 
 #[cfg_attr(verus_only, verus_verify)]
 impl Decoder {
+    #[cfg_attr(verus_only, verus_spec(out => ensures out.wf(), out.waits() is None))]
+    pub(crate) const fn new() -> Self {
+        Self { pending: None }
+    }
+
     /// Returns a packet once it is complete.
     #[cfg_attr(verus_only, verus_spec(out =>
         requires old(self).wf(),
@@ -468,7 +473,7 @@ mod tests {
 
     #[test]
     fn decodes_namespaces_ids_and_payloads() {
-        let mut decoder = Decoder::default();
+        let mut decoder = Decoder::new();
         let mut add = |message| decoder.add(message).unwrap().unwrap();
 
         let (ns, Decoded::Event(event)) = add(text(r#"2/a-b,12["e"]"#)) else {
@@ -532,19 +537,19 @@ mod tests {
             r#"51-["e",{"_placeholder":true,"num":1}]"#,
             r#"51-["e",{"_placeholder":true}]"#,
         ] {
-            assert!(Decoder::default().add(text(packet)).is_err(), "{packet:?}");
+            assert!(Decoder::new().add(text(packet)).is_err(), "{packet:?}");
         }
-        assert!(Decoder::default().add(binary(b"x")).is_err());
+        assert!(Decoder::new().add(binary(b"x")).is_err());
     }
 
     #[test]
     fn reassembles_binary_packets() {
-        let mut decoder = Decoder::default();
+        let mut decoder = Decoder::new();
         let header = r#"62-/a,4[{"_placeholder":true,"num":0},{"_placeholder":true,"num":1}]"#;
         assert!(decoder.add(text(header)).unwrap().is_none());
         assert!(decoder.add(text("2[]")).is_err(), "text while reassembling");
 
-        let mut decoder = Decoder::default();
+        let mut decoder = Decoder::new();
         decoder.add(text(header)).unwrap();
         assert!(decoder.add(binary(b"x")).unwrap().is_none());
         let Some((_, Decoded::Ack(4, ack))) = decoder.add(binary(b"y")).unwrap() else {

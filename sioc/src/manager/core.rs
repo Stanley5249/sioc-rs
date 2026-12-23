@@ -592,6 +592,7 @@ impl<H: Handle, M, W: Waiter> Core<H, M, W> {
     #[cfg_attr(verus_only, verus_spec(requires old(self).wf(), ensures
         final(self).wf(),
         final(self).same_but(*old(self), ns@),
+        old(self).held is None ==> final(self).held is None,
         final(self).at(ns@) == if old(self).at(ns@).socket == Some(socket) { old(self).at(ns@).leave() } else { old(self).at(ns@) },
     ))]
     pub(crate) fn disconnect(&mut self, ns: &str, socket: u64) {
