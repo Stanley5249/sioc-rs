@@ -72,5 +72,6 @@ A7 leaves the pace to the application. Behind a full receiver the queues fill up
 - The step from a namespace of its own to several on one connection rests on an argument. They share queues that keep their order, and `turn_comes` bounds how long each waits for its turn.
 - Time. A contract says when the ping deadline moves and which wait it bounds, and tests check that it fires.
 - Progress of the engine. The contracts of its loops say what a loop did once it returns, so a loop that stalls or is dropped halfway breaks none of them. Tests cover both.
+- Panics in other crates. A contract says what a call does once it returns, and tests check that no task panics.
 - JSON. `serde_json` decides what an array, a name and a placeholder are.
 - The public handles in [`client.rs`](../sioc/src/client.rs), typed payloads and the derive macros are tested only.

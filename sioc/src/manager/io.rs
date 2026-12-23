@@ -42,7 +42,7 @@ impl<'a> Lock<'a> {
 }
 
 /// Waits for the next event, or returns `None` after a wakeup or once an old
-/// engine closed.
+/// engine closed. A panic of that engine goes on.
 #[cfg_attr(verus_only, verus_verify(external_body))]
 #[cfg_attr(verus_only, verus_spec(out => requires old(io).wf(), ensures happened(*final(io), *old(io), held is Some, out)))]
 pub(crate) async fn wait<F: Future<Output = Result<Engine, SessionError>>>(
@@ -54,7 +54,12 @@ pub(crate) async fn wait<F: Future<Output = Result<Engine, SessionError>>>(
 ) -> Option<Event> {
     tokio::select! {
         () = shared.wake.notified() => None,
-        Some(_) = closing.join_next() => None,
+        Some(closed) = closing.join_next() => {
+            if let Err(error) = closed {
+                stopped(error);
+            }
+            None
+        }
         event = io.next(held, writable) => Some(event),
     }
 }
