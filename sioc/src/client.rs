@@ -17,7 +17,7 @@ use crate::binary::AttachmentsBuilder;
 use crate::engine::Connector;
 pub use crate::engine::{Transport, WebSocketStream};
 use crate::error::{CloseReason, SessionError, SocketError, TerminalError, TryRecvError};
-use crate::manager::{Backoff, Core, Handle, Message, Shared};
+use crate::manager::{Backoff, Core, Handle, Message, Shared, Waiter};
 use crate::marker::{AckId, AckMarker, AckType, EventType, HasBinary, NoBinary};
 use crate::packet::{ClientPacket, DynAckId, DynEvent, ServerPacket};
 use crate::parser::Payload;
@@ -265,7 +265,7 @@ impl Client {
     /// Spawns the manager, which opens each engine with `open`.
     pub(crate) fn start<C, F>(open: C, backoff: Option<Backoff>, channels: ChannelConfig) -> Self
     where
-        C: FnMut() -> F + Send + 'static,
+        C: Fn() -> F + Send + 'static,
         F: Future<Output = Result<engine::Engine, SessionError>> + Send + 'static,
     {
         let shared = Arc::new(Shared::new(Core::new()));
@@ -466,7 +466,7 @@ impl Inner {
         let slot = Arc::clone(&self.capacity).acquire_owned().await;
         let slot = slot.map_err(|_| SocketError::Closed)?;
         let encode = |id| self.message(id, payload, slot);
-        let waiter = ack_tx.map(Into::into);
+        let waiter = ack_tx.map(Waiter::new);
         self.shared
             .with(|core| core.emit(&self.ns, self.id, waiter, encode))
     }

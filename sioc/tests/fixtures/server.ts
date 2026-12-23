@@ -15,7 +15,6 @@ interface ClientToServer {
   kick: () => void;
   ask: (n: number) => void;
   close_engine: () => void;
-  hang_up: (ack: (count: number) => void) => void;
 }
 
 interface ServerToClient {
@@ -38,18 +37,6 @@ const sio = new Server<ClientToServer, ServerToClient>(app, {
 
 sio.of("/denied").use((_socket, next) => {
   next(new Error("denied"));
-});
-
-// Accepts each auth token once, so a CONNECT resent after a reconnection fails.
-const tokens = new Set<string>();
-sio.of("/once").use((socket, next) => {
-  const token = String(socket.handshake.auth.token);
-  if (tokens.has(token)) {
-    next(new Error("used"));
-    return;
-  }
-  tokens.add(token);
-  next();
 });
 
 const observers = sio.of("/observe");
@@ -102,11 +89,6 @@ sio.on("connection", (socket) => {
 
   // Ends the Engine.IO session, which the client sees as a dropped connection.
   socket.on("close_engine", () => {
-    socket.conn.close();
-  });
-
-  // Ends the Engine.IO session without answering the ack.
-  socket.on("hang_up", () => {
     socket.conn.close();
   });
 

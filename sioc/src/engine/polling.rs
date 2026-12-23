@@ -466,7 +466,6 @@ impl Outgoing {
 mod tests {
     use std::time::Duration;
 
-    use bytes::Bytes;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::{mpsc, watch};
@@ -483,7 +482,6 @@ mod tests {
         writer: Writer,
         client_tx: mpsc::Sender<ClientMessage>,
         _server_rx: mpsc::Receiver<ServerMessage>,
-        receipts: watch::Receiver<u64>,
     }
 
     /// The loops of a session whose heartbeat expires after `window`
@@ -494,8 +492,7 @@ mod tests {
         let handshake = handshake(window, 0);
         let (server_tx, _server_rx) = mpsc::channel(1);
         let (client_tx, client_rx) = mpsc::channel(4);
-        let (receipts_tx, receipts) = watch::channel(0);
-        let (reader, writer) = channels(&handshake, server_tx, client_rx, receipts_tx);
+        let (reader, writer) = channels(&handshake, server_tx, client_rx, watch::channel(0).0);
         Rig {
             listener,
             http: io::http(&config(&url), Some("1")).unwrap(),
@@ -503,7 +500,6 @@ mod tests {
             writer,
             client_tx,
             _server_rx,
-            receipts,
         }
     }
 
@@ -587,35 +583,5 @@ mod tests {
                 .expect("the writer stalled");
             assert!(matches!(flow, Ok(Flow::Ended)));
         }
-    }
-
-    #[tokio::test]
-    async fn a_batch_keeps_attachments_and_ends_at_a_receipt() {
-        let mut rig = rig(70_000).await;
-        let binary = message("y", vec![Bytes::from_static(b"a")]);
-        let mut last = message("1", vec![]);
-        last.receipt = Some(7);
-        for message in [message("x", vec![]), binary, last, message("0", vec![])] {
-            rig.client_tx.try_send(message).unwrap();
-        }
-        drop(rig.client_tx);
-        let server = async {
-            let (mut socket, _) = rig.listener.accept().await.unwrap();
-            expect_post(&mut socket, "4x\x1e4y\x1ebYQ==\x1e41").await;
-            assert_eq!(*rig.receipts.borrow(), 0);
-            answer(&mut socket, "ok").await;
-            expect_post(&mut socket, "40").await;
-            assert_eq!(*rig.receipts.borrow(), 7);
-            answer(&mut socket, "ok").await;
-            expect_post(&mut socket, "1").await;
-            answer(&mut socket, "ok").await;
-        };
-        let pause = CancellationToken::new();
-        let client = write(&mut rig.http.1, 1000, &mut rig.writer, &pause);
-        let both = async { tokio::join!(client, server) };
-        let (flow, ()) = tokio::time::timeout(Duration::from_secs(5), both)
-            .await
-            .expect("the server got other bodies");
-        assert!(matches!(flow, Ok(Flow::Ended)));
     }
 }

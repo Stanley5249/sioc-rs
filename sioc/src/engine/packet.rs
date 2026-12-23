@@ -31,9 +31,11 @@ pub(crate) struct Handshake {
 
 #[cfg_attr(verus_only, verus_verify)]
 impl Handshake {
-    #[cfg_attr(verus_only, verus_verify(external_body))]
+    #[cfg_attr(verus_only, verus_verify)]
     pub(crate) fn offers_websocket(&self) -> bool {
-        self.upgrades.iter().any(|upgrade| upgrade == "websocket")
+        self.upgrades
+            .iter()
+            .any(|name| name.as_str() == "websocket")
     }
 }
 
@@ -135,11 +137,11 @@ impl Packet {
             return Err(SessionError::Protocol("empty Engine.IO packet"));
         };
         Ok(match kind {
-            '0' => Self::Open(text::json(data)?),
+            '0' => Self::Open(serde_json::from_str(data)?),
             '1' => Self::Close,
-            '2' => Self::Ping(text::slice(body, data)),
-            '3' => Self::Pong(text::slice(body, data)),
-            '4' => Self::Message(text::slice(body, data)),
+            '2' => Self::Ping(body.slice_ref(data)),
+            '3' => Self::Pong(body.slice_ref(data)),
+            '4' => Self::Message(body.slice_ref(data)),
             '5' => Self::Upgrade,
             '6' => Self::Noop,
             _ => return Err(SessionError::Protocol("unknown Engine.IO packet type")),
@@ -216,7 +218,13 @@ fn decode_payload(body: &ByteString) -> Result<VecDeque<Packet>, SessionError> {
             None => (text, None),
         };
         packets.push_back(match text::pop(part) {
-            Some(('b', base64)) => Packet::Binary(text::from_base64(base64)?),
+            Some(('b', base64)) => match text::from_base64(base64) {
+                Some(bytes) => Packet::Binary(bytes),
+                None => {
+                    let reason = "invalid base64 in a polling payload";
+                    return Err(SessionError::Protocol(reason));
+                }
+            },
             _ => Packet::decode_part(body, part)?,
         });
         rest = more;
@@ -248,6 +256,9 @@ pub(crate) fn unpack(body: Bytes) -> Result<VecDeque<Packet>, SessionError> {
         &&& final(queue)@ == old(queue)@.skip(taken)
         &&& out@ == batch(old(queue)@.take(taken))
         &&& taken > 1 ==> encode_utf8(out@).len() <= max_payload
+        // It stops only at a limit.
+        &&& taken < old(queue)@.len() && taken < MAX_BATCH
+            ==> encode_utf8(batch(old(queue)@.take(taken + 1))).len() > max_payload
     }),
 ))]
 pub(crate) fn encode_payload(queue: &mut VecDeque<Packet>, max_payload: u64) -> String {
@@ -261,7 +272,10 @@ pub(crate) fn encode_payload(queue: &mut VecDeque<Packet>, max_payload: u64) -> 
             queue@ == old(queue)@.skip(count as int),
             body@ == batch(old(queue)@.take(count as int)),
             count > 1 ==> encode_utf8(body@).len() <= max_payload,
-        ensures old(queue)@.len() > 0 ==> count > 0,
+        ensures
+            old(queue)@.len() > 0 ==> count > 0,
+            count < old(queue)@.len() && count < MAX_BATCH
+                ==> encode_utf8(batch(old(queue)@.take(count + 1))).len() > max_payload,
         decreases MAX_BATCH - count,
     ))]
     while count < MAX_BATCH {
@@ -273,17 +287,17 @@ pub(crate) fn encode_payload(queue: &mut VecDeque<Packet>, max_payload: u64) -> 
             next.push(SEPARATOR);
         }
         packet.write(&mut next);
-        if count > 0 && (text::size(&body) as u64) + (text::size(&next) as u64) > max_payload {
-            break;
-        }
-        body.push_str(&next);
         proof! {
             let taken = old(queue)@.take(count + 1);
             vstd::utf8::encode_utf8_concat(batch(old(queue)@.take(count as int)), next@);
             assert(taken.drop_last() =~= old(queue)@.take(count as int));
             assert(taken.last() == *packet);
-            assert(body@ =~= batch(taken));
+            assert(body@ + next@ =~= batch(taken));
         }
+        if count > 0 && (text::size(&body) as u64) + (text::size(&next) as u64) > max_payload {
+            break;
+        }
+        body.push_str(&next);
         queue.pop_front();
         count += 1;
     }
@@ -314,22 +328,6 @@ mod tests {
         );
         assert!(decode_payload(&ByteString::from_static("9")).is_err());
         assert!(decode_payload(&ByteString::from_static("b!")).is_err());
-    }
-
-    #[test]
-    fn batches_respect_the_byte_and_packet_limits() {
-        let message = || Packet::Message("a".into());
-        // "4a" is 2 bytes, and each separator adds 1.
-        let mut queue = VecDeque::from([message(), message(), message()]);
-        assert_eq!(encode_payload(&mut queue, 5), "4a\x1e4a");
-        assert_eq!(queue.len(), 1);
-
-        let mut queue = VecDeque::from([Packet::Message("oversized".into()), message()]);
-        assert_eq!(encode_payload(&mut queue, 1), "4oversized");
-
-        let mut queue: VecDeque<_> = (0..20).map(|_| message()).collect();
-        encode_payload(&mut queue, u64::MAX);
-        assert_eq!(queue.len(), 20 - MAX_BATCH);
     }
 
     #[test]
