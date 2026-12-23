@@ -340,10 +340,15 @@ impl<H, M, W> Core<H, M, W> {
             Step::Cancel => old.engine is Opening && !old.needs_engine()
                 && self == (Self { engine: Engine::Idle, ..old }),
             Step::Close => old.engine is Open && !old.needs_engine()
-                && self.engine is Idle && self.names@.len() == 0,
+                && self.engine is Idle && self.names@.len() == 0 && self.next_id >= old.next_id,
             Step::Finish => old.engine is Idle && !old.needs_engine() && !old.client && self == old,
             Step::Wait => (old.engine is Idle <==> !old.needs_engine()) && self == old,
         }
+    }
+
+    pub(crate) open spec fn ended(self, old: Self) -> bool {
+        &&& self.names@.len() == 0
+        &&& self == (Self { names: self.names, held: None, engine: Engine::Idle, shut_down: true, ..old })
     }
 
     /// A1: the name `at` submitted and moved behind the others.
@@ -373,20 +378,6 @@ impl<H, M, W> Core<H, M, W> {
         &&& forall|other| other != ns ==> self.at(other) == old.at(other)
         &&& forall|other| other != ns ==> self.arrivals(other) == old.arrivals(other)
     }
-}
-
-/// A1: whenever another name goes first, a name that waits moves up one place.
-/// New names start last, so fewer names than there are go before it.
-pub(crate) proof fn turn_comes<H, M, W>(old: Core<H, M, W>, new: Core<H, M, W>, out: Write<M>, first: int, at: int)
-    requires
-        old.first_ready(first),
-        new.took_turn(old, first, out),
-        0 <= at < old.names@.len() && at != first,
-        old.names@[at]@.ready(),
-    ensures
-        first < at,
-        new.names@[at - 1] == old.names@[at],
-{
 }
 
 pub(crate) broadcast proof fn view_push<M, W>(items: Seq<(M, Kind<W>)>, next: (M, Kind<W>))

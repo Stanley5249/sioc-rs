@@ -34,6 +34,7 @@ Server
 - `Core` sits behind one mutex. A handle finishes its whole change under the lock and then wakes the driver. Nothing awaits or runs application code with the lock held.
 - `Name` keeps two things apart. `socket` is what the application has, and `wire` is what the server was told. A new socket can therefore start while the wire still belongs to the one before it (C1, A8).
 - The driver alone starts and ends engines. An engine that is closing no longer belongs to the current session, so the next one can open beside it.
+- `Core` keeps the names in the order of their turns. The one that submits goes behind the others, and a new one starts last (A1).
 - One counter numbers sockets, requests and receipts, and it never repeats a number. Each connection has a number that is unique in the process, which a reply carries (C2).
 
 ## Queues and backpressure

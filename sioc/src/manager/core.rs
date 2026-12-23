@@ -643,8 +643,7 @@ impl<H: Handle, M, W: Waiter> Core<H, M, W> {
 
     /// The driver stops, so no handle may wait for it.
     #[cfg_attr(verus_only, verus_spec(ensures
-        final(self).wf(), final(self).shut_down, forall|ns| final(self).at(ns) == Client::<M>::new(),
-        all_ended(old(self).names@, 0),
+        final(self).wf(), final(self).ended(*old(self)), all_ended(old(self).names@, 0),
     ))]
     pub(crate) fn shut_down(&mut self) {
         self.shut_down = true;
@@ -694,10 +693,11 @@ impl<H: Handle, M, W: Waiter> Core<H, M, W> {
     #[cfg_attr(verus_only, verus_spec(requires old(self).wf(), old(self).held is None, ensures
         final(self).wf(),
         final(self).held is None,
+        final(self).next_id >= old(self).next_id,
         final(self).engine == if retry { Engine::Opening } else { Engine::Idle },
         in_order(final(self).names@, old(self).names@),
         forall|ns| final(self).at(ns) == if retry { old(self).at(ns).lose() } else { Client::<M>::new() },
-        !retry ==> all_ended(old(self).names@, 0),
+        !retry ==> final(self).names@.len() == 0 && all_ended(old(self).names@, 0),
     ))]
     pub(crate) fn failed(&mut self, error: TerminalError, retry: bool) {
         if retry {

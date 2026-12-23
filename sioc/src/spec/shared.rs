@@ -79,25 +79,35 @@ impl World {
     }
 
     pub open spec fn next(self, new: Self, act: Act) -> bool {
+        let after = self.after(act, new.turns);
         &&& self.enabled(act)
-        &&& forall|ns: Ns| (#[trigger] (new.names)(ns)) == match act.label(self, ns) {
-            Some(label) => (self.names)(ns).next(label),
-            None => (self.names)(ns),
-        }
-        &&& new.up == match act {
-            Act::Write(ns, _) => self.up.push(ns),
-            Act::Serve(_) => self.up.drop_first(),
-            Act::Lose => seq![],
-            _ => self.up,
-        }
-        &&& new.down == match act {
-            Act::One(ns, Label::Kick | Label::Push) => self.down.push(ns),
-            Act::Serve(_) if (self.names)(self.up.first()).up.first() is Connect => self.down.push(self.up.first()),
-            Act::Deliver(_) => self.down.drop_first(),
-            Act::Lose => seq![],
-            _ => self.down,
-        }
+        &&& forall|ns: Ns| #[trigger] (new.names)(ns) == (after.names)(ns)
+        &&& new.up == after.up
+        &&& new.down == after.down
         &&& new.takes_turns(self, act)
+    }
+
+    pub open spec fn after(self, act: Act, turns: Seq<Ns>) -> Self {
+        World {
+            names: |ns: Ns| match act.label(self, ns) {
+                Some(label) => (self.names)(ns).next(label),
+                None => (self.names)(ns),
+            },
+            up: match act {
+                Act::Write(ns, _) => self.up.push(ns),
+                Act::Serve(_) => self.up.drop_first(),
+                Act::Lose => seq![],
+                _ => self.up,
+            },
+            down: match act {
+                Act::One(ns, Label::Kick | Label::Push) => self.down.push(ns),
+                Act::Serve(_) if (self.names)(self.up.first()).up.first() is Connect => self.down.push(self.up.first()),
+                Act::Deliver(_) => self.down.drop_first(),
+                Act::Lose => seq![],
+                _ => self.down,
+            },
+            turns,
+        }
     }
 
     /// Whoever submits goes behind all that wait, and nobody else overtakes

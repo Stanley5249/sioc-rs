@@ -359,10 +359,11 @@ pub(crate) open spec fn learned(new: Core, old: Core, event: Event, retry: bool,
         },
         Event::Failed(_) => {
             &&& new.held is None
+            &&& new.next_id >= old.next_id
             &&& new.engine == if retry { core::Engine::Opening } else { core::Engine::Idle }
             &&& in_order(new.names@, old.names@)
             &&& forall|ns| new.at(ns) == if retry { old.at(ns).lose() } else { Client::<Message>::new() }
-            &&& !retry ==> all_ended(old.names@, 0)
+            &&& !retry ==> new.names@.len() == 0 && all_ended(old.names@, 0)
         },
     }
 }
