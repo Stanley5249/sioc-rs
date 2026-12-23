@@ -181,6 +181,7 @@ impl<F> Io<F> {
 pub(crate) open spec fn happened<F>(new: Io<F>, old: Io<F>, held: bool, event: Option<Event>) -> bool {
     &&& new.wf() || event is Some && event->0 is Failed
     &&& new.kind() == if event == Some(Event::Opened) { core::Engine::Open } else { old.kind() }
+        || event is Some && event->0 is Failed && new is Idle
     &&& match event {
         None => true,
         Some(Event::Retry) => old is Retrying,
