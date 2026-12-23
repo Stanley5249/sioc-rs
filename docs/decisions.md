@@ -1,20 +1,20 @@
 # Decisions
 
-This repository records the current decisions. The cited issues, pull requests and commits explain the alternatives considered at the time. See the [parity notes](parity.md) for differences from JavaScript and module docs for implementation details.
+This file records the reasons behind the current design, and the [specification](spec.md) lists the rules. The cited issues, pull requests and commits explain the alternatives considered at the time. See the [parity notes](parity.md) for differences from JavaScript and module docs for implementation details.
 
 ## Structure
 
 - The crate merger in [a0d9a07] made Engine.IO private to `sioc`. Even after the API changes in [#35], the separate `eioc` crate exposed channels, errors and handshake types for its only consumer.
 - The shared manager core in [#40] replaced the actor proposed in [#11]. Handles finish each transition under one mutex and wake the driver that owns the engine. Splitting a transition across loops required a three-step handshake to agree on namespace ownership.
-- Engine.IO opens with a handshake future, then runs independent reader and writer futures in one session task. Task completion tells the manager when to drain, even with a full receiver. The engine actor proposed in [#13] needed a watch channel, a forwarded Close packet and transport channels to report the same end.
+- Engine.IO opens with a handshake future, then runs independent reader and writer futures in one session task. The engine actor proposed in [#13] needed a watch channel, a forwarded Close packet and transport channels to report the same end.
 
 ## Capacity and backpressure
 
 - The crate merger removed some of the channels behind the five capacity settings in [#43]. `engine` sizes both queues between the manager and engine. Each namespace has a `receiver` queue and one `sender` budget for events and replies. Separate reply capacity compensated for the old actor's polling order.
-- A sender's semaphore identifies its handles, so the manager needs no separate owner id. A queued packet retains its permit until submission or cancellation. Releasing it during a reconnect would admit another buffer of events.
+- A queued packet retains its permit until submission or cancellation. Releasing it during a reconnect would admit another buffer of events.
 - As discussed in [#12], queue limits count entries. A shared byte budget would couple independent queues and still leave individual transport reads unconstrained. The application must account for payload sizes and outstanding ack handles.
-- As discussed in [#37], a full receiver pauses reads across namespaces. Writes and shutdown can still proceed. Disconnecting that namespace loses data on a burst. Holding one extra packet per namespace only delays the stall.
-- At session end, retry the held packet before draining later messages. Drop packets that still cannot fit. Guaranteeing delivery after the session ends would require unbounded storage or waiting for the application.
+- As discussed in [#37], a full receiver pauses reads across namespaces. Writes and shutdown can still proceed. Ending that namespace at once would lose data on a burst, and pausing without a limit let one idle receiver cost every namespace its connection, because no pong went out. The limit is half of `pingTimeout`, which leaves time for the pong.
+- The end of a session waits behind the packets read before it. Draining them at the end dropped what did not fit, so a full receiver lost packets that the client had already read.
 
 ## Async and shutdown
 
@@ -31,7 +31,7 @@ This repository records the current decisions. The cited issues, pull requests a
 - A fresh connection from idle resets the retry budget. Cancelling a backoff or handshake used to cost the next namespace one of its retries.
 - Before confirmation, only CONNECT_ERROR refuses a namespace. A DISCONNECT can cross the next CONNECT when both peers disconnect at once.
 - The engine opens with the first namespace and closes after the last, once queued packets are sent. Connecting when the client opens, like JS, kept an engine for a client with no namespace.
-- A full data queue used to block shutdown. A separate oneshot carries the final server packet or connection failure.
+- A receiver ends with one `CloseReason` that is stored beside its queue. Final packets and a separate terminal error left two places to look, and a full queue could hide the packet.
 - A namespace that disconnects before confirmation keeps its outstanding CONNECT on a shared engine. A late success needs DISCONNECT before reuse, or the replacement could inherit the old session and auth.
 - Once the server ends a namespace, it may close the whole connection if it receives more packets for that namespace. The manager discards queued writes, including DISCONNECT.
 - Replaying every unsent event after a reconnect risks sending an old namespace's events under new credentials. The manager only replays events for handles that stayed open.
@@ -41,7 +41,8 @@ This repository records the current decisions. The cited issues, pull requests a
 ## Acks
 
 - As discussed in [#38], each reply belongs to the connection that delivered the event. Looking up the connection only at reply time let a stale reply answer a new request on servers that reuse ids per socket.
-- Reusing ack ids let late replies resolve new requests. The manager assigns ids across namespaces and registers a waiter only when it submits the event.
+- Reusing ack ids let late replies resolve new requests. One counter numbers sockets, requests and receipts across namespaces, and a waiter is registered only when its event leaves.
+- An ack that never comes says whether the event left. Without that, an application had to treat every failure as a possible repetition.
 
 ## Engine.IO
 
@@ -52,7 +53,7 @@ This repository records the current decisions. The cited issues, pull requests a
 
 ## Errors
 
-- A receiver records the final connection failure after EOF. A status code can tell a caller to refresh credentials or correct a path, without exposing a backend error, request URL or response body.
+- `CloseReason::Connection` carries the final connection failure. A status code can tell a caller to refresh credentials or correct a path, without exposing a backend error, request URL or response body.
 - Errors are plain `thiserror` types without `miette`. Diagnostic codes and help text added a dependency tree to every build for messages an application rarely shows.
 - A zero or oversized channel capacity panics in `open`, like `tokio::sync::mpsc::channel`, because it is a programming error, not a runtime condition.
 
@@ -64,6 +65,9 @@ This repository records the current decisions. The cited issues, pull requests a
 ## Public API
 
 - `EventRouter` reads the event name, then lets the matching variant parse the payload. A generated serde visitor per router repeated the payload parser in every user crate.
+- `emit` and `emit_binary` are separate methods. One generic `emit` over closures and values needed four traits and gave unreadable compile errors.
+- A WebSocket connector is a closure behind a box. A trait made the builder and the whole engine generic for one call per connection.
+- Packets hold their attachments in a plain `Vec`. An optional list made an empty one a third case that every reader had to reject.
 - The auth payload must serialize to a JSON object, checked at `connect`. A raw value went onto the wire, and the server answers any other CONNECT payload by closing the connection.
 
 ## Dependencies
@@ -79,8 +83,11 @@ This repository records the current decisions. The cited issues, pull requests a
 - Recipes skip lockfile flags, and CI enforces every lockfile. Public recipes take no arguments, because a variadic recipe consumes the recipe names after it.
 - CI runs tools directly. Raw commands show exactly what runs, use annotated output, and split into parallel jobs without a Rust toolchain for the Python and JavaScript checks.
 - The MSRV job also checks the published crates against the latest dependency versions. The MSRV-aware lockfile kept an older `bytestring` and hid that a new dependent needed a newer Rust.
-- `manager/model.rs` runs random sequences of `Core` calls against a strict server. Handles and the driver change the core one locked transition at a time, so a sequence stands for any interleaving of them. Hand-written scenarios had missed the CONNECT that overtook a DISCONNECT. A seeded loop over `fastrand` needs no new dependency, and most sequences are too short to need shrinking.
-- [Shuttle](https://github.com/awslabs/shuttle) checked the driver's wakeups outside the repository and found no fault. Running it here needs renamed Tokio crates in the source and a cold build of minutes. In `shuttle-tokio-impl-inner` 0.1.8, a cancelled `reserve_owned` also keeps its channel open, which looks like a deadlock in the manager.
+- The manager's decisions live in a synchronous core, so a checker can run the real code through every state instead of a model of it. Random sequences against a strict server came first. They missed states that need several rare steps, and could not show that a run ends.
+- Lean covers what no finite run can, which is any queue length and any number of namespaces. TLA+ covers fairness under endless load, which the checker leaves out. [The specification](spec.md) says what each one shows.
+- [Kani](https://github.com/model-checking/kani) 0.69 proved the transition of a leaving namespace with one-slot queues, but `write` did not finish in minutes because of the maps and queues of the standard library. That is less than the checker covers.
+- [Verus](https://github.com/verus-lang/verus) 0.2026.12.20 rejects the core, because its library lacks `mem::replace` and parts of `VecDeque`. A rewritten copy of `leave`, `write` and `lose` verified for any queue length, but a copy drifts from the code. Look again when `vstd` covers them, because this would close the largest gap in the proof.
+- [Shuttle](https://github.com/awslabs/shuttle) needs renamed Tokio crates in the source and a cold build of minutes. Its `shuttle-tokio-impl-inner` 0.1.8 also keeps a channel open after a cancelled `reserve_owned`, which looks like a deadlock in the manager. Loom runs the core with its own lock and `Notify` instead.
 - The integration tests share one binary, and trybuild runs only on Linux. Each test binary linked the whole client again, and trybuild took minutes on a cold Windows runner for errors that match on every platform.
 
 [a0d9a07]: https://github.com/Stanley5249/sioc-rs/commit/a0d9a07

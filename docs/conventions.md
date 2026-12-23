@@ -11,7 +11,8 @@
 
 ## Protocol and naming
 
-- Follow the JavaScript client's observable behavior. Use protocol names first and Rust conventions for ownership and APIs.
+- Follow the [specification](spec.md). The protocol documents come first, then what released servers do. The JavaScript client is a reference for the rest. Use protocol names first and Rust conventions for ownership and APIs.
+- Send strictly. When receiving, accept only a deviation that a released server shows.
 - Name directional types and channel ends after the sender, such as `ServerMessage` and `client_tx`. A transport carries frames, each protocol defines packets, and Engine.IO messages carry Socket.IO data.
 - Engines open and close. Namespaces connect and disconnect. Joining waits for a task. Draining consumes queued items.
 - Use `Config` for subsystem settings, `Options` for one operation's parameters and `Builder` for stepwise construction.
@@ -24,13 +25,14 @@
 
 ## Style
 
-`rustfmt.toml`, Clippy, and the workspace lints cover formatting, imports, and missing docs. Write a Cargo requirement to its leftmost nonzero component, such as `"1"` or `"0.7"`, and let the lockfile pin exact versions.
+`rustfmt.toml`, Clippy, and the workspace lints cover formatting, imports, and missing docs. Write a Cargo requirement to its leftmost nonzero component, such as `"1"` or `"0.7"`, or to the release that added what the code uses, and let the lockfile pin exact versions.
 
 ## Tests
 
 - Unit tests sit at the bottom of their file or in the module's `tests.rs`. Derive and end-to-end tests share the `sioc/tests/integration` binary. Put performance measurements in Cargo benchmark targets under `sioc/benches`.
-- Test a rule at the layer that decides it. Manager tests drive the client against a fake engine, engine tests run against local HTTP and WebSocket servers, and end-to-end tests check interoperability with the reference server.
-- When the JavaScript server would close the connection over a packet, teach that rule to the strict server in `manager/model.rs`. It runs random sequences of `Core` calls and prints the seed that failed.
+- Test a rule at the layer that decides it. The checker covers the core's decisions, so manager tests only drive the client against a fake engine for what the driver and the handles add, engine tests run against local HTTP and WebSocket servers, and end-to-end tests check interoperability with the reference server.
+- Change a rule in the [specification](spec.md) before the code. A decision belongs in `manager/core.rs`, where the checker reaches it, and new state there needs the checker's `World` to follow. Run `just prove` after such a change.
+- Keep the checker honest. A new situation or assumption needs an entry in `situations` or `Fault`, or the checker can pass without reaching it.
 - Name each test after the contract it protects, and assert the whole outcome, including order and the absence of extra outputs.
 - Synchronize on an explicit event or Tokio's paused clock, never a fixed wait.
 

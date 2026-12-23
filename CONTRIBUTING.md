@@ -22,6 +22,7 @@ just _nextest -E 'test(ack)'
 
 ### Optional checks
 
+- `just prove` checks the [specification](docs/spec.md) and the manager against each other. Run it after a change to the manager or `spec`. The specification names the tools it needs.
 - `just msrv` needs the Rust toolchain named by `msrv` in the `justfile`.
 - `just deny` needs [cargo-deny](https://embarkstudios.github.io/cargo-deny/cli/index.html).
 - `just coverage` runs the Bun tests too. Install [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov#installation) and run `rustup component add llvm-tools-preview`.
