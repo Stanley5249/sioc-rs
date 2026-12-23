@@ -2,18 +2,61 @@
 //! arguments, like `["chat", "alice", "hello"]`, and [`EventType`] maps a
 //! struct to it.
 //!
-//! [`SocketSender::emit`](crate::client::SocketSender::emit) takes an event.
-//! For one with attachments,
-//! [`emit_binary`](crate::client::SocketSender::emit_binary) takes a closure
-//! that builds it. Received events convert from [`DynEvent`] into
-//! [`Event`] or an `EventRouter` enum.
+//! [`SocketSender::emit`](crate::client::SocketSender::emit) takes an event,
+//! or for one with attachments, a closure that builds it. Received events
+//! convert from [`DynEvent`] into [`Event`] or an `EventRouter` enum.
 
 use bytes::Bytes;
 
-use crate::error::EventError;
-use crate::marker::{AckMarker, BinaryMarker, EventType};
+use crate::binary::{self, AttachmentsBuilder};
+use crate::error::{EventError, SocketError};
+use crate::marker::{AckMarker, BinaryMarker, EventType, HasBinary, NoBinary};
 use crate::packet::{DynAckId, DynEvent};
-use crate::payload::{DeserializePayload, event_from_json};
+use crate::payload::{DeserializePayload, SerializePayload, event_from_json};
+
+/// What [`emit`](crate::client::SocketSender::emit) takes: an event, or a
+/// closure that builds one with attachments. `B` is the binary policy of the
+/// event, which keeps the two implementations apart.
+#[diagnostic::on_unimplemented(
+    message = "`emit` cannot send `{Self}`",
+    label = "expected an event, or a closure for an event with attachments",
+    note = "derive `EventType` and `SerializePayload` for an event",
+    note = "wrap an event with attachments in `|files: &mut AttachmentsBuilder| ...`"
+)]
+pub trait Emit<B> {
+    /// The event that goes out.
+    type Event: EventType + SerializePayload;
+
+    /// Returns the event and its attachments.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SocketError::AttachmentCount`] if a closure adds none.
+    fn build(self) -> Result<(Self::Event, Vec<Bytes>), SocketError>;
+}
+
+impl<E> Emit<NoBinary> for E
+where
+    E: EventType<Binary = NoBinary> + SerializePayload,
+{
+    type Event = E;
+
+    fn build(self) -> Result<(E, Vec<Bytes>), SocketError> {
+        Ok((self, Vec::new()))
+    }
+}
+
+impl<F, E> Emit<HasBinary> for F
+where
+    F: FnOnce(&mut AttachmentsBuilder) -> E,
+    E: EventType<Binary = HasBinary> + SerializePayload,
+{
+    type Event = E;
+
+    fn build(self) -> Result<(E, Vec<Bytes>), SocketError> {
+        binary::attach(self)
+    }
+}
 
 /// A received event of type `E`, with the ack id and attachments its
 /// policies call for.
@@ -22,7 +65,7 @@ pub struct Event<E: EventType> {
     pub payload: E,
     /// An [`AckId`](crate::marker::AckId) with [`HasAck`](crate::marker::HasAck), else `()`.
     pub id: <E::Ack as AckMarker>::Id,
-    /// A `Vec<Bytes>` with [`HasBinary`](crate::marker::HasBinary), else `()`.
+    /// A `Vec<Bytes>` with [`HasBinary`], else `()`.
     pub attachments: <E::Binary as BinaryMarker>::Attachments,
 }
 

@@ -68,7 +68,7 @@ This file records the reasons behind the current design, and the [specification]
 ## Public API
 
 - `EventRouter` reads the event name, then lets the matching variant parse the payload. A generated serde visitor per router repeated the payload parser in every user crate.
-- `emit` and `emit_binary` are separate methods. One generic `emit` over closures and values needed four traits and gave unreadable compile errors.
+- `emit` takes a value or a closure through one trait, and so does `acknowledge`. This is the maintainer's choice. Separate `emit_binary` and `acknowledge_binary` methods were tried and reverted, because the event type already says whether it has attachments. The price is that a closure must name its parameter type, `&mut AttachmentsBuilder`.
 - A WebSocket connector is a closure behind a box. A trait made the builder and the whole engine generic for one call per connection.
 - Packets hold their attachments in a plain `Vec`. An optional list made an empty one a third case that every reader had to reject.
 - The auth payload must serialize to a JSON object, checked at `connect`. A raw value went onto the wire, and the server answers any other CONNECT payload by closing the connection.

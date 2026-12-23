@@ -10,10 +10,12 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use bytes::Bytes;
 use tokio::sync::oneshot;
 
-use crate::error::AckError;
-use crate::marker::{AckType, BinaryMarker};
+use crate::binary::{self, AttachmentsBuilder};
+use crate::error::{AckError, SocketError};
+use crate::marker::{AckType, BinaryMarker, HasBinary, NoBinary};
 use crate::packet::DynAck;
 use crate::payload::{DeserializePayload, ack_from_json};
 
@@ -21,11 +23,44 @@ use crate::payload::{DeserializePayload, ack_from_json};
 /// [`AckError::NotSent`] or [`AckError::Lost`].
 pub type AckSender = oneshot::Sender<Result<DynAck, AckError>>;
 
+/// What [`acknowledge`](crate::client::SocketSender::acknowledge) takes: an
+/// ack of type `A`, or a closure that builds one with attachments. `B` is the
+/// binary policy of the ack, which keeps the two implementations apart.
+#[diagnostic::on_unimplemented(
+    message = "`acknowledge` cannot reply to this event with `{Self}`",
+    label = "expected `{A}`, or a closure for an ack with attachments",
+    note = "wrap an ack with attachments in `|files: &mut AttachmentsBuilder| ...`"
+)]
+pub trait Acknowledge<A, B> {
+    /// Returns the ack and its attachments.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SocketError::AttachmentCount`] if a closure adds none.
+    fn build(self) -> Result<(A, Vec<Bytes>), SocketError>;
+}
+
+impl<A: AckType<Binary = NoBinary>> Acknowledge<A, NoBinary> for A {
+    fn build(self) -> Result<(A, Vec<Bytes>), SocketError> {
+        Ok((self, Vec::new()))
+    }
+}
+
+impl<F, A> Acknowledge<A, HasBinary> for F
+where
+    F: FnOnce(&mut AttachmentsBuilder) -> A,
+    A: AckType<Binary = HasBinary>,
+{
+    fn build(self) -> Result<(A, Vec<Bytes>), SocketError> {
+        binary::attach(self)
+    }
+}
+
 /// A received acknowledgement of type `A`.
 pub struct Ack<A: AckType> {
     /// The arguments.
     pub payload: A,
-    /// A `Vec<Bytes>` with [`HasBinary`](crate::marker::HasBinary), else `()`.
+    /// A `Vec<Bytes>` with [`HasBinary`], else `()`.
     pub attachments: <A::Binary as BinaryMarker>::Attachments,
 }
 

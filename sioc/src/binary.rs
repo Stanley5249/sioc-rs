@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
-use crate::error::AttachmentsError;
+use crate::error::{AttachmentsError, SocketError};
 
 /// The most attachments in one packet. The protocol sets no limit, but
 /// socket.io-parser's `maxAttachments` defaults to 10, so a JavaScript server
@@ -122,6 +122,18 @@ impl AttachmentsBuilder {
     #[must_use]
     pub fn finish(self) -> Vec<Bytes> {
         self.attachments
+    }
+}
+
+/// Runs the closure of an emit or ack with attachments.
+pub(crate) fn attach<T>(
+    build: impl FnOnce(&mut AttachmentsBuilder) -> T,
+) -> Result<(T, Vec<Bytes>), SocketError> {
+    let mut builder = AttachmentsBuilder::new();
+    let payload = build(&mut builder);
+    match builder.finish() {
+        empty if empty.is_empty() => Err(SocketError::AttachmentCount { count: 0 }),
+        attachments => Ok((payload, attachments)),
     }
 }
 
