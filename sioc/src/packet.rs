@@ -21,12 +21,36 @@ pub struct Connect {
 /// The server's payload that refuses a namespace connection.
 #[derive(Debug, Clone, Error, Deserialize)]
 #[error("{message}")]
+#[serde(from = "Refusal")]
 pub struct ConnectError {
-    /// The reason.
+    /// The reason, empty if the server sent none.
     pub message: ByteString,
     /// Other fields of the payload, like the `data` of a middleware error.
-    #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// Like socket.io-parser, accepts a bare string, which python-socketio sends
+/// for an unknown namespace. Failing here would end every namespace.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Refusal {
+    Text(ByteString),
+    Object {
+        #[serde(default)]
+        message: ByteString,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
+    },
+}
+
+impl From<Refusal> for ConnectError {
+    fn from(refusal: Refusal) -> Self {
+        let (message, extra) = match refusal {
+            Refusal::Text(message) => (message, Map::new()),
+            Refusal::Object { message, extra } => (message, extra),
+        };
+        Self { message, extra }
+    }
 }
 
 /// A received event before its conversion into a typed event.
