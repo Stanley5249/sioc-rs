@@ -11,8 +11,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::packet::{Handshake, MAX_BATCH, Packet, decode_payload, encode_payload};
-use super::websocket::{self, WebSocketConnector};
-use super::{Config, Reader, Transport, Writer};
+use super::{Config, Reader, Transport, Writer, websocket};
 use crate::error::SessionError;
 
 /// Why a polling loop stopped.
@@ -25,8 +24,8 @@ enum Flow {
 
 /// Sends the first GET. The server may batch packets after Open, which the
 /// session delivers first.
-pub(super) async fn handshake<C>(
-    config: &Config<C>,
+pub(super) async fn handshake(
+    config: &Config,
 ) -> Result<(Url, Handshake, IntoIter<Packet>), SessionError> {
     let mut url = Transport::Polling.url(&config.url, None)?;
     let mut packets = get(&config.http, &url).await?.into_iter();
@@ -41,8 +40,8 @@ pub(super) async fn handshake<C>(
 /// meanwhile, like `Socket._probe`, and once the probe answers, lets each loop
 /// finish its request in flight and moves the session over. A failed probe
 /// keeps polling.
-pub(super) async fn run<C: WebSocketConnector>(
-    config: Arc<Config<C>>,
+pub(super) async fn run(
+    config: Arc<Config>,
     url: Url,
     handshake: Handshake,
     rest: IntoIter<Packet>,

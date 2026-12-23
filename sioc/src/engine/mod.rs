@@ -26,7 +26,8 @@ use tracing::Instrument;
 use url::Url;
 
 use self::packet::{Handshake, Packet};
-pub use self::websocket::{WebSocketConnector, WebSocketStream};
+pub use self::websocket::WebSocketStream;
+pub(crate) use self::websocket::{Connector, connect};
 use crate::error::{SessionError, TerminalError};
 
 /// How long a closing session may take to send Close before it is aborted,
@@ -96,10 +97,10 @@ pub(crate) struct ClientMessage {
     pub receipt: Option<u64>,
 }
 
-pub(crate) struct Config<C> {
+pub(crate) struct Config {
     pub url: Url,
     pub http: reqwest::Client,
-    pub connector: C,
+    pub connector: Connector,
     pub transport: Transport,
     /// Slots of each channel between the engine and the manager.
     pub capacity: usize,
@@ -131,9 +132,7 @@ impl Engine {
 }
 
 /// Opens a session, like the `Socket` constructor up to the `"open"` event.
-pub(crate) async fn open<C: WebSocketConnector>(
-    config: Arc<Config<C>>,
-) -> Result<Engine, SessionError> {
+pub(crate) async fn open(config: Arc<Config>) -> Result<Engine, SessionError> {
     let (client_tx, client_rx) = mpsc::channel(config.capacity);
     let (server_tx, server_rx) = mpsc::channel(config.capacity);
     let (receipts_tx, receipts) = watch::channel(0);

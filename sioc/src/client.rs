@@ -5,14 +5,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytestring::ByteString;
+use futures_util::FutureExt;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::ack::Acknowledge;
-use crate::engine;
-pub use crate::engine::{Transport, WebSocketConnector, WebSocketStream};
+use crate::engine::{self, Connector};
+pub use crate::engine::{Transport, WebSocketStream};
 use crate::error::{SessionError, SocketError, TerminalError, TryRecvError};
 use crate::event::Emit;
 use crate::manager::{Backoff, Handles, Shared};
@@ -91,18 +93,18 @@ impl Default for ReconnectionConfig {
 /// # }
 /// ```
 #[must_use = "call open() to start the client"]
-pub struct ClientBuilder<C = ()> {
+pub struct ClientBuilder {
     url: Url,
     path: String,
     http: reqwest::Client,
-    connector: C,
+    connector: Connector,
     transport: Transport,
     channels: ChannelConfig,
     reconnection: Option<ReconnectionConfig>,
     timeout: Option<Duration>,
 }
 
-impl<C> std::fmt::Debug for ClientBuilder<C> {
+impl std::fmt::Debug for ClientBuilder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClientBuilder")
             .field("transport", &self.transport)
@@ -120,16 +122,14 @@ impl ClientBuilder {
             url,
             path: "socket.io/".to_owned(),
             http: reqwest::Client::new(),
-            connector: (),
+            connector: Box::new(|url| engine::connect(url).boxed()),
             transport: Transport::default(),
             channels: ChannelConfig::default(),
             reconnection: Some(ReconnectionConfig::default()),
             timeout: Some(Duration::from_secs(20)),
         }
     }
-}
 
-impl<C: WebSocketConnector> ClientBuilder<C> {
     /// Sets the Engine.IO path, joined to the URL (default: `"socket.io/"`).
     /// Keep the trailing slash, which the server expects by default.
     pub fn path(mut self, path: impl Into<String>) -> Self {
@@ -144,18 +144,17 @@ impl<C: WebSocketConnector> ClientBuilder<C> {
         self
     }
 
-    /// Sets how WebSocket connections open, for example with custom TLS.
-    pub fn websocket_connector<C2: WebSocketConnector>(self, connector: C2) -> ClientBuilder<C2> {
-        ClientBuilder {
-            url: self.url,
-            path: self.path,
-            http: self.http,
-            connector,
-            transport: self.transport,
-            channels: self.channels,
-            reconnection: self.reconnection,
-            timeout: self.timeout,
-        }
+    /// Sets how WebSocket connections open, for example with custom TLS or
+    /// headers.
+    pub fn websocket_connector<F>(
+        mut self,
+        connect: impl Fn(Url) -> F + Send + Sync + 'static,
+    ) -> Self
+    where
+        F: Future<Output = tungstenite::Result<WebSocketStream>> + Send + 'static,
+    {
+        self.connector = Box::new(move |url| connect(url).boxed());
+        self
     }
 
     /// Sets the first transport (default: polling, upgraded to WebSocket).

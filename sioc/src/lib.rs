@@ -32,7 +32,7 @@ pub mod prelude {
     pub use crate::binary::{AttachmentsBuilder, MAX_ATTACHMENTS, Placeholder};
     pub use crate::client::{
         ChannelConfig, Client, ClientBuilder, ReconnectionConfig, SocketBuilder, SocketReceiver,
-        SocketSender, Transport, WebSocketConnector, WebSocketStream,
+        SocketSender, Transport, WebSocketStream,
     };
     pub use crate::event::{Emit, Event, EventHandler, EventRouter};
     pub use crate::marker::{
