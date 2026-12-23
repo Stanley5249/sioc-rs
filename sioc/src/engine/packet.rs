@@ -256,6 +256,9 @@ pub(crate) fn unpack(body: Bytes) -> Result<VecDeque<Packet>, SessionError> {
         &&& final(queue)@ == old(queue)@.skip(taken)
         &&& out@ == batch(old(queue)@.take(taken))
         &&& taken > 1 ==> encode_utf8(out@).len() <= max_payload
+        // It stops only at a limit.
+        &&& taken < old(queue)@.len() && taken < MAX_BATCH
+            ==> encode_utf8(batch(old(queue)@.take(taken + 1))).len() > max_payload
     }),
 ))]
 pub(crate) fn encode_payload(queue: &mut VecDeque<Packet>, max_payload: u64) -> String {
@@ -269,7 +272,10 @@ pub(crate) fn encode_payload(queue: &mut VecDeque<Packet>, max_payload: u64) -> 
             queue@ == old(queue)@.skip(count as int),
             body@ == batch(old(queue)@.take(count as int)),
             count > 1 ==> encode_utf8(body@).len() <= max_payload,
-        ensures old(queue)@.len() > 0 ==> count > 0,
+        ensures
+            old(queue)@.len() > 0 ==> count > 0,
+            count < old(queue)@.len() && count < MAX_BATCH
+                ==> encode_utf8(batch(old(queue)@.take(count + 1))).len() > max_payload,
         decreases MAX_BATCH - count,
     ))]
     while count < MAX_BATCH {
@@ -281,17 +287,17 @@ pub(crate) fn encode_payload(queue: &mut VecDeque<Packet>, max_payload: u64) -> 
             next.push(SEPARATOR);
         }
         packet.write(&mut next);
-        if count > 0 && (text::size(&body) as u64) + (text::size(&next) as u64) > max_payload {
-            break;
-        }
-        body.push_str(&next);
         proof! {
             let taken = old(queue)@.take(count + 1);
             vstd::utf8::encode_utf8_concat(batch(old(queue)@.take(count as int)), next@);
             assert(taken.drop_last() =~= old(queue)@.take(count as int));
             assert(taken.last() == *packet);
-            assert(body@ =~= batch(taken));
+            assert(body@ + next@ =~= batch(taken));
         }
+        if count > 0 && (text::size(&body) as u64) + (text::size(&next) as u64) > max_payload {
+            break;
+        }
+        body.push_str(&next);
         queue.pop_front();
         count += 1;
     }
