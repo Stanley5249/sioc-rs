@@ -2,19 +2,167 @@
 //! WebSocket.
 
 use std::collections::VecDeque;
-use std::pin::pin;
 use std::sync::Arc;
-use std::vec::IntoIter;
 
 use bytestring::ByteString;
+use futures_util::future::{Either, select};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use url::Url;
+#[cfg(verus_only)]
+use {
+    super::packet::{all_sent, batch},
+    crate::spec::engine::*,
+    vstd::future::*,
+    vstd::prelude::*,
+};
 
-use super::packet::{Handshake, MAX_BATCH, Packet, decode_payload, encode_payload};
-use super::{Config, Reader, Transport, Writer, websocket};
+use super::io::{self, Gets, Outgoing, Posts};
+use super::packet::{Handshake, MAX_BATCH, Packet, encode_payload, unpack};
+use super::{Config, Reader, Writer, websocket};
 use crate::error::SessionError;
 
-/// Why a polling loop stopped.
+#[cfg(verus_only)]
+verus! {
+
+/// Some body held Open and then exactly `rest`.
+pub(super) open spec fn opens(handshake: Handshake, rest: Seq<Packet>) -> bool {
+    exists|body: bytes::Bytes| #[trigger] holds(body, seq![Packet::Open(handshake)] + rest)
+}
+
+} // verus!
+
+/// Sends the first GET. The server may batch packets after Open, which the
+/// session delivers first.
+#[cfg_attr(verus_only, verus_spec(out => ensures
+    out is Ok ==> opens((out->Ok_0).2, (out->Ok_0).3@),
+))]
+pub(super) async fn handshake(
+    config: &Config,
+) -> Result<(Gets, Posts, Handshake, VecDeque<Packet>), SessionError> {
+    let (mut gets, _) = io::http(config, None)?;
+    let body = gets.get().await?;
+    let mut packets = unpack(body)?;
+    proof_decl! { let ghost all = packets@; }
+    let Some(Packet::Open(handshake)) = packets.pop_front() else {
+        return Err(SessionError::Protocol("expected an Open packet"));
+    };
+    proof! {
+        assert(all =~= seq![Packet::Open(handshake)] + packets@);
+        assert(holds(body, seq![Packet::Open(handshake)] + packets@));
+        assert(opens(handshake, packets@));
+    }
+    let (gets, posts) = io::http(config, Some(&handshake.sid))?;
+    Ok((gets, posts, handshake, packets))
+}
+
+/// Polls until the session ends. When the server offers WebSocket, probes it
+/// meanwhile, like `Socket._probe`, and once the probe answers, lets each loop
+/// finish its request in flight and moves the session over.
+#[cfg_attr(verus_only, verus_verify)]
+pub(super) async fn run(
+    config: Arc<Config>,
+    mut gets: Gets,
+    mut posts: Posts,
+    handshake: Handshake,
+    rest: VecDeque<Packet>,
+    mut reader: Reader,
+    mut writer: Writer,
+) -> Result<(), SessionError> {
+    proof_decl! { let ghost start = (gets, posts, rest@, reader, writer); }
+    let pause = CancellationToken::new();
+    let limit = handshake.max_payload.unwrap_or(u64::MAX);
+    let polls = poll(
+        &mut gets,
+        &mut posts,
+        limit,
+        rest,
+        &mut reader,
+        &mut writer,
+        &pause,
+    );
+    if !handshake.offers_websocket() {
+        polls.await?;
+        return Ok(());
+    }
+    let probe = websocket::probe(&config, &handshake.sid);
+    let Some((sink, source)) = upgrade(polls, probe, &pause).await? else {
+        return Ok(());
+    };
+    // The WebSocket takes over with nothing left behind on either side.
+    proof! {
+        assert(all_read(gets, start.0, start.2, reader, start.3));
+        assert(all_posted(posts, start.1, writer, start.4, seq![]));
+    }
+    websocket::run(sink, source, true, reader, writer).await
+}
+
+#[cfg(verus_only)]
+verus! {
+
+/// The manager got every packet of `first` and of the bodies since `old`.
+spec fn all_read(gets: Gets, old: Gets, first: Seq<Packet>, reader: Reader, before: Reader) -> bool {
+    exists|seen: Seq<Packet>|
+        {
+            &&& #[trigger] arrive(seen, first, since(got(gets), got(old)))
+            &&& reader.handled(before, seen)
+        }
+}
+
+/// The server got all that the engine took since `old`, and then `last`.
+spec fn all_posted(posts: Posts, old: Posts, writer: Writer, before: Writer, last: Seq<Packet>) -> bool {
+    &&& extends(taken(writer.queue), taken(before.queue))
+    &&& carry(since(posted(posts), posted(old)), wire(since(taken(writer.queue), taken(before.queue))) + outs(last))
+}
+
+} // verus!
+
+#[cfg(verus_only)]
+verus! {
+
+/// Taking one more message puts it behind what is still to post.
+proof fn owed(sent: Seq<Out>, before: Seq<Packet>, had: Seq<Outgoing>, start: Seq<Outgoing>, next: Outgoing, after: Seq<Packet>)
+    requires
+        extends(had, start),
+        sent + outs(before) == wire(since(had, start)),
+        after == before + packets(next),
+    ensures
+        extends(had.push(next), start),
+        sent + outs(after) + asked(receipt(next)) == wire(since(had.push(next), start)),
+        all_sent(packets(next)),
+{
+    pushed(had, start, next);
+    wire_grows(since(had, start), next);
+    assert(outs(after) =~= outs(before) + outs(packets(next)));
+    assert(sent + outs(after) =~= sent + outs(before) + outs(packets(next)));
+}
+
+} // verus!
+
+/// Runs the GET and POST loops until both pause or either ends the session.
+#[cfg_attr(verus_only, verus_spec(out => ensures
+    out == Ok::<_, SessionError>(Flow::Paused) ==> {
+        &&& all_read(*final(gets), *old(gets), rest@, *final(reader), *old(reader))
+        &&& all_posted(*final(posts), *old(posts), *final(writer), *old(writer), seq![])
+    },
+))]
+async fn poll(
+    gets: &mut Gets,
+    posts: &mut Posts,
+    max_payload: u64,
+    rest: VecDeque<Packet>,
+    reader: &mut Reader,
+    writer: &mut Writer,
+    pause: &CancellationToken,
+) -> Result<Flow, SessionError> {
+    let reader_paused = CancellationToken::new();
+    let read = read(gets, rest, reader, pause);
+    let write = write(posts, max_payload, writer, &reader_paused);
+    both(read, write, &reader_paused).await
+}
+
+/// Why a loop stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(verus_only, verus_verify)]
 enum Flow {
     /// An upgrade paused it between requests.
     Paused,
@@ -22,175 +170,295 @@ enum Flow {
     Ended,
 }
 
-/// Sends the first GET. The server may batch packets after Open, which the
-/// session delivers first.
-pub(super) async fn handshake(
-    config: &Config,
-) -> Result<(Url, Handshake, IntoIter<Packet>), SessionError> {
-    let mut url = Transport::Polling.url(&config.url, None)?;
-    let mut packets = get(&config.http, &url).await?.into_iter();
-    let Some(Packet::Open(handshake)) = packets.next() else {
-        return Err(SessionError::Protocol("expected an Open packet"));
-    };
-    url.query_pairs_mut().append_pair("sid", &handshake.sid);
-    Ok((url, handshake, packets))
-}
-
-/// Polls until the session ends. When the server offers WebSocket, probes it
-/// meanwhile, like `Socket._probe`, and once the probe answers, lets each loop
-/// finish its request in flight and moves the session over. A failed probe
-/// keeps polling.
-pub(super) async fn run(
-    config: Arc<Config>,
-    url: Url,
-    handshake: Handshake,
-    rest: IntoIter<Packet>,
-    (mut reader, mut writer): (Reader, Writer),
-) -> Result<(), SessionError> {
-    let stream = {
-        let pause = CancellationToken::new();
-        let mut polls = pin!(poll(
-            &config.http,
-            &url,
-            handshake.max_payload.unwrap_or(u64::MAX),
-            rest,
-            &mut reader,
-            &mut writer,
-            &pause
-        ));
-        let offered = handshake
-            .upgrades
-            .iter()
-            .any(|upgrade| upgrade == "websocket");
-        tokio::select! {
-            flow = &mut polls => return flow.map(drop),
-            result = websocket::probe(&config, &handshake.sid), if offered => match result {
-                Ok(stream) => {
-                    pause.cancel();
-                    match polls.await? {
-                        Flow::Paused => stream,
-                        Flow::Ended => return Ok(()),
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "failed to upgrade, continuing to poll");
-                    return polls.await.map(drop);
-                }
-            },
+/// Runs both loops until both pause, or either ends the session. The writer
+/// pauses last, because the reader first hands over the packets it has, and a
+/// full channel must not hold up writes, pongs or Close.
+#[cfg_attr(verus_only, verus_spec(out =>
+    requires read.obeys_future_laws(), write.obeys_future_laws(),
+    ensures out == Ok::<_, SessionError>(Flow::Paused) ==> {
+        &&& read.awaited() && read@ is Ok && read@->Ok_0 is Some
+        &&& write.awaited() && write@ == out
+    },
+))]
+async fn both<R, W>(
+    read: R,
+    write: W,
+    reader_paused: &CancellationToken,
+) -> Result<Flow, SessionError>
+where
+    R: Future<Output = Result<Option<Instant>, SessionError>>,
+    W: Future<Output = Result<Flow, SessionError>>,
+{
+    proof! { broadcast use boxed_future; }
+    let (deadline, write) = match select(Box::pin(read), Box::pin(write)).await {
+        Either::Left((deadline, write)) => (deadline?, write),
+        Either::Right((flow, _)) => {
+            flow?;
+            return Ok(Flow::Ended);
         }
     };
-    tracing::debug!("upgraded to WebSocket");
-    websocket::run(stream, true, reader, writer).await
-}
-
-/// Runs the GET and POST loops until both pause or either ends the session.
-/// The writer pauses last, because the reader first hands over the packets it
-/// has, and a full channel must not hold up writes, pongs or Close.
-async fn poll(
-    http: &reqwest::Client,
-    url: &Url,
-    max_payload: u64,
-    rest: IntoIter<Packet>,
-    reader: &mut Reader,
-    writer: &mut Writer,
-    pause: &CancellationToken,
-) -> Result<Flow, SessionError> {
-    let reader_paused = CancellationToken::new();
-    let mut posts = pin!(write(http, url, max_payload, writer, &reader_paused));
-    tokio::select! {
-        flow = read(http, url, rest, reader, pause) => if matches!(flow?, Flow::Ended) {
-            return Ok(Flow::Ended);
-        },
-        flow = &mut posts => return flow,
-    }
+    let Some(deadline) = deadline else {
+        return Ok(Flow::Ended);
+    };
     reader_paused.cancel();
     // No more GETs will enforce the deadline while the last POST drains.
-    reader.heartbeat.limit(posts).await?
+    io::before(deadline, write).await?
 }
 
-/// Pauses only between requests, because the server answers the GET in
-/// flight once the probe succeeds, and that answer may carry packets.
+/// Polls while the probe runs. Once the probe answers, pauses the loops and
+/// returns its result. A failed probe keeps polling.
+#[cfg_attr(verus_only, verus_spec(out =>
+    requires polls.obeys_future_laws(), probe.obeys_future_laws(),
+    ensures out is Ok && out->Ok_0 is Some ==> {
+        &&& polls.awaited() && polls@ == Ok::<_, SessionError>(Flow::Paused)
+        &&& probe.awaited() && probe@ == Ok::<_, SessionError>(out->Ok_0->0)
+    },
+))]
+async fn upgrade<T, L, P>(
+    polls: L,
+    probe: P,
+    pause: &CancellationToken,
+) -> Result<Option<T>, SessionError>
+where
+    L: Future<Output = Result<Flow, SessionError>>,
+    P: Future<Output = Result<T, SessionError>>,
+{
+    proof! { broadcast use boxed_future; }
+    let (probed, polls) = match select(Box::pin(polls), Box::pin(probe)).await {
+        Either::Left((flow, _)) => {
+            flow?;
+            return Ok(None);
+        }
+        Either::Right(out) => out,
+    };
+    match &probed {
+        Ok(_) => pause.cancel(),
+        Err(error) => io::warn("failed to upgrade, continuing to poll", error),
+    }
+    match (polls.await?, probed) {
+        (Flow::Paused, Ok(out)) => Ok(Some(out)),
+        _ => Ok(None),
+    }
+}
+
+#[cfg_attr(verus_only, verus_spec(out => ensures
+    out is Ok ==> posted(*final(posts)) == posted(*old(posts)).push(Post::Body(body@)),
+))]
+async fn post(posts: &mut Posts, body: String) -> Result<(), SessionError> {
+    if posts.post(body).await? {
+        Ok(())
+    } else {
+        Err(SessionError::Protocol("unexpected polling response"))
+    }
+}
+
+/// Hands over every packet it reads. Pauses only between requests, because the
+/// server answers the GET in flight once the probe succeeds, and that answer
+/// may carry packets. Returns the ping deadline then, or `None` at Close.
+#[cfg_attr(verus_only, verifier::exec_allows_no_decreases_clause, verus_spec(out => ensures
+    match out {
+        Ok(Some(_)) => all_read(*final(gets), *old(gets), rest@, *final(reader), *old(reader)),
+        _ => true,
+    },
+))]
 async fn read(
-    http: &reqwest::Client,
-    url: &Url,
-    mut packets: IntoIter<Packet>,
+    gets: &mut Gets,
+    rest: VecDeque<Packet>,
     reader: &mut Reader,
     pause: &CancellationToken,
-) -> Result<Flow, SessionError> {
-    // A full channel during the first response must still allow POSTs.
+) -> Result<Option<Instant>, SessionError> {
+    let mut packets = rest;
+    proof_decl! {
+        let ghost first = packets@;
+        let ghost mut seen = Seq::<Packet>::empty();
+        let ghost mut left = first;
+    }
+    proof! {
+        assert(seen + packets@ =~= first);
+        assert(since(got(*gets), got(*old(gets))) =~= seq![]);
+        assert(got(*gets).take(got(*gets).len() as int) =~= got(*gets));
+        reader.handled_none();
+    }
+    #[cfg_attr(verus_only, verus_spec(invariant
+        extends(got(*gets), got(*old(gets))),
+        arrive(seen + packets@, first, since(got(*gets), got(*old(gets)))),
+        reader.handled(*old(reader), seen),
+        left == packets@,
+        first == rest@,
+    ))]
     loop {
-        for packet in packets {
+        #[cfg_attr(verus_only, verus_spec(invariant
+            extends(got(*gets), got(*old(gets))),
+            arrive(seen + packets@, first, since(got(*gets), got(*old(gets)))),
+            reader.handled(*old(reader), seen),
+            left == packets@,
+        ensures
+            packets@.len() == 0,
+        ))]
+        while let Some(packet) = packets.pop_front() {
+            proof_decl! { let ghost before = *reader; }
+            proof! {
+                assert(seen.push(packet) + packets@ =~= seen + left);
+                left = packets@;
+            }
             if !reader.on_packet(packet).await? {
-                return Ok(Flow::Ended);
+                return Ok(None);
+            }
+            proof! {
+                reader.handled_more(before, *old(reader), seen, packet);
+                seen = seen.push(packet);
             }
         }
-        if pause.is_cancelled() {
-            return Ok(Flow::Paused);
+        proof! {
+            assert(seen + packets@ =~= seen);
+            assert(arrive(seen, first, since(got(*gets), got(*old(gets)))));
         }
-        packets = reader.heartbeat.limit(get(http, url)).await??.into_iter();
+        proof_decl! { let ghost asked = got(*gets); }
+        if pause.is_cancelled() {
+            return Ok(Some(reader.heartbeat.deadline));
+        }
+        let body = io::before(reader.heartbeat.deadline, gets.get()).await??;
+        packets = unpack(body)?;
+        proof! {
+            pushed(asked, got(*old(gets)), body);
+            arrive_body(seen, first, since(asked, got(*old(gets))), body, packets@);
+            left = packets@;
+        }
     }
 }
 
 /// Batches packets into POSTs, and posts Close once the manager hangs up.
 /// Pauses only once every packet it took is posted. The answer to a POST is
 /// the receipt of its packets, so a message that asks for one is posted last.
+#[cfg_attr(verus_only, verifier::exec_allows_no_decreases_clause, verus_spec(out => ensures
+    out is Ok ==> all_posted(*final(posts), *old(posts), *final(writer), *old(writer), match out->Ok_0 {
+        Flow::Paused => seq![],
+        Flow::Ended => seq![Packet::Close],
+    }),
+))]
 async fn write(
-    http: &reqwest::Client,
-    url: &Url,
+    posts: &mut Posts,
     max_payload: u64,
     writer: &mut Writer,
     pause: &CancellationToken,
 ) -> Result<Flow, SessionError> {
-    let mut queue = VecDeque::new();
-    let mut receipt = None;
+    let mut packets = VecDeque::new();
+    proof_decl! {
+        let ghost mut sent = Seq::<Out>::empty();
+        let ghost mut had = taken(writer.queue);
+    }
+    proof! {
+        assert(had.take(had.len() as int) =~= had);
+        assert(since(had, had) =~= seq![]);
+        assert(posted(*posts).take(posted(*posts).len() as int) =~= posted(*posts));
+        assert(since(posted(*posts), posted(*posts)) =~= seq![]);
+    }
+    #[cfg_attr(verus_only, verus_spec(invariant
+        packets@.len() == 0,
+        taken(writer.queue) == had,
+        extends(had, taken(old(writer).queue)),
+        extends(posted(*posts), posted(*old(posts))),
+        carry(since(posted(*posts), posted(*old(posts))), sent),
+        sent == wire(since(had, taken(old(writer).queue))),
+    ))]
     loop {
-        if queue.is_empty() {
-            if let Some(receipt) = receipt.take() {
-                writer.receipts_tx.send_replace(receipt);
+        let Some(outgoing) = writer.queue.next(pause).await else {
+            if pause.is_cancelled() {
+                proof! { assert(sent + outs(seq![]) =~= sent); }
+                return Ok(Flow::Paused);
             }
-            let next = tokio::select! {
-                biased;
-                () = pause.cancelled() => return Ok(Flow::Paused),
-                next = writer.next() => next,
-            };
-            let Some((packet, attachments, asked)) = next else {
-                post(http, url, "1".into()).await?;
-                return Ok(Flow::Ended);
-            };
-            queue.push_back(packet);
-            queue.extend(attachments.into_iter().map(Packet::Binary));
-            receipt = asked;
+            packets.push_back(Packet::Close);
+            let body = encode_payload(&mut packets, max_payload);
+            proof! {
+                assert(batch(seq![Packet::Close]) == body@);
+                carry_body(posted(*posts), posted(*old(posts)), sent, seq![Packet::Close]);
+            }
+            post(posts, body).await?;
+            return Ok(Flow::Ended);
+        };
+        let mut receipt = outgoing.append_to(&mut packets);
+        proof! {
+            owed(sent, seq![], had, taken(old(writer).queue), outgoing, packets@);
+            had = had.push(outgoing);
         }
-        while queue.len() < MAX_BATCH
-            && receipt.is_none()
-            && !pause.is_cancelled()
-            && let Some((packet, attachments, asked)) = writer.try_next()
-        {
-            queue.push_back(packet);
-            queue.extend(attachments.into_iter().map(Packet::Binary));
-            receipt = asked;
+        #[cfg_attr(verus_only, verus_spec(invariant
+            all_sent(packets@),
+            taken(writer.queue) == had,
+            extends(had, taken(old(writer).queue)),
+            extends(posted(*posts), posted(*old(posts))),
+            carry(since(posted(*posts), posted(*old(posts))), sent),
+            sent + outs(packets@) + asked(receipt) == wire(since(had, taken(old(writer).queue))),
+        ensures
+            packets@.len() == 0,
+        ))]
+        while !packets.is_empty() {
+            #[cfg_attr(verus_only, verus_spec(invariant
+                all_sent(packets@),
+                packets@.len() > 0,
+                taken(writer.queue) == had,
+                extends(had, taken(old(writer).queue)),
+                sent + outs(packets@) + asked(receipt) == wire(since(had, taken(old(writer).queue))),
+            ))]
+            while packets.len() < MAX_BATCH && receipt.is_none() {
+                let Some(outgoing) = writer.queue.try_next(pause) else {
+                    break;
+                };
+                proof_decl! { let ghost before = packets@; }
+                receipt = outgoing.append_to(&mut packets);
+                proof! {
+                    owed(sent, before, had, taken(old(writer).queue), outgoing, packets@);
+                    had = had.push(outgoing);
+                }
+            }
+            proof_decl! { let ghost before = packets@; }
+            let body = encode_payload(&mut packets, max_payload);
+            proof! {
+                let now = before.take(before.len() - packets@.len());
+                carry_body(posted(*posts), posted(*old(posts)), sent, now);
+                assert(sent + outs(now) + outs(packets@) =~= sent + outs(before));
+                sent = sent + outs(now);
+            }
+            post(posts, body).await?;
         }
-        post(http, url, encode_payload(&mut queue, max_payload)).await?;
+        if let Some(receipt) = receipt {
+            proof! {
+                carry_receipt(posted(*posts), posted(*old(posts)), sent, receipt);
+                assert(sent + outs(packets@) =~= sent);
+                sent = sent + asked(Some(receipt));
+            }
+            posts.report(&writer.receipts_tx, receipt);
+        }
     }
 }
 
-async fn get(http: &reqwest::Client, url: &Url) -> Result<Vec<Packet>, SessionError> {
-    let response = http.get(url.clone()).send().await?.error_for_status()?;
-    let body = ByteString::try_from(response.bytes().await?)
-        .map_err(|_| SessionError::Protocol("invalid UTF-8 in a polling payload"))?;
-    tracing::trace!(len = body.len(), "received polling payload");
-    decode_payload(&body)
-}
-
-async fn post(http: &reqwest::Client, url: &Url, body: String) -> Result<(), SessionError> {
-    tracing::trace!(len = body.len(), "sent polling payload");
-    let response = http.post(url.clone()).body(body).send().await?;
-    let body = response.error_for_status()?.bytes().await?;
-    // python-engineio sends uppercase OK.
-    if body.eq_ignore_ascii_case(b"ok") {
-        Ok(())
-    } else {
-        Err(SessionError::Protocol("unexpected polling response"))
+#[cfg_attr(verus_only, verus_verify)]
+impl Outgoing {
+    /// Adds a packet and the attachments that follow it, and returns the
+    /// receipt that the message asks for.
+    #[cfg_attr(verus_only, verus_spec(out => ensures
+        final(packets)@ == old(packets)@ + self::packets(self),
+        out == receipt(self),
+    ))]
+    pub(super) fn append_to(self, packets: &mut VecDeque<Packet>) -> Option<u64> {
+        match self {
+            Self::Pong(data) => {
+                packets.push_back(Packet::Pong(data));
+                None
+            }
+            Self::Message(message) => {
+                packets.push_back(Packet::Message(ByteString::from(message.text)));
+                proof_decl! { let ghost start = packets@; }
+                #[cfg_attr(verus_only, verus_spec(attachments => invariant
+                    packets@ =~= start + attachments.seq().take(attachments.index()).map_values(
+                        |bytes: bytes::Bytes| Packet::Binary(bytes),
+                    ),
+                ))]
+                for bytes in message.attachments {
+                    packets.push_back(Packet::Binary(bytes));
+                }
+                message.receipt
+            }
+        }
     }
 }
 
@@ -203,15 +471,14 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::{mpsc, watch};
 
-    use super::super::tests::{handshake, message};
+    use super::super::tests::{config, handshake, message};
     use super::super::{ClientMessage, ServerMessage, channels};
     use super::*;
     use crate::error::TerminalError;
 
     struct Rig {
         listener: TcpListener,
-        http: reqwest::Client,
-        url: Url,
+        http: (Gets, Posts),
         reader: Reader,
         writer: Writer,
         client_tx: mpsc::Sender<ClientMessage>,
@@ -231,8 +498,7 @@ mod tests {
         let (reader, writer) = channels(&handshake, server_tx, client_rx, receipts_tx);
         Rig {
             listener,
-            http: reqwest::Client::builder().no_proxy().build().unwrap(),
-            url: url.parse().unwrap(),
+            http: io::http(&config(&url), Some("1")).unwrap(),
             reader,
             writer,
             client_tx,
@@ -277,10 +543,11 @@ mod tests {
             paused = true;
             std::future::pending::<()>().await;
         };
-        let rest = IntoIter::default();
+        let rest = VecDeque::new();
         let (reader, writer) = (&mut rig.reader, &mut rig.writer);
+        let (gets, posts) = (&mut rig.http.0, &mut rig.http.1);
         let result = tokio::select! {
-            result = poll(&rig.http, &rig.url, 1000, rest, reader, writer, &pause) => result,
+            result = poll(gets, posts, 1000, rest, reader, writer, &pause) => result,
             () = server => unreachable!(),
             () = tokio::time::sleep(Duration::from_secs(3)) => panic!("heartbeat stalled"),
         };
@@ -310,9 +577,10 @@ mod tests {
                 expect_post(&mut socket, "1").await;
                 answer(&mut socket, "ok").await;
             };
-            let rest = Vec::from(rest).into_iter();
+            let rest = VecDeque::from(rest);
             let (reader, writer) = (&mut rig.reader, &mut rig.writer);
-            let client = poll(&rig.http, &rig.url, 1000, rest, reader, writer, &pause);
+            let (gets, posts) = (&mut rig.http.0, &mut rig.http.1);
+            let client = poll(gets, posts, 1000, rest, reader, writer, &pause);
             let both = async { tokio::join!(client, server) };
             let (flow, ()) = tokio::time::timeout(Duration::from_secs(5), both)
                 .await
@@ -343,7 +611,7 @@ mod tests {
             answer(&mut socket, "ok").await;
         };
         let pause = CancellationToken::new();
-        let client = write(&rig.http, &rig.url, 1000, &mut rig.writer, &pause);
+        let client = write(&mut rig.http.1, 1000, &mut rig.writer, &pause);
         let both = async { tokio::join!(client, server) };
         let (flow, ()) = tokio::time::timeout(Duration::from_secs(5), both)
             .await

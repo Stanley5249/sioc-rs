@@ -7,6 +7,7 @@ use bytestring::ByteString;
 use serde::Deserialize;
 #[cfg(verus_only)]
 use {
+    crate::spec::engine::holds,
     crate::spec::outside::{base64, ns_text},
     crate::spec::wire,
     vstd::prelude::*,
@@ -26,6 +27,14 @@ pub(crate) struct Handshake {
     pub ping_timeout: u64,
     /// Socket.IO servers before 4.5 announce no limit.
     pub max_payload: Option<u64>,
+}
+
+#[cfg_attr(verus_only, verus_verify)]
+impl Handshake {
+    #[cfg_attr(verus_only, verus_verify(external_body))]
+    pub(crate) fn offers_websocket(&self) -> bool {
+        self.upgrades.iter().any(|upgrade| upgrade == "websocket")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,8 +195,8 @@ impl Packet {
     &&& packets.len() == parts.len()
     &&& forall|i| 0 <= i < packets.len() ==> (#[trigger] packets[i]).is_read(parts[i])
 }))]
-pub(crate) fn decode_payload(body: &ByteString) -> Result<Vec<Packet>, SessionError> {
-    let mut packets = Vec::new();
+fn decode_payload(body: &ByteString) -> Result<VecDeque<Packet>, SessionError> {
+    let mut packets = VecDeque::new();
     let mut rest = Some(body.as_str());
     #[cfg_attr(verus_only, verus_spec(
         invariant
@@ -206,7 +215,7 @@ pub(crate) fn decode_payload(body: &ByteString) -> Result<Vec<Packet>, SessionEr
             Some((part, more)) => (part, Some(more)),
             None => (text, None),
         };
-        packets.push(match text::pop(part) {
+        packets.push_back(match text::pop(part) {
             Some(('b', base64)) => Packet::Binary(text::from_base64(base64)?),
             _ => Packet::decode_part(body, part)?,
         });
@@ -217,6 +226,15 @@ pub(crate) fn decode_payload(body: &ByteString) -> Result<Vec<Packet>, SessionEr
         }
     }
     Ok(packets)
+}
+
+/// Decodes the body of a polling response.
+#[cfg_attr(verus_only, verus_spec(out => ensures out is Ok ==> holds(body, out->Ok_0@)))]
+pub(crate) fn unpack(body: Bytes) -> Result<VecDeque<Packet>, SessionError> {
+    let Ok(text) = ByteString::try_from(body) else {
+        return Err(SessionError::Protocol("invalid UTF-8 in a polling payload"));
+    };
+    decode_payload(&text)
 }
 
 /// Takes packets from the front of `queue` into one POST body that fits

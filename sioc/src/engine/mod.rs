@@ -10,7 +10,8 @@
 //! its sender. The manager observes task completion and drains the messages
 //! the reader delivered.
 
-mod packet;
+pub(crate) mod io;
+pub(crate) mod packet;
 mod polling;
 mod websocket;
 
@@ -21,18 +22,20 @@ use bytes::Bytes;
 use bytestring::ByteString;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
-use tokio_util::task::AbortOnDropHandle;
-use tracing::Instrument;
 use url::Url;
+#[cfg(verus_only)]
+use {crate::spec::engine::*, vstd::prelude::*};
 
+use self::io::{Queue, Task};
 use self::packet::{Handshake, Packet};
 pub use self::websocket::WebSocketStream;
 pub(crate) use self::websocket::{Connector, connect};
-use crate::error::{SessionError, TerminalError};
+use crate::error::SessionError;
 
 /// How long a closing session may take to send Close before it is aborted,
 /// like the `closeTimeout` of `ws`. A socket that accepts no writes, or a
 /// polling server that never answers, would otherwise hold the close open.
+#[cfg_attr(verus_only, verus_verify(external_body))]
 pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The transport a session starts with, like the `transports` option.
@@ -47,34 +50,26 @@ pub enum Transport {
 }
 
 impl Transport {
-    /// Like `createTransport`, the transport chooses the scheme and owns
-    /// the protocol query parameters. Only an upgrade starts with a sid.
+    /// Like `createTransport`, the transport chooses the scheme and owns the
+    /// protocol query parameters. Only a new session has no `sid`.
     fn url(self, base: &Url, sid: Option<&str>) -> Result<Url, SessionError> {
-        let secure = match base.scheme() {
-            "http" | "ws" => false,
-            "https" | "wss" => true,
+        let (scheme, transport) = match (self, base.scheme()) {
+            (Self::Polling, "http" | "ws") => ("http", "polling"),
+            (Self::Polling, "https" | "wss") => ("https", "polling"),
+            (Self::WebSocket, "http" | "ws") => ("ws", "websocket"),
+            (Self::WebSocket, "https" | "wss") => ("wss", "websocket"),
             _ => return Err(SessionError::Protocol("unsupported server URL scheme")),
         };
-        let (scheme, transport) = match self {
-            Self::Polling => (if secure { "https" } else { "http" }, "polling"),
-            Self::WebSocket => (if secure { "wss" } else { "ws" }, "websocket"),
-        };
+        let own = |key: &str| matches!(key, "EIO" | "transport" | "sid");
         let mut url = base.clone();
-        url.set_scheme(scheme)
-            .map_err(|()| SessionError::Protocol("invalid server URL"))?;
         url.set_fragment(None);
-        let reserved = |key: &str| matches!(key, "EIO" | "transport" | "sid");
-        if base.query_pairs().any(|(key, _)| reserved(&key)) {
-            url.query_pairs_mut()
-                .clear()
-                .extend_pairs(base.query_pairs().filter(|(key, _)| !reserved(key)));
-        }
         url.query_pairs_mut()
-            .append_pair("EIO", "4")
-            .append_pair("transport", transport);
-        if let Some(sid) = sid {
-            url.query_pairs_mut().append_pair("sid", sid);
-        }
+            .clear()
+            .extend_pairs(base.query_pairs().filter(|(key, _)| !own(key)))
+            .extend_pairs([("EIO", "4"), ("transport", transport)])
+            .extend_pairs(sid.map(|sid| ("sid", sid)));
+        let set = url.set_scheme(scheme);
+        set.map_err(|()| SessionError::Protocol("invalid server URL"))?;
         Ok(url)
     }
 }
@@ -107,66 +102,71 @@ pub(crate) struct Config {
 }
 
 /// One open session.
+#[cfg_attr(verus_only, verus_verify)]
 pub(crate) struct Engine {
     pub client_tx: mpsc::Sender<ClientMessage>,
     pub server_rx: mpsc::Receiver<ServerMessage>,
     /// The latest receipt, which also covers every earlier one.
     pub receipts: watch::Receiver<u64>,
-    pub task: AbortOnDropHandle<Result<(), SessionError>>,
+    pub task: Task,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl Engine {
-    /// Drops the channels, so the writer sends Close, and aborts the session
-    /// if it has not ended after [`CLOSE_TIMEOUT`].
-    pub fn close(self) -> impl Future<Output = ()> + Send + 'static {
-        let Self { mut task, .. } = self;
-        async move {
-            if tokio::time::timeout(CLOSE_TIMEOUT, &mut task)
-                .await
-                .is_err()
-            {
-                tracing::warn!("engine close timed out");
-            }
+    /// Drops the channels, so the writer sends Close.
+    #[cfg_attr(verus_only, verus_spec(task => ensures task == self.task))]
+    fn hang_up(self) -> Task {
+        self.task
+    }
+
+    /// Hangs up, and aborts the session if it has not ended after
+    /// [`CLOSE_TIMEOUT`].
+    #[cfg_attr(verus_only, verus_verify)]
+    pub async fn close(self) {
+        let mut task = self.hang_up();
+        if let Err(error) = io::before(io::after(CLOSE_TIMEOUT), &mut task).await {
+            io::warn("engine close timed out", &error);
         }
     }
 }
 
 /// Opens a session, like the `Socket` constructor up to the `"open"` event.
+#[cfg_attr(verus_only, verus_spec(requires 0 < config.capacity <= max_capacity()))]
 pub(crate) async fn open(config: Arc<Config>) -> Result<Engine, SessionError> {
     let (client_tx, client_rx) = mpsc::channel(config.capacity);
     let (server_tx, server_rx) = mpsc::channel(config.capacity);
     let (receipts_tx, receipts) = watch::channel(0);
-    let span = tracing::debug_span!("engine", transport = ?config.transport);
-    let task = match config.transport {
+    let transport = config.transport;
+    let task = match transport {
         Transport::Polling => {
-            let (url, handshake, rest) = polling::handshake(&config).await?;
-            let io = channels(&handshake, server_tx, client_rx, receipts_tx);
-            let session = polling::run(config, url, handshake, rest, io);
-            tokio::spawn(session.instrument(span))
+            let (gets, posts, handshake, rest) = polling::handshake(&config).await?;
+            let (reader, writer) = channels(&handshake, server_tx, client_rx, receipts_tx);
+            let session = polling::run(config, gets, posts, handshake, rest, reader, writer);
+            io::spawn(transport, session)
         }
         Transport::WebSocket => {
-            let (stream, handshake) = websocket::handshake(&config).await?;
+            let (sink, source, handshake) = websocket::handshake(&config).await?;
             let (reader, writer) = channels(&handshake, server_tx, client_rx, receipts_tx);
-            let session = websocket::run(stream, false, reader, writer);
-            tokio::spawn(session.instrument(span))
+            let session = websocket::run(sink, source, false, reader, writer);
+            io::spawn(transport, session)
         }
     };
     Ok(Engine {
         client_tx,
         server_rx,
         receipts,
-        task: AbortOnDropHandle::new(task),
+        task,
     })
 }
 
 /// Both transports use the same channels and heartbeat across an upgrade.
+#[cfg_attr(verus_only, verus_verify)]
 fn channels(
     handshake: &Handshake,
     server_tx: mpsc::Sender<ServerMessage>,
     client_rx: mpsc::Receiver<ClientMessage>,
     receipts_tx: watch::Sender<u64>,
 ) -> (Reader, Writer) {
-    // The server needs one pong per window. Keep the first unsent pong.
     let (pong_tx, pong_rx) = mpsc::channel(1);
     let reader = Reader {
         server_tx,
@@ -174,121 +174,142 @@ fn channels(
         heartbeat: Heartbeat::new(handshake),
     };
     let writer = Writer {
-        client_rx,
-        pong_rx,
+        queue: Queue { client_rx, pong_rx },
         receipts_tx,
     };
     (reader, writer)
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 struct Reader {
     server_tx: mpsc::Sender<ServerMessage>,
     pong_tx: mpsc::Sender<ByteString>,
     heartbeat: Heartbeat,
 }
 
+#[cfg(verus_only)]
+verus! {
+
+impl Reader {
+    /// P5 and P6: `self` handled `packets` after `old`. Each message went to
+    /// the manager, each ping asked for its pong, and nothing else moved the
+    /// deadline.
+    spec fn handled(self, old: Self, packets: Seq<Packet>) -> bool {
+        &&& sent(self.server_tx) == sent(old.server_tx) + given(packets)
+        &&& sent(self.pong_tx) == sent(old.pong_tx) + pongs(packets)
+        &&& self.heartbeat.window == old.heartbeat.window
+        &&& if pongs(packets).len() == 0 {
+            self.heartbeat.deadline == old.heartbeat.deadline
+        } else {
+            renewed(self.heartbeat.deadline, self.heartbeat.window)
+        }
+    }
+
+    /// Nothing happened yet.
+    proof fn handled_none(self)
+        ensures
+            self.handled(self, seq![]),
+    {
+        assert(sent(self.server_tx) + given(seq![]) =~= sent(self.server_tx));
+        assert(sent(self.pong_tx) + pongs(seq![]) =~= sent(self.pong_tx));
+    }
+
+    proof fn handled_more(self, mid: Self, old: Self, packets: Seq<Packet>, packet: Packet)
+        requires
+            mid.handled(old, packets),
+            self.handled(mid, seq![packet]),
+        ensures
+            self.handled(old, packets.push(packet)),
+    {
+        reveal_with_fuel(given, 2);
+        reveal_with_fuel(pongs, 2);
+        assert(packets.push(packet).drop_last() =~= packets);
+        assert(seq![packet].drop_last() =~= Seq::empty());
+        assert(given(packets.push(packet)) =~= given(packets) + given(seq![packet]));
+        assert(pongs(packets.push(packet)) =~= pongs(packets) + pongs(seq![packet]));
+        assert(sent(self.server_tx) =~= sent(old.server_tx) + given(packets.push(packet)));
+        assert(sent(self.pong_tx) =~= sent(old.pong_tx) + pongs(packets.push(packet)));
+    }
+}
+
+} // verus!
+
+#[cfg_attr(verus_only, verus_verify)]
 impl Reader {
     /// Handles one server packet, like `Socket._onPacket`, and returns `false`
     /// at Close. Packets out of place are ignored, like the JS client does.
+    #[cfg_attr(verus_only, verus_spec(out =>
+        ensures out is Ok ==> final(self).handled(*old(self), seq![packet]) && out->Ok_0 == !(packet is Close),
+    ))]
     async fn on_packet(&mut self, packet: Packet) -> Result<bool, SessionError> {
-        let (kind, len) = packet.describe();
-        tracing::trace!(kind, len, "received packet");
+        proof! {
+            let (messages, asked) = (sent(self.server_tx), sent(self.pong_tx));
+            reveal_with_fuel(given, 2);
+            reveal_with_fuel(pongs, 2);
+            assert(seq![packet].drop_last() =~= Seq::empty());
+            assert(messages + given(seq![packet]) =~= match packet {
+                Packet::Message(text) => messages.push(ServerMessage::Text(text)),
+                Packet::Binary(bytes) => messages.push(ServerMessage::Binary(bytes)),
+                _ => messages,
+            });
+            assert(asked + pongs(seq![packet]) =~= match packet {
+                Packet::Ping(data) => asked.push(data),
+                _ => asked,
+            });
+        }
+        io::trace("received packet", &packet);
         let message = match packet {
             Packet::Message(text) => ServerMessage::Text(text),
             Packet::Binary(bytes) => ServerMessage::Binary(bytes),
             Packet::Ping(data) => {
                 self.heartbeat.reset();
-                let _ = self.pong_tx.try_send(data);
+                io::offer(&mut self.pong_tx, data);
                 return Ok(true);
             }
             Packet::Close => return Ok(false),
-            Packet::Noop => return Ok(true),
-            Packet::Open(_) | Packet::Pong(_) | Packet::Upgrade => {
-                tracing::warn!(kind, "ignored out-of-place packet");
-                return Ok(true);
-            }
+            Packet::Open(_) | Packet::Pong(_) | Packet::Upgrade | Packet::Noop => return Ok(true),
         };
-        if self
-            .heartbeat
-            .limit(self.server_tx.send(message))
-            .await?
-            .is_err()
-        {
-            // The manager is gone, so the writer sends Close and ends the
-            // session, which drops this future.
+        let delivery = io::deliver(&mut self.server_tx, message);
+        if !io::before(self.heartbeat.deadline, delivery).await? {
             std::future::pending::<()>().await;
         }
         Ok(true)
     }
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 struct Writer {
-    client_rx: mpsc::Receiver<ClientMessage>,
-    pong_rx: mpsc::Receiver<ByteString>,
+    queue: Queue,
     receipts_tx: watch::Sender<u64>,
 }
 
-/// A packet, the attachments that follow it, and the receipt it asks for.
-type Outgoing = (Packet, Vec<Bytes>, Option<u64>);
-
-impl Writer {
-    /// Waits for the next packet to send, pongs first, or `None` once the
-    /// manager hung up. Cancel safe.
-    async fn next(&mut self) -> Option<Outgoing> {
-        tokio::select! {
-            biased;
-            Some(data) = self.pong_rx.recv() => Some((Packet::Pong(data), Vec::new(), None)),
-            message = self.client_rx.recv() => message.map(ClientMessage::split),
-        }
-    }
-
-    /// Like [`next`](Self::next), without waiting.
-    fn try_next(&mut self) -> Option<Outgoing> {
-        match self.pong_rx.try_recv() {
-            Ok(data) => Some((Packet::Pong(data), Vec::new(), None)),
-            Err(_) => self.client_rx.try_recv().ok().map(ClientMessage::split),
-        }
-    }
-}
-
-impl ClientMessage {
-    fn split(self) -> Outgoing {
-        let packet = Packet::Message(self.text.into());
-        (packet, self.attachments, self.receipt)
-    }
-}
-
-/// A server may announce times past what `Instant` can hold.
-const FAR: Duration = Duration::from_secs(86_400 * 365 * 30);
-
 /// The ping deadline, like `_pingTimeoutTimer`.
+#[cfg_attr(verus_only, verus_verify)]
 struct Heartbeat {
     window: Duration,
     deadline: Instant,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl Heartbeat {
+    #[cfg_attr(verus_only, verus_spec(out => ensures renewed(out.deadline, out.window)))]
     fn new(handshake: &Handshake) -> Self {
         let millis = handshake
             .ping_interval
             .saturating_add(handshake.ping_timeout);
-        let mut heartbeat = Self {
-            window: Duration::from_millis(millis),
-            deadline: Instant::now(),
-        };
-        heartbeat.reset();
-        heartbeat
+        let window = Duration::from_millis(millis);
+        Self {
+            window,
+            deadline: io::after(window),
+        }
     }
 
+    #[cfg_attr(verus_only, verus_spec(ensures
+        final(self).window == old(self).window,
+        renewed(final(self).deadline, final(self).window),
+    ))]
     fn reset(&mut self) {
-        let now = Instant::now();
-        self.deadline = now.checked_add(self.window).unwrap_or(now + FAR);
-    }
-
-    async fn limit<F: Future>(&self, future: F) -> Result<F::Output, SessionError> {
-        tokio::time::timeout_at(self.deadline, future)
-            .await
-            .map_err(|_| TerminalError::HeartbeatTimeout.into())
+        self.deadline = io::after(self.window);
     }
 }
 

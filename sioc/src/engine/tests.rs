@@ -4,8 +4,10 @@
 use futures_util::{FutureExt, SinkExt, Stream, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::{self, Message as Frame};
+use tokio_util::task::AbortOnDropHandle;
 
 use super::*;
+use crate::error::TerminalError;
 
 type Server = tokio_tungstenite::WebSocketStream<TcpStream>;
 
@@ -33,17 +35,21 @@ pub(super) fn message(text: impl Into<String>, attachments: Vec<Bytes>) -> Clien
     }
 }
 
+pub(super) fn config(url: &str) -> Arc<Config> {
+    Arc::new(Config {
+        url: Url::parse(url).unwrap(),
+        http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        connector: Connector(Box::new(|url| connect(url).boxed())),
+        transport: Transport::WebSocket,
+        capacity: 4,
+    })
+}
+
 /// Connects an engine to a server that answers the handshake with `first`.
 async fn serve(first: String) -> (Result<Engine, SessionError>, Server) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/socket.io/", listener.local_addr().unwrap());
-    let config = Arc::new(Config {
-        url: Url::parse(&url).unwrap(),
-        http: reqwest::Client::new(),
-        connector: Box::new(|url| connect(url).boxed()),
-        transport: Transport::WebSocket,
-        capacity: 4,
-    });
+    let config = config(&url);
     let server = async {
         let (tcp, _) = listener.accept().await.unwrap();
         let mut server = tokio_tungstenite::accept_async(tcp).await.unwrap();
@@ -150,7 +156,7 @@ async fn only_pings_extend_the_heartbeat() {
     let mut pass = async |packet| {
         tokio::time::advance(Duration::from_millis(60)).await;
         assert!(reader.on_packet(packet).await.unwrap());
-        reader.heartbeat.limit(tokio::task::yield_now()).await
+        io::before(reader.heartbeat.deadline, tokio::task::yield_now()).await
     };
     for _ in 0..3 {
         assert!(pass(Packet::Ping("".into())).await.is_ok());
