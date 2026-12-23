@@ -151,12 +151,18 @@ impl Engine {
     }
 
     /// Hangs up, and aborts the session if it has not ended after
-    /// [`CLOSE_TIMEOUT`].
+    /// [`CLOSE_TIMEOUT`]. A panic of the session goes on.
     #[cfg_attr(verus_only, verus_verify)]
     pub async fn close(self) {
         let mut task = self.hang_up();
-        if let Err(error) = io::before(io::after(CLOSE_TIMEOUT), &mut task).await {
-            io::warn("engine close timed out", &error);
+        match io::before(io::after(CLOSE_TIMEOUT), &mut task).await {
+            // Nobody waits for a session that is closing, so how it failed
+            // changes nothing.
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                io::stopped(error);
+            }
+            Err(error) => io::warn("engine close timed out", &error),
         }
     }
 }

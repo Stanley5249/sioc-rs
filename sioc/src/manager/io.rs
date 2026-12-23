@@ -4,14 +4,14 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::mpsc;
-use tokio::task::{JoinError, JoinSet};
+use tokio::task::JoinSet;
 #[cfg(verus_only)]
 use {super::core, super::proof::*, crate::spec::driver::*, vstd::prelude::*};
 
 use super::driver::{Event, Io};
 use super::{Core, Shared};
-use crate::engine::{Engine, ServerMessage};
-use crate::error::{SessionError, TerminalError};
+use crate::engine::{self, Engine, ServerMessage};
+use crate::error::SessionError;
 use crate::packet::ServerPacket;
 
 /// The driver's side of the lock. Handles never start or end the engine and
@@ -56,7 +56,7 @@ pub(crate) async fn wait<F: Future<Output = Result<Engine, SessionError>>>(
         () = shared.wake.notified() => None,
         Some(closed) = closing.join_next() => {
             if let Err(error) = closed {
-                stopped(error);
+                engine::io::stopped(error);
             }
             None
         }
@@ -94,15 +94,6 @@ pub(crate) async fn ready(
             Ready::Event(Event::Writable(permit))
         }
         () = room, if held.is_some() => Ready::Event(Event::Room),
-    }
-}
-
-/// The engine's task ended without a result. A panic goes on.
-#[cfg_attr(verus_only, verus_verify(external_body))]
-pub(crate) fn stopped(error: JoinError) -> SessionError {
-    match error.try_into_panic() {
-        Ok(panic) => std::panic::resume_unwind(panic),
-        Err(_) => TerminalError::Transport.into(),
     }
 }
 

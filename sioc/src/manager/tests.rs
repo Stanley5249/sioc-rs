@@ -63,7 +63,7 @@ impl Rig {
         let (receipts_tx, receipts) = watch::channel(0);
         let (end, end_rx) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
-            let _ = end_rx.await;
+            assert!(end_rx.await.is_err(), "a bug in the engine");
             Ok(())
         });
         let engine = Engine {
@@ -105,6 +105,7 @@ pub struct Session {
     client_rx: mpsc::Receiver<ClientMessage>,
     pub server_tx: mpsc::Sender<ServerMessage>,
     receipts_tx: watch::Sender<u64>,
+    /// Sending on it makes the engine panic.
     end: oneshot::Sender<()>,
 }
 
@@ -412,6 +413,25 @@ async fn the_client_ends_with_its_last_namespace() {
     assert!(!join.is_finished(), "a closing engine keeps the client");
     drop(session);
     within(join).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_panic_of_the_engine_reaches_join() {
+    for closing in [false, true] {
+        let mut rig = Rig::new();
+        let (tx, rx, mut session) = rig.confirmed("/").await;
+        if closing {
+            tx.disconnect();
+            session.expect("1").await;
+            session.expect_closed().await;
+        }
+        session.end.send(()).unwrap();
+        // An open engine still delivers what it read, and then its queues end.
+        drop((session.client_rx, session.server_tx));
+        let join = within(tokio::spawn(rig.client.join())).await;
+        assert!(join.unwrap_err().is_panic(), "closing: {closing}");
+        assert!(rx.close_reason().is_some());
+    }
 }
 
 #[test]

@@ -9,6 +9,7 @@ use futures_util::future::Either;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinError;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::error::ProtocolError::SendAfterClosing;
 use tokio_tungstenite::tungstenite::{self, Error as WsError, Message as Frame, Utf8Bytes};
@@ -89,6 +90,15 @@ where
     tracing::debug!(?transport, "engine opened");
     let span = tracing::debug_span!("engine", ?transport);
     AbortOnDropHandle::new(tokio::spawn(session.instrument(span)))
+}
+
+/// Why the engine's task ended without a result. A panic goes on.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+pub(crate) fn stopped(error: JoinError) -> SessionError {
+    match error.try_into_panic() {
+        Ok(panic) => std::panic::resume_unwind(panic),
+        Err(_) => TerminalError::Transport.into(),
+    }
 }
 
 /// Hands a message to the manager, or returns `false` if it is gone.

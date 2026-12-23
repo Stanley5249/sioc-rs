@@ -123,7 +123,7 @@ impl<F: Future<Output = Result<Engine, SessionError>>> Io<F> {
         Event::Failed(match result {
             Ok(Ok(())) => SessionError::Failure(TerminalError::PeerClosed),
             Ok(Err(error)) => error,
-            Err(error) => io::stopped(error),
+            Err(error) => engine::io::stopped(error),
         })
     }
 
