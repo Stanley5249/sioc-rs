@@ -5,6 +5,8 @@
 //! attachments as separate messages. The decoder checks that events and
 //! acks are arrays, and leaves their elements to the typed conversion.
 
+use std::borrow::Cow;
+
 use bytestring::ByteString;
 use serde::de::IgnoredAny;
 use serde_json::Value;
@@ -375,9 +377,12 @@ impl<'a> Payload<'a> {
     out == wire::names_reserved(json@),
 ))]
 fn names_reserved(json: &str) -> bool {
-    // The name may have escapes.
-    let mut values = serde_json::Deserializer::from_str(elements(json)).into_iter::<String>();
-    matches!(values.next(), Some(Ok(name)) if is_reserved(&name))
+    /// Allocates only for a name with escapes.
+    #[derive(serde::Deserialize)]
+    struct Name<'a>(#[serde(borrow)] Cow<'a, str>);
+
+    let mut values = serde_json::Deserializer::from_str(elements(json)).into_iter::<Name>();
+    matches!(values.next(), Some(Ok(name)) if is_reserved(&name.0))
 }
 
 /// The names that Socket.IO keeps for itself.
@@ -516,6 +521,16 @@ mod tests {
         assert_eq!(encode(EVENT, "/", 0, Some(7), "[]"), "27[]");
         assert_eq!(encode(EVENT, "/a", 2, None, "[]"), "52-/a,[]");
         assert_eq!(encode(ACK, "/", 1, Some(3), "[]"), "61-3[]");
+    }
+
+    /// Every request pays for each allocation here.
+    #[test]
+    fn a_request_allocates_only_its_text() {
+        let info = allocation_counter::measure(|| {
+            let payload = Payload::new(r#"["name",1]"#, Vec::new(), true).unwrap();
+            assert!(!payload.into_message("/a", Some(u64::MAX)).text.is_empty());
+        });
+        assert_eq!(info.count_total, 1);
     }
 
     #[test]

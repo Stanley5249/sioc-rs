@@ -53,12 +53,17 @@ pub(crate) fn number(text: &str) -> Option<u64> {
     text.parse().ok()
 }
 
-#[cfg_attr(verus_only, verus_spec(ensures
-    final(text)@ == old(text)@ + wire::digits(number as nat),
+/// Allocates nothing, unlike `to_string`, because every request has an id.
+#[cfg_attr(verus_only, verus_spec(
+    ensures final(text)@ == old(text)@ + wire::digits(number as nat),
+    decreases number,
 ))]
 pub(crate) fn push_number(text: &mut String, number: u64) {
-    proof! { broadcast use shown_number; }
-    text.push_str(number.to_string().as_str());
+    if number >= 10 {
+        push_number(text, number / 10);
+    }
+    text.push((b'0' + (number % 10) as u8) as char);
+    proof! { assert(text@ =~= old(text)@ + wire::digits(number as nat)); }
 }
 
 /// How many bytes the text takes.

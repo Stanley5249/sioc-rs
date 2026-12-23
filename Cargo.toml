@@ -25,6 +25,7 @@ allow_attributes_without_reason = "warn"
 sioc = { path = "./sioc", version = "0.6.0" }
 sioc-macros = { path = "./sioc-macros", version = "0.6.0" }
 
+allocation-counter = "0.8"
 base64 = "0.23"
 bytes = "1"
 bytestring = { version = "1", features = ["serde"] }

@@ -71,7 +71,7 @@ A7 leaves the pace to the application. Behind a full receiver the queues fill up
 - Tokio runs the driver again after a wakeup. Its channels, `Notify`, semaphores and `select!` do what they document.
 - The lock lets in one change at a time, and each finds the core as the last one left it.
 - The functions marked `external_body` do what their contracts say. Most sit in [`engine/io.rs`](../sioc/src/engine/io.rs), [`manager/io.rs`](../sioc/src/manager/io.rs) and [`text.rs`](../sioc/src/text.rs), are a few lines long and only call another crate. The few that also decide something, such as which answer to a POST counts, have a test that fails with a wrong decision. Tests compare those in `text.rs` with the definitions in `wire.rs`, and the tests of the engine, the driver and real servers run the others.
-- Verus, its standard library and the compiler are sound, and [`outside.rs`](../sioc/src/spec/outside.rs) describes the types of other crates correctly. Its contracts repeat what the documentation of those crates says, or promise nothing about the result. The axioms in `sioc/src/spec` give a meaning to a name that only the proofs use, or say how Rust reads and prints a `u64`, that a text takes at most `isize::MAX` bytes and that boxing a future does not change it.
+- Verus, its standard library and the compiler are sound, and [`outside.rs`](../sioc/src/spec/outside.rs) describes the types of other crates correctly. Its contracts repeat what the documentation of those crates says, or promise nothing about the result. The axioms in `sioc/src/spec` give a meaning to a name that only the proofs use, or say how Rust reads a `u64`, that a text takes at most `isize::MAX` bytes and that boxing a future does not change it.
 
 ## What is not proved
 

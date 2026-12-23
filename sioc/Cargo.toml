@@ -50,6 +50,7 @@ url.workspace = true
 vstd.workspace = true
 
 [dev-dependencies]
+allocation-counter.workspace = true
 criterion.workspace = true
 loom.workspace = true
 tokio = { workspace = true, features = ["full", "test-util"] }
