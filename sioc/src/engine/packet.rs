@@ -218,7 +218,7 @@ fn decode_payload(body: &ByteString) -> Result<VecDeque<Packet>, SessionError> {
             Some((part, more)) => (part, Some(more)),
             None => (text, None),
         };
-        packets.push_back(match text::pop(part) {
+        let packet = match text::pop(part) {
             Some(('b', base64)) => match text::from_base64(base64) {
                 Some(bytes) => Packet::Binary(bytes),
                 None => {
@@ -227,7 +227,9 @@ fn decode_payload(body: &ByteString) -> Result<VecDeque<Packet>, SessionError> {
                 }
             },
             _ => Packet::decode_part(body, part)?,
-        });
+        };
+        io::trace("received packet", &packet);
+        packets.push_back(packet);
         rest = more;
         proof! {
             assert(left[0] == part@);
