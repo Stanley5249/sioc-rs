@@ -1,5 +1,6 @@
 //! The WebSocket transport, like engine.io-client's `WS`.
 
+use bytes::Bytes;
 use bytestring::ByteString;
 use futures_util::future::BoxFuture;
 use futures_util::{FutureExt, SinkExt, Stream, StreamExt};
@@ -183,8 +184,8 @@ where
         };
         return match frame? {
             Frame::Text(text) => {
-                // SAFETY: `Utf8Bytes` holds valid UTF-8.
-                let text = unsafe { ByteString::from_bytes_unchecked(text.into()) };
+                let text = ByteString::try_from(Bytes::from(text));
+                let text = text.expect("tungstenite reads only UTF-8");
                 Packet::decode(&text).map(Some)
             }
             Frame::Binary(bytes) => Ok(Some(Packet::Binary(bytes))),

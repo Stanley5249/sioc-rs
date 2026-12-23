@@ -13,6 +13,7 @@ repository = "https://github.com/Stanley5249/sioc-rs"
 
 [workspace.lints.rust]
 missing_docs = "warn"
+unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 allow_attributes = "warn"
