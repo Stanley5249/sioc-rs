@@ -18,7 +18,7 @@ use crate::engine::{ClientMessage, Connector};
 pub use crate::engine::{Transport, WebSocketStream};
 use crate::error::{CloseReason, SessionError, SocketError, TerminalError, TryRecvError};
 use crate::event::Emit;
-use crate::manager::{Backoff, Handle, Message, Shared};
+use crate::manager::{Backoff, Core, Handle, Message, Shared};
 use crate::marker::{AckId, AckMarker, AckType, BinaryMarker};
 use crate::packet::{ClientPacket, DynAckId, DynEvent, ServerPacket};
 use crate::{engine, parser};
@@ -267,7 +267,7 @@ impl Client {
         C: FnMut() -> F + Send + 'static,
         F: Future<Output = Result<engine::Engine, SessionError>> + Send + 'static,
     {
-        let shared = Arc::new(Shared::new());
+        let shared = Arc::new(Shared::new(Core::new()));
         let guard = crate::manager::ShutdownGuard(Arc::clone(&shared));
         let task = tokio::spawn(crate::manager::run(guard, open, backoff));
         Self {

@@ -71,6 +71,12 @@ test-all: (_nextest "--run-ignored all") _doctest
 [group("tests")]
 test-e2e: (_nextest "--run-ignored all -E 'test(/^e2e::/) | binary(pipelined_acks)'")
 
+# docs/spec.md lists what each part shows.
+[doc("Prove the code with Verus, and try every interleaving of two handles.")]
+[group("tests")]
+[parallel]
+prove: (_pixi "verus") _loom
+
 # Build the documentation.
 [group("docs")]
 doc: _rustdoc
@@ -116,6 +122,13 @@ _clippy-sioc *args:
 
 _nextest *args:
     cargo nextest run --workspace --all-targets {{ args }}
+
+_loom:
+    cargo nextest run --release -p sioc --lib --run-ignored all --ignore-default-filter -E 'test(/^manager::wake::/)'
+
+# spec/pixi.toml holds the task, and pixi installs its tools on first use.
+_pixi *args:
+    pixi run --manifest-path spec/pixi.toml {{ args }}
 
 _doctest *args:
     cargo test --quiet --workspace --doc {{ args }}

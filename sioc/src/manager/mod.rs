@@ -5,14 +5,17 @@
 
 mod backoff;
 mod core;
+#[cfg(verus_only)]
+mod proof;
+mod shared;
 
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytestring::ByteString;
 use tokio::sync::mpsc::OwnedPermit;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, SetOnce, mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SetOnce, mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::Sleep;
 
@@ -25,7 +28,7 @@ use crate::packet::{DynAck, ServerPacket};
 use crate::parser::{self, Decoded, Decoder};
 
 /// The core with Tokio's channels.
-type Core = self::core::Core<Handle, Message, Waiter>;
+pub(crate) type Core = self::core::Core<Handle, Message, Waiter>;
 
 /// The manager's end of one `SocketSender` and `SocketReceiver` pair.
 pub(crate) struct Handle {
@@ -71,6 +74,10 @@ impl Drop for Waiter {
 }
 
 impl self::core::Handle for Handle {
+    fn auth(&self) -> ByteString {
+        self.auth.clone()
+    }
+
     fn offer(&mut self, packet: ServerPacket) -> Result<(), ServerPacket> {
         match self.packet_tx.try_send(packet) {
             Err(mpsc::error::TrySendError::Full(packet)) => Err(packet),
@@ -106,16 +113,8 @@ impl self::core::Waiter for Waiter {
     }
 }
 
-pub(crate) struct Shared {
-    core: Mutex<Core>,
-    wake: Notify,
-}
-
-impl std::fmt::Debug for Shared {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Shared").finish_non_exhaustive()
-    }
-}
+/// What the handles and the driver share.
+pub(crate) type Shared = self::shared::Shared<Core>;
 
 pub(crate) struct ShutdownGuard(pub Arc<Shared>);
 
@@ -125,28 +124,11 @@ impl Drop for ShutdownGuard {
     }
 }
 
-impl Shared {
-    pub fn new() -> Self {
-        Self {
-            core: Mutex::new(Core::new()),
-            wake: Notify::new(),
-        }
-    }
+/// The lock and the wakeup that Loom replaces in `wake.rs`.
+mod sync {
+    pub use std::sync::{Mutex, MutexGuard};
 
-    /// Runs `f` on the core and wakes the driver.
-    pub fn with<R>(&self, f: impl FnOnce(&mut Core) -> R) -> R {
-        let result = f(&mut self.lock());
-        self.wake.notify_one();
-        result
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Core> {
-        // A panic under the lock ends the driver, whose guard shuts the core
-        // down. Handles must still reach it to see that.
-        self.core
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
+    pub use tokio::sync::Notify;
 }
 
 /// Unique in the process, so a reply cannot pass for one of another client.
@@ -280,7 +262,7 @@ where
                     decoder: Decoder::default(),
                 });
             }
-            Event::Packet(ns, packet) => shared.lock().receive(&ns, packet, new_connection),
+            Event::Packet(ns, packet) => shared.lock().receive(&ns, packet, new_connection()),
             Event::Receipt(receipt) => shared.lock().processed(receipt),
             Event::Writable(permit) => {
                 if let Some(write) = shared.lock().next_message() {
@@ -318,18 +300,22 @@ fn ended(result: Result<Result<(), SessionError>, JoinError>) -> SessionError {
     }
 }
 
-fn encode(write: Write<'_, Handle, Message>) -> ClientMessage {
+fn encode(write: Write<Message>) -> ClientMessage {
     let control = |kind, ns: &str, data: &str, receipt| ClientMessage {
         text: parser::encode(kind, ns, 0, None, data),
         attachments: Vec::new(),
         receipt,
     };
     match write {
-        Write::Connect(ns, handle) => control(parser::CONNECT, &ns, &handle.auth, None),
+        Write::Connect(ns, auth) => control(parser::CONNECT, &ns, &auth, None),
         Write::Disconnect(ns, receipt) => control(parser::DISCONNECT, &ns, "", Some(receipt)),
         Write::Message(message) => message.packet,
     }
 }
 
 #[cfg(test)]
+mod conformance;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wake;

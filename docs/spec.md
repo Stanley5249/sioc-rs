@@ -35,3 +35,25 @@ The last column names the theorem in [`rules.rs`](../sioc/src/spec/rules.rs) or 
 C3 cannot cover packets that crossed the server's notice on their way. A Node server may close the connection over them, and then the client reconnects.
 
 A7 leaves the pace to the application. Behind a full receiver the queues fill up until no pong goes out, and then the server may close the connection. The client notices the end only after the packets before it, so a receiver that is never read holds up every namespace for good.
+
+## What each check covers
+
+`just prove` runs the first two. It needs [pixi](https://pixi.sh/latest/installation/), which installs Verus into `spec/.pixi` at the version in `spec/pixi.lock`.
+
+1. **Verus proves** the code that ships. [`client.rs`](../sioc/src/spec/client.rs) says how the state of one namespace changes, and every function of [`core.rs`](../sioc/src/manager/core.rs) promises that change and leaves the other namespaces alone. [`session.rs`](../sioc/src/spec/session.rs) puts such a client in front of a server that may refuse, end or defer at any time, on a connection that may fail at any time. The theorems hold for queues, payloads and runs of any length and for any number of namespaces.
+2. **Loom exhausts** the interleavings of the real core, its lock and its wakeups for up to two threads in [`wake.rs`](../sioc/src/manager/wake.rs).
+3. **Tests compare** the real driver and handles with the proved core, for every script of five actions, in [`conformance.rs`](../sioc/src/manager/conformance.rs). The other tests cover the engine, time and real servers.
+
+## Assumptions
+
+- A receipt means that the server has processed every message up to that one. The answer to a POST and the Pong after a WebSocket Ping mean this on servers that handle packets in order.
+- The application goes on reading each receiver, or drops it.
+- The server keeps reading, however much it sends, and in the end answers CONNECT.
+- Tokio runs the driver again after a wakeup. Its channels, `Notify`, semaphores and `select!` do what they document.
+- Only the driver holds a packet, so none is held when it reads the next one.
+- Verus, its standard library and the compiler are sound, and [`outside.rs`](../sioc/src/spec/outside.rs) describes the types of other crates correctly.
+
+## What is not proved
+
+- The step from a namespace of its own to several on one connection rests on an argument. They share queues that keep their order, and `turn_comes` bounds how long each waits for its turn.
+- The driver's I/O, the engine, both transports, the packet codec and all timing are tested, not proved.
