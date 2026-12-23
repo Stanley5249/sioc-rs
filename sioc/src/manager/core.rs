@@ -79,6 +79,8 @@ enum State {
 enum Closing {
     AwaitingConnect,
     Flushing,
+    /// The engine has DISCONNECT and will report this receipt.
+    Leaving(u64),
 }
 
 #[derive(Debug)]
@@ -116,8 +118,8 @@ pub(crate) struct Blocked {
 /// that still owns the wire. Both entries can coexist while a replacement
 /// buffers events. Neither exists once the namespace is free.
 ///
-/// Ownership passes when the driver submits DISCONNECT or receives server
-/// termination. Only that owner can have packets in the engine queue.
+/// Ownership passes when the server has processed DISCONNECT or ends the
+/// namespace itself. Only that owner can have packets in the engine queue.
 /// The sender semaphore identifies the handles across reconnects. The
 /// connection token identifies one session for replies.
 #[derive(Debug)]
@@ -125,10 +127,10 @@ pub(crate) struct Core {
     sockets: BTreeMap<ByteString, Socket>,
     closing: BTreeMap<ByteString, Closing>,
     next_ack_id: u64,
+    last_receipt: u64,
     queue: VecDeque<Write>,
-    decoder: Decoder,
-    /// Whether an engine is open.
-    open: bool,
+    /// Belongs to one session, so it is present while an engine is open.
+    decoder: Option<Decoder>,
     /// A live `Client` can still connect to another namespace.
     client: bool,
     /// Set when the driver ends, after which nothing opens.
@@ -141,9 +143,9 @@ impl Core {
             sockets: BTreeMap::new(),
             closing: BTreeMap::new(),
             next_ack_id: 0,
+            last_receipt: 0,
             queue: VecDeque::new(),
-            decoder: Decoder::default(),
-            open: false,
+            decoder: None,
             client: true,
             shut_down: false,
         }
@@ -156,7 +158,7 @@ impl Core {
         if self.sockets.contains_key(&ns) {
             return Err(SocketError::NamespaceConflict { ns });
         }
-        if self.open && !self.closing.contains_key(&ns) {
+        if self.decoder.is_some() && !self.closing.contains_key(&ns) {
             self.queue.push_back(Write::Connect(ns.clone()));
         }
         let socket = Socket {
@@ -168,12 +170,6 @@ impl Core {
         };
         self.sockets.insert(ns, socket);
         Ok(())
-    }
-
-    /// Whether a reply to `id` can go out, which [`send`](Self::send) checks
-    /// again once the reply holds a slot.
-    pub fn can_reply(&self, ns: &str, id: &DynAckId) -> bool {
-        self.sockets.get(ns).is_some_and(|socket| socket.owns(id))
     }
 
     /// Accepts a packet. Ack ids are assigned now, like `Socket.emit` does.
@@ -193,6 +189,7 @@ impl Core {
             ClientMessage {
                 text: parser::encode(kind, ns, attachments.len(), id, payload),
                 attachments,
+                receipt: None,
             }
         };
         let (message, delivery) = match packet {
@@ -248,7 +245,6 @@ impl Core {
             return;
         }
         let (ns, socket) = self.sockets.remove_entry(ns).expect("found above");
-        self.decoder.discard(&ns);
         match socket.state {
             State::Connected(_) => {
                 for write in &mut self.queue {
@@ -288,6 +284,19 @@ impl Core {
         }
     }
 
+    /// Frees the names whose DISCONNECT the server has processed.
+    pub fn processed(&mut self, receipt: u64) {
+        let left: Vec<_> = self
+            .closing
+            .iter()
+            .filter(|(_, closing)| matches!(closing, Closing::Leaving(id) if *id <= receipt))
+            .map(|(ns, _)| ns.clone())
+            .collect();
+        for ns in left {
+            self.release(ns);
+        }
+    }
+
     pub fn drop_client(&mut self) {
         self.client = false;
     }
@@ -308,14 +317,14 @@ impl Core {
 
     /// Sends CONNECT for every namespace on a new engine.
     pub fn opened(&mut self) {
-        self.open = true;
+        self.decoder = Some(Decoder::default());
         let connects = self.sockets.keys().cloned().map(Write::Connect);
         self.queue.extend(connects);
     }
 
     /// Returns the next message for the engine.
     pub fn next_message(&mut self) -> Option<ClientMessage> {
-        let text = match self.queue.pop_front()? {
+        let (text, receipt) = match self.queue.pop_front()? {
             Write::Connect(ns) => {
                 let socket = self
                     .sockets
@@ -325,12 +334,14 @@ impl Core {
                     unreachable!("only unconfirmed namespaces queue CONNECT");
                 };
                 *sent = true;
-                parser::encode(parser::CONNECT, &ns, 0, None, &socket.handles.auth)
+                let auth = &socket.handles.auth;
+                (parser::encode(parser::CONNECT, &ns, 0, None, auth), None)
             }
             Write::Disconnect(ns) => {
                 let text = parser::encode(parser::DISCONNECT, &ns, 0, None, "");
-                self.release(ns);
-                text
+                self.last_receipt += 1;
+                self.closing.insert(ns, Closing::Leaving(self.last_receipt));
+                (text, Some(self.last_receipt))
             }
             Write::Packet(ns, queued) => {
                 if let Delivery::Request(id, tx) = queued.delivery
@@ -356,14 +367,14 @@ impl Core {
         Some(ClientMessage {
             text,
             attachments: Vec::new(),
+            receipt,
         })
     }
 
     /// Like `Socket.onclose`, fail submitted requests and keep unsent events.
     pub fn closed(&mut self) {
-        self.open = false;
+        self.decoder = None;
         self.closing.clear();
-        self.decoder.reset();
         for socket in self.sockets.values_mut() {
             match &mut socket.state {
                 State::Connecting { sent, .. } => *sent = false,
@@ -390,7 +401,8 @@ impl Core {
 
     /// Decodes and routes a message from the engine, like `Socket.onpacket`.
     pub fn receive(&mut self, message: ServerMessage) -> Result<Option<Blocked>, SessionError> {
-        let Some((ns, decoded)) = self.decoder.add(message)? else {
+        let decoder = self.decoder.as_mut().expect("an open engine sent this");
+        let Some((ns, decoded)) = decoder.add(message)? else {
             return Ok(None);
         };
         if let Some(closing) = self.closing.get(&ns) {
@@ -399,7 +411,7 @@ impl Core {
                     self.flush(ns)
                 }
                 (Closing::Flushing, Decoded::Packet(ServerPacket::Disconnect))
-                | (_, Decoded::Packet(ServerPacket::ConnectError(_))) => {
+                | (Closing::AwaitingConnect, Decoded::Packet(ServerPacket::ConnectError(_))) => {
                     self.discard_writes(&ns);
                     self.release(ns);
                 }

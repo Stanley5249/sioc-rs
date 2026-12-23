@@ -11,7 +11,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use bytestring::ByteString;
 use serde_json::json;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::client::{ChannelConfig, Client, ReconnectionConfig, SocketReceiver, SocketSender};
@@ -56,6 +56,7 @@ impl Rig {
     async fn accept(&mut self) -> Session {
         let (tx, client_rx) = mpsc::channel(1);
         let (server_tx, rx) = mpsc::channel(4);
+        let (receipts_tx, receipts) = watch::channel(0);
         let (end, end_rx) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             let _ = end_rx.await;
@@ -64,12 +65,14 @@ impl Rig {
         let engine = Engine {
             client_tx: tx,
             server_rx: rx,
+            receipts,
             task: AbortOnDropHandle::new(task),
         };
         assert!(self.attempt().await.send(Ok(engine)).is_ok());
         Session {
             client_rx,
             server_tx,
+            receipts_tx,
             _end: end,
         }
     }
@@ -97,12 +100,18 @@ impl Rig {
 struct Session {
     client_rx: mpsc::Receiver<ClientMessage>,
     server_tx: mpsc::Sender<ServerMessage>,
+    receipts_tx: watch::Sender<u64>,
     _end: oneshot::Sender<()>,
 }
 
 impl Session {
+    /// Reads the next message and processes it at once.
     async fn next(&mut self) -> Option<ClientMessage> {
-        within(self.client_rx.recv()).await
+        let message = within(self.client_rx.recv()).await;
+        if let Some(receipt) = message.as_ref().and_then(|message| message.receipt) {
+            let _ = self.receipts_tx.send(receipt);
+        }
+        message
     }
 
     async fn expect(&mut self, text: &str) {
@@ -592,6 +601,33 @@ async fn server_termination_cancels_a_local_flush_before_reuse() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_replacement_connects_once_the_server_processed_disconnect() {
+    let mut rig = Rig::new();
+    let (root, _, mut session) = rig.confirmed("/").await;
+    let (old, mut old_rx) = rig.client.connect("/a").unwrap();
+    session.expect("0/a,").await;
+    session.send(r#"0/a,{"sid":"old"}"#).await;
+    within(old_rx.recv()).await;
+    old.disconnect();
+    let (_new, _) = rig.client.connect("/a").unwrap();
+
+    // Reading DISCONNECT only shows that the transport took it.
+    let disconnect = within(session.client_rx.recv()).await.unwrap();
+    assert_eq!(disconnect.text, "1/a,");
+    // A crossed termination changes nothing, and other namespaces go on.
+    session.send("1/a,").await;
+    session.expect_quiet().await;
+    root.send(event("[1]")).await.unwrap();
+    session.expect("2[1]").await;
+    session.expect_quiet().await;
+    session
+        .receipts_tx
+        .send(disconnect.receipt.unwrap())
+        .unwrap();
+    session.expect("0/a,").await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn replacement_auth_waits_for_the_previous_connect_to_settle() {
     for response in [
         Some(r#"0/x,{"sid":"old"}"#),
@@ -861,4 +897,17 @@ async fn invalid_names_never_reach_the_shared_engine() {
     }
     rig.client.join().await;
     assert!(rig.attempts.is_empty());
+}
+
+#[tokio::test]
+async fn open_rejects_capacities_that_no_queue_can_hold() {
+    use crate::client::ClientBuilder;
+
+    for capacity in [0, tokio::sync::Semaphore::MAX_PERMITS + 1] {
+        let open = || {
+            let url = "http://localhost".parse().unwrap();
+            ClientBuilder::new(url).channels(capacity).open()
+        };
+        assert!(std::panic::catch_unwind(open).is_err());
+    }
 }

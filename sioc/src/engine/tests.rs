@@ -15,6 +15,24 @@ fn handshake_packet(ping_interval: u64, ping_timeout: u64) -> String {
     )
 }
 
+pub(super) fn handshake(ping_interval: u64, ping_timeout: u64) -> Handshake {
+    Handshake {
+        sid: "s".into(),
+        upgrades: Vec::new(),
+        ping_interval,
+        ping_timeout,
+        max_payload: None,
+    }
+}
+
+pub(super) fn message(text: impl Into<String>, attachments: Vec<Bytes>) -> ClientMessage {
+    ClientMessage {
+        text: text.into(),
+        attachments,
+        receipt: None,
+    }
+}
+
 /// Connects an engine to a server that answers the handshake with `first`.
 async fn serve(first: String) -> (Result<Engine, SessionError>, Server) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -78,10 +96,16 @@ async fn messages_pings_and_close_cross_the_websocket() {
     let message = ClientMessage {
         text: "x".into(),
         attachments: vec![Bytes::from_static(b"a")],
+        receipt: Some(7),
     };
     engine.client_tx.send(message).await.unwrap();
     assert_eq!(next(&mut server).await.unwrap(), Frame::text("4x"));
     assert_eq!(next(&mut server).await.unwrap(), Frame::binary(&b"a"[..]));
+    // The receipt is the Pong, which the server sends on its next read.
+    assert!(matches!(next(&mut server).await.unwrap(), Frame::Ping(_)));
+    assert_eq!(*engine.receipts.borrow(), 0);
+    let (receipt, _) = tokio::join!(engine.receipts.wait_for(|id| *id > 0), server.flush());
+    assert_eq!(*receipt.unwrap(), 7);
 
     let close = tokio::spawn(engine.close());
     assert_eq!(next(&mut server).await.unwrap(), Frame::text("1"));
@@ -113,25 +137,40 @@ async fn the_handshake_needs_an_open_packet() {
 
 #[test]
 fn a_huge_heartbeat_window_does_not_overflow() {
-    let handshake = Handshake {
-        sid: "s".into(),
-        upgrades: Vec::new(),
-        ping_interval: u64::MAX,
-        ping_timeout: u64::MAX,
-        max_payload: None,
-    };
+    let handshake = handshake(u64::MAX, u64::MAX);
     Heartbeat::new(&handshake).reset();
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_pings_extend_the_heartbeat() {
+    let handshake = handshake(60, 40);
+    let (server_tx, _server_rx) = mpsc::channel(1);
+    let (_client_tx, client_rx) = mpsc::channel(1);
+    let (mut reader, _writer) = channels(&handshake, server_tx, client_rx, watch::channel(0).0);
+    let mut pass = async |packet| {
+        tokio::time::advance(Duration::from_millis(60)).await;
+        assert!(reader.on_packet(packet).await.unwrap());
+        reader.heartbeat.limit(tokio::task::yield_now()).await
+    };
+    for _ in 0..3 {
+        assert!(pass(Packet::Ping("".into())).await.is_ok());
+    }
+    // The session also survives packets that only a server expects.
+    assert!(pass(Packet::Pong("".into())).await.is_ok());
+    assert!(pass(Packet::Upgrade).await.is_err());
 }
 
 #[tokio::test(start_paused = true)]
 async fn close_aborts_a_session_that_never_ends() {
     let (tx, _) = mpsc::channel(1);
     let (_, rx) = mpsc::channel(1);
+    let (_, receipts) = watch::channel(0);
     let task = tokio::spawn(std::future::pending());
     let abort = task.abort_handle();
     let engine = Engine {
         client_tx: tx,
         server_rx: rx,
+        receipts,
         task: AbortOnDropHandle::new(task),
     };
     let start = Instant::now();
@@ -184,10 +223,7 @@ async fn websocket_batches_keep_binary_groups_in_order_and_flush_before_close() 
             };
             engine
                 .client_tx
-                .send(ClientMessage {
-                    text: i.to_string(),
-                    attachments,
-                })
+                .send(message(i.to_string(), attachments))
                 .await
                 .unwrap();
         }
@@ -222,10 +258,7 @@ async fn heartbeat_expires_even_if_the_peer_stops_reading_a_batch() {
     let flood = async {
         while engine
             .client_tx
-            .send(ClientMessage {
-                text: "x".into(),
-                attachments: vec![data.clone()],
-            })
+            .send(message("x", vec![data.clone()]))
             .await
             .is_ok()
         {}
@@ -278,10 +311,7 @@ async fn close_drains_unread_frames_so_the_server_gets_every_packet() {
         }
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let message = ClientMessage {
-        text: "x".into(),
-        attachments: Vec::new(),
-    };
+    let message = message("x", Vec::new());
     engine.client_tx.send(message).await.unwrap();
     let close = tokio::spawn(engine.close());
     // Let a reset, if any, arrive before the server reads.

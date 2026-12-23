@@ -111,6 +111,9 @@ pub(super) async fn probe<C: WebSocketConnector>(
 /// [`Engine::close`] bounds that wait. Any other end sends or answers a close
 /// frame only if the socket takes it at once.
 ///
+/// A Ping follows each message that asks for a receipt, because peers answer
+/// control frames in order. An Engine.IO ping only flows from the server.
+///
 /// [`Engine::close`]: super::Engine::close
 pub(super) async fn run(
     mut stream: WebSocketStream,
@@ -124,7 +127,15 @@ pub(super) async fn run(
             .limit(stream.send(frame(Packet::Upgrade)))
             .await??;
     }
-    let (mut sink, mut stream) = stream.split();
+    let (mut sink, stream) = stream.split();
+    let receipts_tx = writer.receipts_tx.clone();
+    let mut stream = stream.inspect(|frame| {
+        if let Ok(Frame::Pong(data)) = frame
+            && let Ok(receipt) = data[..].try_into()
+        {
+            receipts_tx.send_replace(u64::from_be_bytes(receipt));
+        }
+    });
     let read = async {
         while let Some(packet) = reader.heartbeat.limit(recv(&mut stream)).await?? {
             if !reader.on_packet(packet).await? {
@@ -140,12 +151,14 @@ pub(super) async fn run(
             // message, keeping each header and its attachments together.
             let ready = std::iter::once(first).chain(std::iter::from_fn(|| writer.try_next()));
             let mut bytes = 0;
-            for (packet, attachments) in ready.take(16) {
+            for (packet, attachments, receipt) in ready.take(16) {
                 let pong = matches!(packet, Packet::Pong(_));
-                let frames =
-                    std::iter::once(packet).chain(attachments.into_iter().map(Packet::Binary));
-                for packet in frames {
-                    let frame = frame(packet);
+                let ping = receipt.map(|id| Frame::Ping(id.to_be_bytes().to_vec().into()));
+                let frames = std::iter::once(packet)
+                    .chain(attachments.into_iter().map(Packet::Binary))
+                    .map(frame)
+                    .chain(ping);
+                for frame in frames {
                     bytes += frame.len();
                     if closed(sink.feed(frame).await)? {
                         return Ok(false);
