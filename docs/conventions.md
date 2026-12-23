@@ -1,13 +1,12 @@
 # Conventions
 
-## Ownership and progress
+## Code
 
-- Give mutable state one owner. A task or a synchronous core can own it. Under a mutex, finish the whole transition before unlocking and never await with the guard held.
-- Bound every queue the server can fill. Count a queued item against its permit until submission or cancellation. Moving it to another buffer must preserve that charge.
-- A full output may pause its ordered input. Keep independent writes, deadlines, shutdown and cleanup runnable. Check what wakes each wait and avoid circular waits.
+- Follow the [design](design.md). Give mutable state one owner, and give each component one signal that ends it.
+- Put decisions in synchronous code, where Verus and Loom reach them. Add a task, channel, buffer or flag only for a job that nothing else has.
 - Use cancel-safe branches in `select!`. Keep a future that must survive another branch winning, such as an HTTP request in flight, outside the selection.
-- Give each component one end signal. Cleanup must finish even if the application stops reading or the owner drops before its first poll.
-- Put protocol decisions in synchronous code when possible. Add a task, channel, buffer or flag only when it has a distinct responsibility.
+- Before you add a wait, find what wakes it, and check that two loops cannot wait for each other.
+- A line count is a signal to look closer. It is never a reason to delete code, a log or a test.
 
 ## Protocol and naming
 
@@ -31,15 +30,32 @@
 
 - Unit tests sit at the bottom of their file or in the module's `tests.rs`. Derive and end-to-end tests share the `sioc/tests/integration` binary. Put performance measurements in Cargo benchmark targets under `sioc/benches`.
 - Test a rule at the layer that decides it, unless a contract states it. Manager tests drive the client against a fake engine for what the handles and the waits add, engine tests run against local HTTP and WebSocket servers, and end-to-end tests check interoperability with the reference server.
-- Change a rule in the [specification](spec.md) before the code, first in `docs/spec.md` and then in `sioc/src/spec`. Put a decision in synchronous code, where Verus reaches it, and run `just prove`.
+- Change a rule in `docs/spec.md` first, then in `sioc/src/spec`, then in the code, and run `just prove`.
 - Never weaken a rule to make its proof pass. Break the code on purpose once, and check that the proof fails.
 - Name each test after the contract it protects, and assert the whole outcome, including order and the absence of extra outputs.
 - Synchronize on an explicit event or Tokio's paused clock, never a fixed wait.
 
+## Documentation
+
+Each fact has one home, and the [table in AGENTS.md](../AGENTS.md#where-knowledge-belongs) says where. To choose between two files, ask what would happen if someone swapped the approach. A sentence that stops being true belongs in the design. A reason not to swap belongs in the decisions.
+
+- Repeat a fact only where the reader needs it to go on, as one plain sentence with a link. Do not repeat its numbers, conditions or lists, because those go stale first.
+- The README files, rustdoc and the [migration guide](migration.md) must read well alone. They say what happens in their own words, without rule ids.
+- The other files and code comments name a rule by its id, such as A7, so a search for the id finds every place that depends on it.
+- A default or a limit lives in the rustdoc of the item that sets it.
+- Prefer a type, a test, a doctest or a lint to a sentence. Write down what those cannot hold.
+- Describe the present. Git keeps the history. Keep a rejected option only while someone could propose it again.
+- Explain a local invariant in the module that keeps it.
+
 ## Changes that go together
 
-- Explain local invariants in the module. Record rejected approaches in the [decision log](decisions.md) when the reason would otherwise be easy to lose. Keep the [protocol comparison](parity.md) up to date when behavior differs from the JavaScript client.
-- Update the [Quick start](../README.md#quick-start), examples and doctests when the public API changes. Run the Quick start separately because rustdoc skips the root README. Explain breaking changes in the [migration guide](migration.md).
-- Keep tool versions, test filters and coverage options in the `justfile` and CI in sync.
-- Pin the same rustfmt nightly in the `justfile`, CI and Zed settings.
-- Match the MSRV in the `justfile`, CI and README badge to `rust-version` in `Cargo.toml`.
+| When this changes | Update |
+| --- | --- |
+| A rule | The [specification](spec.md), every place that names its id, and the rustdoc of `client.rs`, the READMEs and the migration guide where they describe it |
+| How a layer works | The [design](design.md) |
+| A choice that someone could want back | The [decisions](decisions.md) |
+| Behavior that differs from the JavaScript client | The [protocol comparison](parity.md) |
+| The public API | The [Quick start](../README.md#quick-start), examples, doctests and, if it breaks callers, the migration guide. Rustdoc skips the root README, so run the Quick start on its own |
+| Tool versions, test filters or coverage options | The `justfile` and CI |
+| The rustfmt nightly | The `justfile`, CI and the Zed settings |
+| The MSRV | `rust-version` in `Cargo.toml`, the `justfile`, CI and the README badge |

@@ -16,9 +16,15 @@ Run `just fmt` to format Rust and the justfiles. Use `just check` for a quick fo
 just _nextest -E 'test(ack)'
 ```
 
+Outside `just`, use `--workspace --all-targets` for builds, Clippy and tests, because the crates need unified features. Run doctests separately.
+
 - `just ci` checks Rust, runs tests and doctests, and builds the API docs.
 - `just test-e2e` tests the client against the JavaScript server. Run `bun install` first if you skipped `just install-all`.
 - `just ci-all` also checks Python and TypeScript, checks Markdown formatting and runs the end-to-end tests. Use `just fmt-all` to format these files.
+
+### Debug a connection
+
+Set `RUST_LOG=sioc=trace` in an application whose `tracing` subscriber reads it, to follow every packet and connection. The [design](docs/design.md#logs) lists what each level shows.
 
 ### Optional checks
 
@@ -39,7 +45,7 @@ Criterion counts acknowledgements from a local Bun server with one or 64 request
 
 ## Before you submit
 
-- Follow the [project conventions](docs/conventions.md#changes-that-go-together) when updating the API and its documentation.
+- Update what [goes together](docs/conventions.md#changes-that-go-together) in the same commit.
 - Search the open and closed issues and pull requests for the same change, and link the related ones.
 - Read the issue you work on, including its comments, because later comments may replace earlier plans.
 - Write issue and pull request titles as natural sentences that say what changes, such as "Reconnect after the server restarts".
