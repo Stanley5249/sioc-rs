@@ -91,8 +91,7 @@ impl Transport {
             .extend_pairs(base.query_pairs().filter(|(key, _)| !own(key)))
             .extend_pairs([("EIO", "4"), ("transport", transport)])
             .extend_pairs(sid.map(|sid| ("sid", sid)));
-        url.set_scheme(scheme).ok()?;
-        Some(url)
+        url.set_scheme(scheme).is_ok().then_some(url)
     }
 }
 
