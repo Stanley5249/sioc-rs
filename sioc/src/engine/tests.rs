@@ -1,7 +1,7 @@
 //! The engine over a local WebSocket server. Polling and the upgrade run in
 //! the end-to-end tests against the reference server.
 
-use futures_util::{SinkExt, Stream, StreamExt};
+use futures_util::{FutureExt, SinkExt, Stream, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::{self, Message as Frame};
 
@@ -40,7 +40,7 @@ async fn serve(first: String) -> (Result<Engine, SessionError>, Server) {
     let config = Arc::new(Config {
         url: Url::parse(&url).unwrap(),
         http: reqwest::Client::new(),
-        connector: (),
+        connector: Box::new(|url| connect(url).boxed()),
         transport: Transport::WebSocket,
         capacity: 4,
     });

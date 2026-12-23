@@ -48,7 +48,7 @@ Implemented:
 - The handshake, heartbeat, and close, with `pingInterval + pingTimeout` as the window for the server's pings, and the handshake timeout of the `Manager`'s `timeout` option.
 - HTTP long-polling that upgrades to WebSocket, and a direct WebSocket connection.
 - Polling writes batched up to the server's `maxPayload`. A single larger packet travels alone.
-- Custom HTTP settings through `reqwest::Client`, and custom WebSocket connections through a `WebSocketConnector`.
+- Custom HTTP settings through `reqwest::Client`, and custom WebSocket connections through `ClientBuilder::websocket_connector`.
 - Out-of-place Open, Pong, and Upgrade packets are ignored, and a failed upgrade keeps polling.
 
 Not implemented: WebTransport, `rememberUpgrade`, and `tryAllTransports`.

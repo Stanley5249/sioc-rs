@@ -1,6 +1,7 @@
 //! The WebSocket transport, like engine.io-client's `WS`.
 
 use bytestring::ByteString;
+use futures_util::future::BoxFuture;
 use futures_util::{FutureExt, SinkExt, Stream, StreamExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::MaybeTlsStream;
@@ -15,43 +16,20 @@ use crate::error::SessionError;
 /// An open WebSocket connection.
 pub type WebSocketStream = tokio_tungstenite::WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// Opens WebSocket connections, for TLS or header settings that the default
-/// `()` connector lacks. Any
-/// `Fn(Url) -> impl Future<Output = tungstenite::Result<WebSocketStream>>`
-/// is a connector.
-pub trait WebSocketConnector: Send + Sync + 'static {
-    /// Opens a connection to `url`.
-    fn connect(
-        &self,
-        url: Url,
-    ) -> impl Future<Output = tungstenite::Result<WebSocketStream>> + Send;
-}
-
-impl<F, Fut> WebSocketConnector for F
-where
-    F: Fn(Url) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = tungstenite::Result<WebSocketStream>> + Send,
-{
-    fn connect(
-        &self,
-        url: Url,
-    ) -> impl Future<Output = tungstenite::Result<WebSocketStream>> + Send {
-        self(url)
-    }
-}
+/// Opens the WebSocket connections of a client.
+pub(crate) type Connector =
+    Box<dyn Fn(Url) -> BoxFuture<'static, tungstenite::Result<WebSocketStream>> + Send + Sync>;
 
 /// Connects with the TLS settings of the default `reqwest::Client`, so both
 /// transports trust the same servers, and disables Nagle's algorithm like
 /// `ws`.
-impl WebSocketConnector for () {
-    async fn connect(&self, url: Url) -> tungstenite::Result<WebSocketStream> {
-        #[cfg(feature = "rustls-tls")]
-        let connecting =
-            tokio_tungstenite::connect_async_tls_with_config(url, None, true, Some(rustls()?));
-        #[cfg(not(feature = "rustls-tls"))]
-        let connecting = tokio_tungstenite::connect_async_with_config(url, None, true);
-        Ok(connecting.await?.0)
-    }
+pub(crate) async fn connect(url: Url) -> tungstenite::Result<WebSocketStream> {
+    #[cfg(feature = "rustls-tls")]
+    let connecting =
+        tokio_tungstenite::connect_async_tls_with_config(url, None, true, Some(rustls()?));
+    #[cfg(not(feature = "rustls-tls"))]
+    let connecting = tokio_tungstenite::connect_async_with_config(url, None, true);
+    Ok(connecting.await?.0)
 }
 
 /// Share the platform verifier and TLS configuration across connections.
@@ -80,8 +58,8 @@ fn rustls() -> tungstenite::Result<tokio_tungstenite::Connector> {
 }
 
 /// Opens a session over WebSocket from the start.
-pub(super) async fn handshake<C: WebSocketConnector>(
-    config: &Config<C>,
+pub(super) async fn handshake(
+    config: &Config,
 ) -> Result<(WebSocketStream, Handshake), SessionError> {
     let mut stream = open(config, None).await?;
     match recv(&mut stream).await? {
@@ -92,10 +70,7 @@ pub(super) async fn handshake<C: WebSocketConnector>(
 
 /// Opens a WebSocket for the polling session `sid` and checks that the server
 /// answers a ping probe on it.
-pub(super) async fn probe<C: WebSocketConnector>(
-    config: &Config<C>,
-    sid: &str,
-) -> Result<WebSocketStream, SessionError> {
+pub(super) async fn probe(config: &Config, sid: &str) -> Result<WebSocketStream, SessionError> {
     let mut stream = open(config, Some(sid)).await?;
     stream.send(frame(Packet::Ping("probe".into()))).await?;
     match recv(&mut stream).await? {
@@ -191,12 +166,9 @@ pub(super) async fn run(
     awaiting_answer.map(drop)
 }
 
-async fn open<C: WebSocketConnector>(
-    config: &Config<C>,
-    sid: Option<&str>,
-) -> Result<WebSocketStream, SessionError> {
+async fn open(config: &Config, sid: Option<&str>) -> Result<WebSocketStream, SessionError> {
     let url = Transport::WebSocket.url(&config.url, sid)?;
-    Ok(config.connector.connect(url).await?)
+    Ok((config.connector)(url).await?)
 }
 
 /// Reads the next packet, skipping WebSocket control frames, or `None` at the

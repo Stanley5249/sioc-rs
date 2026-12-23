@@ -18,7 +18,7 @@ Follow the [installation instructions](../README.md#installation) for 0.6. Remov
 | In 0.5 | In 0.6 |
 | --- | --- |
 | `TransportStrategy` and the `eioc` TLS features | Use `sioc::client::Transport`. For native TLS, disable default features on `sioc` and enable `native-tls`. The default is `rustls-tls`. |
-| One-shot WebSocket connector | Import `WebSocketConnector` and `WebSocketStream` from `sioc::client`. Implement `connect(&self, url)` or pass a reusable `Fn` that is `Send + Sync`. |
+| One-shot WebSocket connector | Pass a reusable closure from a `Url` to a future of `sioc::client::WebSocketStream` to `ClientBuilder::websocket_connector`. |
 | `ChannelConfig` struct literal | Start with `ChannelConfig::default()` and set `engine`, `sender` and `receiver`. All must be positive. The last two limits apply per namespace. |
 | `Signal` and direct access to Tokio's receiver | Match `ServerPacket` through `recv` or `try_recv`. Use `listen` for typed events. |
 | `Directive`, `Ns`, `Packet` and public manager internals | Use `sioc::packet::ClientPacket` with `client_tx.send()` for raw events and replies. The wire codec is private. |
