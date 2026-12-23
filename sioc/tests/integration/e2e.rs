@@ -1,5 +1,6 @@
-//! End-to-end tests against the TypeScript reference server, run through
-//! `just test-e2e`. They need Bun and the packages from `bun install`.
+//! End-to-end tests against a reference server, run through `just test-e2e`.
+//! They need Bun and the packages from `bun install`, unless `SIOC_SERVER`
+//! picks another server.
 //!
 //! Each test starts its own server and runs its scenario over every transport
 //! and channel capacity. A failing or hung case names its transport and
@@ -10,6 +11,7 @@
 //!     --no-capture -E 'test(e2e::flood_and_count)'
 //! ```
 
+mod faults;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
 

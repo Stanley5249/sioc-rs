@@ -175,13 +175,6 @@ pub broadcast axiom fn parsed_number(text: Seq<char>)
         #[trigger] parsed::<u64>(text) == wire::id(text),
 ;
 
-pub broadcast axiom fn shown_number(number: u64, text: String)
-    requires
-        #[trigger] vstd::string::to_string_from_display_ensures::<u64>(&number, text),
-    ensures
-        text@ == wire::digits(number as nat),
-;
-
 /// Rust allocates at most `isize::MAX` bytes.
 pub broadcast axiom fn text_size(text: &str)
     ensures

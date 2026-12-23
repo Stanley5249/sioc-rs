@@ -55,12 +55,12 @@ A7 leaves the pace to the application. Behind a full receiver the queues fill up
 1. **Verus proves** the code that ships.
    - The manager: [`client.rs`](../sioc/src/spec/client.rs) says how the state of one namespace changes, and every function of [`core.rs`](../sioc/src/manager/core.rs) promises that change and leaves the other namespaces alone. The [driver](../sioc/src/manager/driver.rs) tells the core what happened to its engine, and nothing else.
    - The model: [`session.rs`](../sioc/src/spec/session.rs) puts such a client in front of a server that may refuse, end or defer at any time, on a connection that may fail at any time. [`shared.rs`](../sioc/src/spec/shared.rs) lets any number of them share the connection. The theorems hold for queues and runs of any length.
-   - The link between the two: `follows` in [`link.rs`](../sioc/src/spec/link.rs) says that whatever happens to the core under its lock is a run of the model, and that the engine gets the packet that the model sends. So the theorems hold for the code.
+   - The link between the two: `follows` in [`link.rs`](../sioc/src/spec/link.rs) says that whatever happens to the core under its lock is a run of the model, and that the engine gets the packet that the model sends. So what the theorems say about safety holds for every run of the core. The ones about what happens in the end also need the [assumptions](#assumptions).
    - The handles: `connect`, `emit`, `acknowledge`, `disconnect` and a dropped client change the core only as one step of the application would, and never the part of the driver.
    - The packets: [`wire.rs`](../sioc/src/spec/wire.rs) gives the text of a Socket.IO packet. The encoder writes that text, the decoder reads it, and a theorem says that reading undoes writing.
    - The engine: [`engine.rs`](../sioc/src/spec/engine.rs) keeps a log of each channel and connection. The loops of both transports hand over everything they read and send everything they took, in order.
 2. **Loom exhausts** the interleavings of the real core, its lock and its wakeups for up to two threads in [`wake.rs`](../sioc/src/manager/wake.rs).
-3. **Tests compare** the real driver and handles with the proved core, for every script of five actions, in [`conformance.rs`](../sioc/src/manager/conformance.rs). The other tests cover the public handles, time and real servers.
+3. **Tests compare** the real driver and handles with the proved core, for every script of five actions, in [`conformance.rs`](../sioc/src/manager/conformance.rs). In [`faults.rs`](../sioc/tests/integration/e2e/faults.rs) a relay cuts, stalls and splits the connections to a real server, and the client must recover with A2, A5 and A7 intact. The other tests cover the public handles, time and real servers.
 
 ## Assumptions
 
@@ -71,12 +71,12 @@ A7 leaves the pace to the application. Behind a full receiver the queues fill up
 - Tokio runs the driver again after a wakeup. Its channels, `Notify`, semaphores and `select!` do what they document.
 - The lock lets in one change at a time, and each finds the core as the last one left it.
 - The functions marked `external_body` do what their contracts say. Most sit in [`engine/io.rs`](../sioc/src/engine/io.rs), [`manager/io.rs`](../sioc/src/manager/io.rs) and [`text.rs`](../sioc/src/text.rs), are a few lines long and only call another crate. The few that also decide something, such as which answer to a POST counts, have a test that fails with a wrong decision. Tests compare those in `text.rs` with the definitions in `wire.rs`, and the tests of the engine, the driver and real servers run the others.
-- Verus, its standard library and the compiler are sound, and [`outside.rs`](../sioc/src/spec/outside.rs) describes the types of other crates correctly. Its contracts repeat what the documentation of those crates says, or promise nothing about the result. The axioms in `sioc/src/spec` give a meaning to a name that only the proofs use, or say how Rust reads and prints a `u64`, that a text takes at most `isize::MAX` bytes and that boxing a future does not change it.
+- Verus, its standard library and the compiler are sound, and [`outside.rs`](../sioc/src/spec/outside.rs) describes the types of other crates correctly. Its contracts repeat what the documentation of those crates says, or promise nothing about the result. The axioms in `sioc/src/spec` give a meaning to a name that only the proofs use, or say how Rust reads a `u64`, that a text takes at most `isize::MAX` bytes and that boxing a future does not change it.
 
 ## What is not proved
 
 - Time. A contract says when the ping deadline moves and which wait it bounds, and tests check that it fires.
-- Progress of the engine. The contracts of its loops say what a loop did once it returns, so a loop that stalls or is dropped halfway breaks none of them. Tests cover both.
+- Progress of the engine. The contracts of its loops say what a loop did once it returns, so a loop that stalls or is dropped halfway breaks none of them. The design lists [what ends each wait](design.md#waits), and tests cover it.
 - Panics in other crates. A contract says what a call does once it returns, and tests check that no task panics.
 - JSON. `serde_json` decides what an array, a name and a placeholder are.
-- Typed payloads, the builders, `listen` and the derive macros are tested only. They follow common patterns, and a mistake shows in the first test that uses them.
+- Typed payloads, the builders, `listen` and the derive macros are tested only. They follow common patterns. Their tests do not check the value of every default, such as the handshake timeout.

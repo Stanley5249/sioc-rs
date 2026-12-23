@@ -6,7 +6,7 @@ Install [Rust with rustup](https://rustup.rs/), [just](https://just.systems/man/
 
 Run `just install` from the repository root to install the pinned nightly formatter. The rest of the build uses stable Rust.
 
-For `just ci-all`, install [Bun](https://bun.sh/docs/installation) for the JavaScript server and [uv](https://docs.astral.sh/uv/getting-started/installation/) for the Python example. Run `just install-all` to set up the formatter and both environments.
+For `just ci-all`, install [Bun](https://bun.sh/docs/installation) for the JavaScript server and [uv](https://docs.astral.sh/uv/getting-started/installation/) for the Python code. Run `just install-all` to set up the formatter and both environments.
 
 ## Check a change
 
@@ -19,7 +19,7 @@ just _nextest -E 'test(ack)'
 Outside `just`, use `--workspace --all-targets` for builds, Clippy and tests, because the crates need unified features. Run doctests separately.
 
 - `just ci` checks Rust, runs tests and doctests, and builds the API docs.
-- `just test-e2e` tests the client against the JavaScript server. Run `bun install` first if you skipped `just install-all`.
+- `just test-e2e` tests the client against the latest JavaScript server. Run `bun install` first if you skipped `just install-all`. Set `SIOC_SERVER` to `python-socketio` to test against that server, or to `socket.io-3` or `socket.io-4.4` for an old version, which needs Node 24.2 or newer. CI tests all of them.
 - `just ci-all` also checks Python and TypeScript, checks Markdown formatting and runs the end-to-end tests. Use `just fmt-all` to format these files.
 
 ### Debug a connection
