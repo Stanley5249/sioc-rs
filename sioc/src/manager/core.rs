@@ -61,7 +61,7 @@ pub(crate) trait Waiter: Sized {
 }
 
 /// `M` is an encoded packet that keeps its send slot until it is dropped.
-#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq, Hash))]
+#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq))]
 #[cfg_attr(verus_only, verus_verify)]
 pub(crate) struct Core<H, M, W> {
     /// The names in use. A name moves to the end when it submits, so the
@@ -79,7 +79,7 @@ pub(crate) struct Core<H, M, W> {
 }
 
 /// What one namespace has with the application and with the server.
-#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq, Hash))]
+#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq))]
 #[cfg_attr(verus_only, verus_verify)]
 pub(crate) struct Name<H, M, W> {
     pub(crate) ns: ByteString,
@@ -87,7 +87,7 @@ pub(crate) struct Name<H, M, W> {
     pub(crate) wire: Wire<M, W>,
 }
 
-#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq, Hash))]
+#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq))]
 #[cfg_attr(verus_only, verus_verify)]
 pub(crate) struct Socket<H, M, W> {
     pub(crate) id: u64,
@@ -96,7 +96,7 @@ pub(crate) struct Socket<H, M, W> {
     pub(crate) unsent: VecDeque<(M, Kind<W>)>,
 }
 
-#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq, Hash))]
+#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq))]
 #[cfg_attr(verus_only, verus_verify)]
 pub(crate) enum Kind<W> {
     Event,
@@ -108,7 +108,7 @@ pub(crate) enum Kind<W> {
 /// What the server was told about the name in this session. `Connecting` and
 /// `Connected` belong to the socket. The later states belong to a socket that
 /// left, and its successor waits until they return to `Idle`.
-#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq, Hash))]
+#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq))]
 #[cfg_attr(verus_only, verus_verify)]
 pub(crate) enum Wire<M, W> {
     Idle,
@@ -128,7 +128,7 @@ pub(crate) enum Wire<M, W> {
     Disconnecting(u64),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(verus_only, verus_verify)]
 pub(crate) enum Engine {
     Idle,
