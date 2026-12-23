@@ -16,6 +16,8 @@ interface ClientToServer {
   ask: (n: number) => void;
   close_engine: () => void;
   hang_up: (ack: (count: number) => void) => void;
+  mark: (seq: number, ack: (seq: number) => void) => void;
+  marks: (ack: (marks: number[][]) => void) => void;
 }
 
 interface ServerToClient {
@@ -29,11 +31,14 @@ interface ServerToClient {
 // `--upgrades` lets polling sessions upgrade to WebSocket and reports the
 // WebSocket transport to each socket with an `upgraded` event.
 const upgrades = process.argv.includes("--upgrades");
+// `--quick-pings` makes both sides notice a silent connection within a second.
+const quick = process.argv.includes("--quick-pings");
 
 const app = createServer();
 const sio = new Server<ClientToServer, ServerToClient>(app, {
   maxHttpBufferSize: 256,
   allowUpgrades: upgrades,
+  ...(quick && { pingInterval: 500, pingTimeout: 500 }),
 });
 
 sio.of("/denied").use((_socket, next) => {
@@ -50,6 +55,26 @@ sio.of("/once").use((socket, next) => {
   }
   tokens.add(token);
   next();
+});
+
+// Keeps the marks that a namespace got, in one list for each of its sockets,
+// and tells a socket how many it sent before.
+const marks = new Map<string, number[][]>();
+sio.of(/^\/marks-/).on("connection", (socket) => {
+  const log = marks.get(socket.nsp.name) ?? [];
+  marks.set(socket.nsp.name, log);
+  const mine: number[] = [];
+  log.push(mine);
+
+  socket.on("mark", (seq, ack) => {
+    socket.emit("item", mine.length);
+    mine.push(seq);
+    ack(seq);
+  });
+
+  socket.on("marks", (ack) => {
+    ack(log);
+  });
 });
 
 const observers = sio.of("/observe");

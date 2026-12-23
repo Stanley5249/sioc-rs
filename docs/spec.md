@@ -60,7 +60,7 @@ A7 leaves the pace to the application. Behind a full receiver the queues fill up
    - The packets: [`wire.rs`](../sioc/src/spec/wire.rs) gives the text of a Socket.IO packet. The encoder writes that text, the decoder reads it, and a theorem says that reading undoes writing.
    - The engine: [`engine.rs`](../sioc/src/spec/engine.rs) keeps a log of each channel and connection. The loops of both transports hand over everything they read and send everything they took, in order.
 2. **Loom exhausts** the interleavings of the real core, its lock and its wakeups for up to two threads in [`wake.rs`](../sioc/src/manager/wake.rs).
-3. **Tests compare** the real driver and handles with the proved core, for every script of five actions, in [`conformance.rs`](../sioc/src/manager/conformance.rs). The other tests cover the public handles, time and real servers.
+3. **Tests compare** the real driver and handles with the proved core, for every script of five actions, in [`conformance.rs`](../sioc/src/manager/conformance.rs). In [`faults.rs`](../sioc/tests/integration/e2e/faults.rs) a relay cuts, stalls and splits the connections to a real server, and the client must recover with A2, A5 and A7 intact. The other tests cover the public handles, time and real servers.
 
 ## Assumptions
 
@@ -76,7 +76,7 @@ A7 leaves the pace to the application. Behind a full receiver the queues fill up
 ## What is not proved
 
 - Time. A contract says when the ping deadline moves and which wait it bounds, and tests check that it fires.
-- Progress of the engine. The contracts of its loops say what a loop did once it returns, so a loop that stalls or is dropped halfway breaks none of them. Tests cover both.
+- Progress of the engine. The contracts of its loops say what a loop did once it returns, so a loop that stalls or is dropped halfway breaks none of them. The design lists [what ends each wait](design.md#waits), and tests cover it.
 - Panics in other crates. A contract says what a call does once it returns, and tests check that no task panics.
 - JSON. `serde_json` decides what an array, a name and a placeholder are.
 - Typed payloads, the builders, `listen` and the derive macros are tested only. They follow common patterns, and a mistake shows in the first test that uses them.

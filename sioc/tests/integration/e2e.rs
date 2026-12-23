@@ -10,6 +10,7 @@
 //!     --no-capture -E 'test(e2e::flood_and_count)'
 //! ```
 
+mod faults;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
 

@@ -61,6 +61,25 @@ Server
 - `ShutdownGuard` exists before the driver first runs, so the handles end even if the task is aborted or panics.
 - `CLOSE_TIMEOUT` bounds how long an engine may take to close. A WebSocket session sends its close frame and reads until the server's.
 
+## Waits
+
+No wait depends on the network alone. Where a limit is missing, the application or the end of the socket decides.
+
+| Who waits | For what | At the latest until |
+| --- | --- | --- |
+| `engine::open` | The handshake | `ClientBuilder::timeout` |
+| The driver after a lost connection | The next attempt | The delay of `Backoff` |
+| The reader | A packet, or the answer to its GET | The ping deadline |
+| The reader with a message | Room in the engine queue | The ping deadline |
+| The writer in a POST or a frame | The server to take it | The reader ends |
+| The last POST after Close, or before an upgrade takes over | Its answer | The ping deadline |
+| The probe of an upgrade | Its answer | Polling ends, which goes on meanwhile |
+| `Engine::close` | The server's answer to Close | `CLOSE_TIMEOUT` |
+| The driver with a held packet | The application to read or drop the receiver | No limit (A7) |
+| `emit` and `acknowledge` | A slot in the send buffer | The socket ends, or the connection that asked |
+| `AckHandle` | The ack | The connection that carried the request ends, or the socket |
+| `Client::join` | The last namespace and the closing engines | The application ends its sockets, then `CLOSE_TIMEOUT` |
+
 ## Public API
 
 - One operation has one method. Marker types on the event choose whether `emit` returns an ack handle and whether it takes a closure for attachments.
