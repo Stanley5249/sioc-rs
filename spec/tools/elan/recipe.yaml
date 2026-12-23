@@ -1,0 +1,39 @@
+# elan picks its role from the name it runs under, so `lake` is a copy of it.
+context:
+  version: "4.5.0"
+  release: https://github.com/leanprover/elan/releases/download/v${{ version }}
+
+package:
+  name: elan
+  version: ${{ version }}
+
+source:
+  - if: linux and x86_64
+    then:
+      url: ${{ release }}/elan-x86_64-unknown-linux-gnu.tar.gz
+      sha256: 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
+  - if: osx and arm64
+    then:
+      url: ${{ release }}/elan-aarch64-apple-darwin.tar.gz
+      sha256: 168e74a381e01c4d6d322f04dc72ab08fec416cbfb3aaa7805f209231f61acf6
+  - if: win and x86_64
+    then:
+      url: ${{ release }}/elan-x86_64-pc-windows-msvc.zip
+      sha256: 299606d5465efeb44be5601366c4867e668ca0bad96cf3d4e25654f8e271853c
+
+build:
+  dynamic_linking:
+    binary_relocation: false
+  script:
+    - if: win
+      then:
+        - mkdir %PREFIX%\Library\bin
+        - copy elan-init.exe %PREFIX%\Library\bin\elan.exe
+        - copy elan-init.exe %PREFIX%\Library\bin\lake.exe
+      else:
+        - install -Dm755 elan-init "$PREFIX/bin/elan"
+        - install -Dm755 elan-init "$PREFIX/bin/lake"
+
+about:
+  homepage: https://github.com/leanprover/elan
+  license: MIT OR Apache-2.0

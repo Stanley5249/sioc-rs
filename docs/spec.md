@@ -36,7 +36,7 @@ A7 bounds each wait and not their sum. A receiver that takes one packet now and 
 
 ## What each check covers
 
-`just prove` runs the first four. It needs [elan](https://lean-lang.org/install/), Java and `tla2tools.jar` from the [TLA+ releases](https://github.com/tlaplus/tlaplus/releases), at `target/tla2tools.jar` or where `TLA2TOOLS` points.
+`just prove` runs the first four. It needs [pixi](https://pixi.sh/latest/installation/), which installs Java, Lean and TLC into `spec/.pixi` at the versions in `spec/pixi.lock` and `spec/lean-toolchain`. They take about 4 GB.
 
 1. **Lean proves** the rules of one namespace in [`spec/Sioc`](../spec/Sioc/Name.lean), for queues of any length, any payload and runs of any length. The server may refuse, end or defer at any time, and the connection may fail at any time. `Many.each` extends the proof to any number of namespaces, because each step changes one of them or loses the session of all. `turn_comes` shows that fewer than `N` of `N` namespaces go first.
 2. **The checker exhausts** the real `Core` in [`checker.rs`](../sioc/src/manager/checker.rs), with one namespace and up to two slots per queue, and with two namespaces and one slot. Runs have any length, because states that differ only in how far they counted are the same. It also shows that every run without new input ends in a settled state. `Refine.lean` then confirms that every step the core took is a step that the Lean proof covers.

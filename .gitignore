@@ -5,8 +5,9 @@
 # Rust Artifacts
 target/
 
-# Lean
+# Lean and Pixi
 .lake/
+.pixi/
 
 # Python
 .venv/

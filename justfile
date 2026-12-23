@@ -18,10 +18,6 @@ rustfmt_toolchain := "nightly-2026-12-10"
 # Keep rust-version in Cargo.toml and CI in sync with this value.
 msrv := "1.89"
 
-# Lean needs elan, and TLC needs Java and this file from the TLA+ releases.
-tla2tools := env("TLA2TOOLS", justfile_directory() / "target/tla2tools.jar")
-steps := justfile_directory() / "target/proof"
-
 # Cargo fails on lint warnings, including clippy and rustdoc, as in CI.
 export CARGO_BUILD_WARNINGS := "deny"
 
@@ -78,7 +74,7 @@ test-e2e: (_nextest "--run-ignored all -E 'test(/^e2e::/) | binary(pipelined_ack
 # docs/spec.md lists what each part shows.
 [doc("Prove the specification with Lean and TLC, and check the manager against it.")]
 [group("tests")]
-prove: _prove-core _prove-lean _prove-tla
+prove: _prove-core (_pixi "refine") (_pixi "tlc")
 
 # Build the documentation.
 [group("docs")]
@@ -126,18 +122,13 @@ _clippy-sioc *args:
 _nextest *args:
     cargo nextest run --workspace --all-targets {{ args }}
 
-# The checker writes the steps of the core that _prove-lean reads.
-_prove-core $SIOC_STEPS=steps:
+# The checker writes the steps of the core that `refine` reads.
+_prove-core $SIOC_STEPS=(justfile_directory() / "target/proof"):
     cargo nextest run --release -p sioc --lib --run-ignored all --ignore-default-filter -E 'test(/^manager::(checker|wake)::/)'
 
-[working-directory("spec")]
-_prove-lean:
-    lake build
-    lake exe refine "{{ steps }}"
-
-[working-directory("spec")]
-_prove-tla:
-    java -XX:+UseParallelGC -cp "{{ tla2tools }}" tlc2.TLC -workers auto -lncheck final -metadir ../target/tlc Client.tla
+# spec/pixi.toml holds the tasks, and pixi installs their tools on first use.
+_pixi *args:
+    pixi run --manifest-path spec/pixi.toml {{ args }}
 
 _doctest *args:
     cargo test --quiet --workspace --doc {{ args }}
