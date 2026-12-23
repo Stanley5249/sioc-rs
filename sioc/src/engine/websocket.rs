@@ -201,8 +201,16 @@ async fn recv(source: &mut Source) -> Result<Read, SessionError> {
         let frame = frame?;
         proof! { read_more(*source, before, frame); }
         match frame {
-            Frame::Text(text) => return Ok(Read::Packet(Packet::decode(&io::text(text))?)),
-            Frame::Binary(bytes) => return Ok(Read::Packet(Packet::Binary(bytes))),
+            Frame::Text(text) => {
+                let packet = Packet::decode(&io::text(text))?;
+                io::trace("received packet", &packet);
+                return Ok(Read::Packet(packet));
+            }
+            Frame::Binary(bytes) => {
+                let packet = Packet::Binary(bytes);
+                io::trace("received packet", &packet);
+                return Ok(Read::Packet(packet));
+            }
             Frame::Close(_) => break,
             Frame::Pong(data) => {
                 if let Some(receipt) = io::pong(data) {

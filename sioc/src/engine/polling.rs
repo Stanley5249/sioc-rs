@@ -88,6 +88,7 @@ pub(super) async fn run(
     let Some((sink, source)) = upgrade(polls, probe, &pause).await? else {
         return Ok(());
     };
+    io::upgraded();
     // The WebSocket takes over with nothing left behind on either side.
     proof! {
         assert(all_read(gets, start.0, start.2, reader, start.3));

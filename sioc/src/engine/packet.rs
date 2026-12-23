@@ -14,6 +14,7 @@ use {
     vstd::utf8::encode_utf8,
 };
 
+use super::io;
 use crate::error::SessionError;
 use crate::text;
 
@@ -217,7 +218,7 @@ fn decode_payload(body: &ByteString) -> Result<VecDeque<Packet>, SessionError> {
             Some((part, more)) => (part, Some(more)),
             None => (text, None),
         };
-        packets.push_back(match text::pop(part) {
+        let packet = match text::pop(part) {
             Some(('b', base64)) => match text::from_base64(base64) {
                 Some(bytes) => Packet::Binary(bytes),
                 None => {
@@ -226,7 +227,9 @@ fn decode_payload(body: &ByteString) -> Result<VecDeque<Packet>, SessionError> {
                 }
             },
             _ => Packet::decode_part(body, part)?,
-        });
+        };
+        io::trace("received packet", &packet);
+        packets.push_back(packet);
         rest = more;
         proof! {
             assert(left[0] == part@);
@@ -297,6 +300,7 @@ pub(crate) fn encode_payload(queue: &mut VecDeque<Packet>, max_payload: u64) -> 
         if count > 0 && (text::size(&body) as u64) + (text::size(&next) as u64) > max_payload {
             break;
         }
+        io::trace("sent packet", packet);
         body.push_str(&next);
         queue.pop_front();
         count += 1;

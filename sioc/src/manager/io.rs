@@ -101,9 +101,43 @@ pub(crate) fn stopped(error: JoinError) -> SessionError {
     }
 }
 
+/// Log the wire type and length without exposing text from an unparsed packet.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+pub(crate) fn trace(event: &'static str, text: &str) {
+    tracing::trace!(kind = packet_type(text), bytes = text.len(), "{event}");
+}
+
+fn packet_type(text: &str) -> Option<u8> {
+    let byte = *text.as_bytes().first()?;
+    matches!(byte, b'0'..=b'6').then(|| byte - b'0')
+}
+
+/// The trace before it names the packet.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+pub(crate) fn ignored() {
+    tracing::debug!("ignored a packet out of place");
+}
+
 /// Unique in the process, so a reply cannot pass for one of another client.
 #[cfg_attr(verus_only, verus_verify(external_body))]
 pub(crate) fn new_connection() -> u64 {
     static CONNECTIONS: AtomicU64 = AtomicU64::new(1);
     CONNECTIONS.fetch_add(1, Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn logs_only_a_known_packet_type() {
+        for (text, kind) in [
+            (r#"2["private"]"#, Some(2)),
+            ("0/admin?token=private", Some(0)),
+            ("2private", Some(2)),
+            ("private", None),
+            ("7", None),
+            ("", None),
+        ] {
+            assert_eq!(super::packet_type(text), kind);
+        }
+    }
 }
