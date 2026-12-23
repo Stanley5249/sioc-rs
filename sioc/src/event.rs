@@ -9,10 +9,10 @@
 use bytes::Bytes;
 
 use crate::binary::{self, AttachmentsBuilder};
-use crate::client;
 use crate::error::{EventError, SocketError};
 use crate::marker::{AckMarker, BinaryMarker, EventType, HasBinary, NoBinary};
 use crate::packet::{ClientPacket, DynAckId, DynEvent};
+use crate::parser;
 use crate::payload::{DeserializePayload, SerializePayload, event_from_json, event_to_json};
 
 /// Builds the packet of an emit from an event, or from a closure that builds
@@ -86,7 +86,7 @@ fn packet<E: EventType + SerializePayload>(
 ) -> Result<(ClientPacket, <E::Ack as AckMarker>::Handle), SocketError> {
     const {
         assert!(
-            !client::is_reserved(E::NAME),
+            !parser::is_reserved(E::NAME),
             "Socket.IO reserves this event name"
         )
     };

@@ -13,14 +13,14 @@ use tokio_tungstenite::tungstenite;
 use url::Url;
 
 use crate::ack::{AckSender, Acknowledge};
-use crate::binary::MAX_ATTACHMENTS;
-use crate::engine::{ClientMessage, Connector};
+use crate::engine::Connector;
 pub use crate::engine::{Transport, WebSocketStream};
 use crate::error::{CloseReason, SessionError, SocketError, TerminalError, TryRecvError};
 use crate::event::Emit;
 use crate::manager::{Backoff, Core, Handle, Message, Shared};
 use crate::marker::{AckId, AckMarker, AckType, BinaryMarker};
 use crate::packet::{ClientPacket, DynAckId, DynEvent, ServerPacket};
+use crate::parser::Payload;
 use crate::{engine, parser};
 
 /// Queue capacities in items. A single `usize` sets all three. These limits
@@ -383,7 +383,7 @@ impl SocketBuilder<'_> {
     /// namespace is already open, or the client's task has ended.
     pub fn connect(self) -> Result<(SocketSender, SocketReceiver), SocketError> {
         let ns = self.ns;
-        if !ns.starts_with('/') || ns.contains([',', '\x1e']) {
+        if !parser::is_namespace(&ns) {
             return Err(SocketError::InvalidNamespace);
         }
         let ChannelConfig {
@@ -445,19 +445,12 @@ impl Inner {
 
     fn message(
         &self,
-        kind: char,
         id: Option<u64>,
-        payload: &str,
-        attachments: Vec<Bytes>,
+        payload: Payload<'_>,
         slot: OwnedSemaphorePermit,
     ) -> Message {
-        let packet = ClientMessage {
-            text: parser::encode(kind, &self.ns, attachments.len(), id, payload),
-            attachments,
-            receipt: None,
-        };
         Message {
-            packet,
+            packet: payload.into_message(&self.ns, id),
             _slot: slot,
         }
     }
@@ -468,10 +461,10 @@ impl Inner {
         attachments: Vec<Bytes>,
         ack_tx: Option<AckSender>,
     ) -> Result<(), SocketError> {
-        check(payload, &attachments, true)?;
+        let payload = Payload::new(payload, attachments, true)?;
         let slot = Arc::clone(&self.capacity).acquire_owned().await;
         let slot = slot.map_err(|_| SocketError::Closed)?;
-        let encode = |id| self.message(parser::EVENT, id, payload, attachments, slot);
+        let encode = |id| self.message(id, payload, slot);
         let waiter = ack_tx.map(Into::into);
         self.shared
             .with(|core| core.emit(&self.ns, self.id, waiter, encode))
@@ -483,7 +476,7 @@ impl Inner {
         attachments: Vec<Bytes>,
         DynAckId { id, connection }: DynAckId,
     ) -> Result<(), SocketError> {
-        check(payload, &attachments, false)?;
+        let payload = Payload::new(payload, attachments, false)?;
         // The buffer may stay full across a reconnection, which leaves the
         // reply without a recipient.
         let mut current = self.connection.clone();
@@ -494,19 +487,10 @@ impl Inner {
             slot = Arc::clone(&self.capacity).acquire_owned() => slot,
         };
         let slot = slot.map_err(|_| SocketError::Closed)?;
-        let message = self.message(parser::ACK, Some(id), payload, attachments, slot);
+        let message = self.message(Some(id), payload, slot);
         self.shared
             .with(|core| core.reply(&self.ns, self.id, connection, message))
     }
-}
-
-/// Checks what the server would answer by closing the whole connection.
-fn check(payload: &str, attachments: &[Bytes], event: bool) -> Result<(), SocketError> {
-    let count = attachments.len();
-    if count > MAX_ATTACHMENTS {
-        return Err(SocketError::AttachmentCount { count });
-    }
-    parser::check_payload(payload, count, event).map_err(|_| SocketError::InvalidPayload)
 }
 
 impl Drop for Inner {
@@ -586,7 +570,8 @@ impl SocketSender {
     /// # Errors
     ///
     /// Returns [`SocketError::InvalidPayload`] if the protocol does not allow
-    /// the payload, or any error of the typed methods.
+    /// the payload or reserves the event name, or any error of the typed
+    /// methods.
     pub async fn send(&self, packet: ClientPacket) -> Result<(), SocketError> {
         match packet {
             ClientPacket::Event {
@@ -614,18 +599,6 @@ impl SocketSender {
     pub async fn closed(&self) -> CloseReason {
         self.inner.reason.wait().await.clone()
     }
-}
-
-pub(crate) const fn is_reserved(name: &str) -> bool {
-    matches!(
-        name.as_bytes(),
-        b"connect"
-            | b"connect_error"
-            | b"disconnect"
-            | b"disconnecting"
-            | b"newListener"
-            | b"removeListener"
-    )
 }
 
 /// Receives from one namespace. When it is full, every namespace of the client
