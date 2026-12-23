@@ -42,13 +42,25 @@ proof fn holds(labels: Seq<Label>)
     }
 }
 
-proof fn inv(s: State)
+pub proof fn inv(s: State)
     requires
         reachable(s),
     ensures
         s.inv(),
 {
     holds(choose|labels| run(labels) == Some(s));
+}
+
+pub proof fn reaches(s: State, label: Label)
+    requires
+        reachable(s),
+        s.enabled(label),
+    ensures
+        reachable(s.next(label)),
+{
+    let labels = choose|labels| run(labels) == Some(s);
+    assert(labels.push(label).drop_last() =~= labels);
+    assert(run(labels.push(label)) == Some(s.next(label)));
 }
 
 /// P1, P2, C1, C2 and C3: what the server may rely on. It either ended the name
@@ -208,28 +220,6 @@ pub proof fn settled(s: State)
     assert(!progress(s, Label::Forget));
     if s.client.wire is Disconnecting {
         assert(!progress(s, Label::Receipt(s.client.wire->Disconnecting_0)));
-    }
-}
-
-/// Every name of a client goes through a run of its own, because a step of the
-/// client changes each name as one of its own steps would, or not at all.
-pub open spec fn together(old: spec_fn(Seq<char>) -> State, new: spec_fn(Seq<char>) -> State) -> bool {
-    forall|ns| #[trigger] new(ns) == old(ns)
-        || exists|label| #[trigger] old(ns).enabled(label) && new(ns) == old(ns).next(label)
-}
-
-pub proof fn each_name(old: spec_fn(Seq<char>) -> State, new: spec_fn(Seq<char>) -> State, ns: Seq<char>)
-    requires
-        reachable(old(ns)),
-        together(old, new),
-    ensures
-        reachable(new(ns)),
-{
-    if new(ns) != old(ns) {
-        let label = choose|label| #[trigger] old(ns).enabled(label) && new(ns) == old(ns).next(label);
-        let labels = choose|labels| run(labels) == Some(old(ns));
-        assert(labels.push(label).drop_last() =~= labels);
-        assert(run(labels.push(label)) == Some(new(ns)));
     }
 }
 
