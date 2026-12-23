@@ -21,18 +21,18 @@ Not implemented: `volatile`, `compress`, the `retries` and `ackTimeout` options,
 | Behavior | socket.io-client | sioc | Reason |
 | --- | --- | --- | --- |
 | When the engine opens | When the manager is created | With the first namespace, and it closes after the last | No connection for a client without namespaces |
-| A full receiver | Runs handlers as packets arrive | Holds one packet and reads nothing more until the application reads | Bounded memory without losing events |
+| A full receiver | Runs handlers as packets arrive | Holds one packet and reads nothing more until the application reads. After half of `pingTimeout` without room, that namespace ends with `CloseReason::Lagged` | Bounded memory without losing events or the connection |
 | Events emitted before the server confirms | Queued in `sendBuffer` without a limit | Wait in a buffer bounded by the sender capacity | Bounded memory |
 | `sendBuffer` across `disconnect()` | Replayed by the next `connect()` of the same `Socket` | Discarded, because each `connect` returns new handles | Handles stay one-shot |
-| Lifecycle signal | `Socket.active` and `Socket.disconnected` | `SocketSender::closed()` resolves when the socket is no longer active, and a reconnection arrives as another `ServerPacket::Connect` | The receive loop sees reconnections in order with events |
+| Lifecycle signal | `Socket.active` and `Socket.disconnected` | `SocketSender::closed()` resolves to a `CloseReason` when the socket is no longer active, and a reconnection arrives as another `ServerPacket::Connect` | The receive loop sees reconnections in order with events |
 | Receiver end | No counterpart | `recv()` returns `None` after the namespace ends | A Rust channel ends when its senders are gone |
-| Connection errors | `"connect_error"` and `"reconnect_error"` events | Each attempt is logged. After EOF, `terminal_error()` reports the final failure | One sanitized cause per receiver preserves packet order without an error queue |
+| Connection errors | `"connect_error"` and `"reconnect_error"` events | Each attempt is logged. `CloseReason` tells whether the server refused the namespace or the connection failed for good | One reason per socket, without an error queue |
 | Namespace names | Passes the name to the encoder | Requires a leading slash and rejects commas and U+001E | A comma ends the namespace and U+001E separates polling packets |
 | Auth | Sends any value. A non-object can close the connection | Must serialize to a JSON object, or `connect` fails | Fails early instead of losing the connection |
 | An event before the server's CONNECT | Held in `receiveBuffer` | Ignored | Servers send nothing before CONNECT |
+| An ack that cannot come | Fails only with a timeout, or when the connection drops | Also tells an event that never left, as `AckError::NotSent`, from one that did, as `Lost` | Only the first is safe to send again |
 | Ack timeout | Removes the buffered event | Stops waiting for the reply. The event may still be delivered | The sender already accepted the event, so retrying can duplicate it |
 | Binary placeholders | Builds placeholders from the actual binary values | Checks indices before sending or collecting attachments | Rust callers can construct raw packets or reuse a placeholder |
-| Event and ack JSON | Checks array shape during framing | Defers plain payload validation to typed conversion | Raw consumers can inspect the payload without parsing it twice |
 | Reserved event names | `emit` throws | A typed `emit` does not compile. Raw packets are not checked | The name is a constant, and the server closes the connection on one |
 | DISCONNECT before confirmation | Ends the socket | Ignored until CONNECT | A late DISCONNECT may belong to the previous socket. Servers refuse CONNECT with CONNECT_ERROR |
 | Local disconnect during CONNECT | Leaves without waiting | A replacement waits for the outstanding response or session loss. Late success triggers DISCONNECT | A confirmation carries no request id |

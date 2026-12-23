@@ -1,299 +1,371 @@
-//! Namespace handles and the driver share this state under one lock.
-//! Each socket buffers events until CONNECT, like socket.io-client's
-//! `sendBuffer`. The driver submits confirmed sockets' packets in queue order.
-//! Submission transfers ownership to the engine. Only then can a request
-//! receive an ack, and it can never return to the send buffer.
+//! Every decision of the manager, as state without I/O. `docs/spec.md` lists
+//! the rules, and `checker.rs` runs this code through every state it can
+//! reach in a small configuration.
+//!
+//! Each [`Name`] decides from its own fields alone, so namespaces only meet
+//! in the order of submission, the held packet and the engine they share.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::Arc;
+use std::collections::{BTreeMap, VecDeque};
+use std::ops::Bound::{Excluded, Included, Unbounded};
 
-use bytes::Bytes;
 use bytestring::ByteString;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
-use tokio_util::sync::CancellationToken;
 
-use crate::engine::{ClientMessage, ServerMessage};
-use crate::error::{SessionError, SocketError, TerminalError};
-use crate::packet::{ClientPacket, DynAck, DynAckId, ServerPacket};
-use crate::parser::{self, Decoded, Decoder};
+use crate::error::{CloseReason, SocketError, TerminalError};
+use crate::packet::{DynAck, ServerPacket};
+use crate::parser::Decoded;
 
-/// What a namespace's handles share with the manager.
-#[derive(Debug)]
-pub(crate) struct Handles {
-    /// The encoded CONNECT payload, empty for none.
-    pub auth: ByteString,
-    /// Slots for accepted packets that have not reached the engine.
-    pub capacity: Arc<Semaphore>,
-    pub closed: CancellationToken,
-    pub packet_tx: mpsc::Sender<ServerPacket>,
-    /// The final server packet or connection failure bypasses the data queue.
-    pub end_tx: oneshot::Sender<Result<ServerPacket, TerminalError>>,
+/// The manager's end of a `SocketSender` and `SocketReceiver` pair. The core
+/// never looks inside, so tests can use plain values.
+pub(crate) trait Handle {
+    /// Returns the packet if the receiver is full.
+    fn offer(&mut self, packet: ServerPacket) -> Result<(), ServerPacket>;
+    /// Tells waiting replies which connection they can still reach.
+    fn connection(&mut self, connection: Option<u64>);
+    fn end(self, reason: CloseReason);
 }
 
-impl Handles {
-    fn end(self, result: Option<Result<ServerPacket, TerminalError>>) {
-        self.capacity.close();
-        self.closed.cancel();
-        if let Some(result) = result {
-            let _ = self.end_tx.send(result);
+/// Resolves one request.
+pub(crate) trait Waiter {
+    /// From now on the server may see the request, whatever happens next.
+    fn submitted(&mut self);
+    fn resolve(self, ack: DynAck);
+    /// Whether nobody waits for the ack anymore.
+    fn abandoned(&self) -> bool;
+}
+
+/// `M` is an encoded packet that keeps its send slot until it is dropped.
+#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq, Hash))]
+pub(crate) struct Core<H, M, W> {
+    pub(super) names: BTreeMap<ByteString, Name<H, M, W>>,
+    /// The last name that submitted, so that the next one gets a turn.
+    pub(super) turn: ByteString,
+    /// A packet for a full receiver, which holds back every later one.
+    pub(super) held: Option<(ByteString, ServerPacket)>,
+    /// Numbers sockets, requests and receipts, and never repeats.
+    pub(super) next_id: u64,
+    pub(super) engine: Engine,
+    /// A `Client` can still connect to another namespace.
+    pub(super) client: bool,
+    /// The driver ended, so nothing opens anymore.
+    pub(super) shut_down: bool,
+}
+
+/// What one namespace has with the application and with the server.
+#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq, Hash))]
+pub(super) struct Name<H, M, W> {
+    pub(super) socket: Option<Socket<H, M, W>>,
+    pub(super) wire: Wire<M, W>,
+}
+
+#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq, Hash))]
+pub(super) struct Socket<H, M, W> {
+    pub(super) id: u64,
+    pub(super) handle: H,
+    /// Accepted packets that the engine does not have yet.
+    pub(super) unsent: VecDeque<(M, Kind<W>)>,
+}
+
+#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq, Hash))]
+pub(super) enum Kind<W> {
+    Event,
+    Request(u64, W),
+    /// Belongs to the current connection, unlike events.
+    Reply,
+}
+
+/// What the server was told about the name in this session. `Connecting` and
+/// `Connected` belong to the socket. The later states belong to a socket that
+/// left, and its successor waits until they return to `Idle`.
+#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq, Hash))]
+pub(super) enum Wire<M, W> {
+    Idle,
+    /// CONNECT is out and the server has not answered.
+    Connecting,
+    Connected {
+        connection: u64,
+        acks: BTreeMap<u64, W>,
+        /// How many waiters make the next look for abandoned ones due.
+        crowd: usize,
+    },
+    /// The socket left while `Connecting`. A confirmation needs DISCONNECT.
+    Abandoned,
+    /// The rest of what the socket sent, and then DISCONNECT.
+    Flushing(VecDeque<M>),
+    /// DISCONNECT is out and the engine will report this receipt.
+    Disconnecting(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Engine {
+    Idle,
+    /// An attempt is running, or the delay before it.
+    Opening,
+    Open,
+}
+
+/// What the driver does before it waits again.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Opens an engine with a fresh retry budget.
+    Open,
+    /// Drops the attempt or the delay.
+    Cancel,
+    Close,
+    /// Ends after the engines that are still closing.
+    Finish,
+    Wait,
+}
+
+pub(crate) enum Write<'a, H, M> {
+    Connect(ByteString, &'a H),
+    Message(M),
+    Disconnect(ByteString, u64),
+}
+
+impl<H: Handle, M, W: Waiter> Name<H, M, W> {
+    pub(super) fn ready(&self) -> bool {
+        match &self.wire {
+            Wire::Idle => self.socket.is_some(),
+            Wire::Connected { .. } => self.socket.iter().any(|socket| !socket.unsent.is_empty()),
+            Wire::Flushing(_) => true,
+            _ => false,
+        }
+    }
+
+    fn is_over(&self) -> bool {
+        self.socket.is_none() && matches!(self.wire, Wire::Idle)
+    }
+
+    fn needs_engine(&self) -> bool {
+        self.socket.is_some() || matches!(self.wire, Wire::Flushing(_))
+    }
+
+    /// The application or a full receiver ends the socket. What it sent on a
+    /// confirmed connection still goes out.
+    fn leave(&mut self, reason: CloseReason) {
+        let Some(socket) = self.socket.take() else {
+            return;
+        };
+        self.wire = match std::mem::replace(&mut self.wire, Wire::Idle) {
+            Wire::Connecting => Wire::Abandoned,
+            Wire::Connected { .. } => {
+                let flush = |(message, kind): (M, Kind<W>)| {
+                    if let Kind::Request(_, mut waiter) = kind {
+                        waiter.submitted();
+                    }
+                    message
+                };
+                Wire::Flushing(socket.unsent.into_iter().map(flush).collect())
+            }
+            wire => wire,
+        };
+        socket.handle.end(reason);
+    }
+
+    /// The server ended the connection, after which it accepts only CONNECT.
+    fn end(&mut self, reason: CloseReason) {
+        self.wire = Wire::Idle;
+        if let Some(socket) = self.socket.take() {
+            socket.handle.end(reason);
+        }
+    }
+
+    /// The session ended. Events that never left go out on the next one.
+    fn lose(&mut self) {
+        self.wire = Wire::Idle;
+        if let Some(socket) = &mut self.socket {
+            socket
+                .unsent
+                .retain(|(_, kind)| !matches!(kind, Kind::Reply));
+            socket.handle.connection(None);
+        }
+    }
+
+    fn write(&mut self, ns: ByteString, next_id: &mut u64) -> Option<Write<'_, H, M>> {
+        match (&mut self.wire, &mut self.socket) {
+            (wire @ Wire::Idle, Some(socket)) => {
+                *wire = Wire::Connecting;
+                Some(Write::Connect(ns, &socket.handle))
+            }
+            (Wire::Connected { acks, crowd, .. }, Some(socket)) => {
+                let (message, kind) = socket.unsent.pop_front()?;
+                if let Kind::Request(id, mut waiter) = kind
+                    && !waiter.abandoned()
+                {
+                    waiter.submitted();
+                    // Scanning on every request makes a burst quadratic.
+                    if acks.len() >= *crowd {
+                        acks.retain(|_, waiter| !waiter.abandoned());
+                        *crowd = CROWD.max(2 * acks.len());
+                    }
+                    acks.insert(id, waiter);
+                }
+                Some(Write::Message(message))
+            }
+            (Wire::Flushing(messages), _) => {
+                if let Some(message) = messages.pop_front() {
+                    return Some(Write::Message(message));
+                }
+                let receipt = fresh(next_id);
+                self.wire = Wire::Disconnecting(receipt);
+                Some(Write::Disconnect(ns, receipt))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns a packet for the receiver. Anything out of place is ignored,
+    /// because it can cross what this client sent.
+    fn receive(
+        &mut self,
+        packet: Decoded,
+        connection: impl FnOnce() -> u64,
+    ) -> Option<ServerPacket> {
+        match (packet, &mut self.wire) {
+            (Decoded::Connect(connect), wire @ Wire::Connecting) => {
+                let connection = connection();
+                if let Some(socket) = &mut self.socket {
+                    socket.handle.connection(Some(connection));
+                }
+                *wire = Wire::Connected {
+                    connection,
+                    acks: BTreeMap::new(),
+                    crowd: CROWD,
+                };
+                Some(ServerPacket::Connect(connect))
+            }
+            (Decoded::Connect(_), wire @ Wire::Abandoned) => {
+                *wire = Wire::Flushing(VecDeque::new());
+                None
+            }
+            (Decoded::ConnectError(error), Wire::Connecting | Wire::Connected { .. }) => {
+                self.end(CloseReason::Refused(error));
+                None
+            }
+            (Decoded::ConnectError(_), wire @ Wire::Abandoned)
+            | (Decoded::Disconnect, wire @ Wire::Flushing(_)) => {
+                *wire = Wire::Idle;
+                None
+            }
+            // Before confirmation, DISCONNECT belongs to an earlier socket.
+            (Decoded::Disconnect, Wire::Connected { .. }) => {
+                self.end(CloseReason::Server);
+                None
+            }
+            (Decoded::Event(mut event), Wire::Connected { connection, .. }) => {
+                if let Some(id) = &mut event.id {
+                    id.connection = *connection;
+                }
+                Some(ServerPacket::Event(event))
+            }
+            (Decoded::Ack(id, ack), Wire::Connected { acks, .. }) => {
+                if let Some(waiter) = acks.remove(&id) {
+                    waiter.resolve(ack);
+                }
+                None
+            }
+            _ => {
+                tracing::debug!("ignored a packet out of place");
+                None
+            }
         }
     }
 }
 
-#[derive(Debug)]
-struct Socket {
-    handles: Handles,
-    state: State,
+/// The fewest waiters worth a look for abandoned ones.
+const CROWD: usize = 32;
+
+fn fresh(next_id: &mut u64) -> u64 {
+    *next_id += 1;
+    *next_id
 }
 
-#[derive(Debug)]
-struct Connection {
-    token: Arc<CancellationToken>,
-    acks: HashMap<u64, oneshot::Sender<DynAck>>,
-}
-
-impl Drop for Connection {
-    fn drop(&mut self) {
-        self.token.cancel();
-    }
-}
-
-impl Socket {
-    fn owns(&self, id: &DynAckId) -> bool {
-        matches!((&self.state, &id.connection),
-            (State::Connected(connection), Some(source)) if Arc::ptr_eq(source, &connection.token))
-    }
-}
-
-#[derive(Debug)]
-enum State {
-    /// `sent` records whether the engine has accepted CONNECT.
-    Connecting {
-        buffer: VecDeque<Queued>,
-        sent: bool,
-    },
-    Connected(Connection),
-}
-
-#[derive(Debug)]
-enum Closing {
-    AwaitingConnect,
-    Flushing,
-    /// The engine has DISCONNECT and will report this receipt.
-    Leaving(u64),
-}
-
-#[derive(Debug)]
-struct Queued {
-    message: ClientMessage,
-    delivery: Delivery,
-    permit: OwnedSemaphorePermit,
-}
-
-#[derive(Debug)]
-enum Delivery {
-    Event,
-    Request(u64, oneshot::Sender<DynAck>),
-    /// A reply or a packet flushing after a local disconnect.
-    ThisSession,
-}
-
-#[derive(Debug)]
-enum Write {
-    Connect(ByteString),
-    Disconnect(ByteString),
-    Packet(ByteString, Queued),
-}
-
-/// A packet for a full receiver, which holds back every later message until
-/// the receiver takes it or its namespace ends.
-#[derive(Debug)]
-pub(crate) struct Blocked {
-    pub tx: mpsc::Sender<ServerPacket>,
-    pub closed: CancellationToken,
-    pub packet: ServerPacket,
-}
-
-/// A name in `sockets` has live handles. A name in `closing` has a predecessor
-/// that still owns the wire. Both entries can coexist while a replacement
-/// buffers events. Neither exists once the namespace is free.
-///
-/// Ownership passes when the server has processed DISCONNECT or ends the
-/// namespace itself. Only that owner can have packets in the engine queue.
-/// The sender semaphore identifies the handles across reconnects. The
-/// connection token identifies one session for replies.
-#[derive(Debug)]
-pub(crate) struct Core {
-    sockets: BTreeMap<ByteString, Socket>,
-    closing: BTreeMap<ByteString, Closing>,
-    next_ack_id: u64,
-    last_receipt: u64,
-    queue: VecDeque<Write>,
-    /// Belongs to one session, so it is present while an engine is open.
-    decoder: Option<Decoder>,
-    /// A live `Client` can still connect to another namespace.
-    client: bool,
-    /// Set when the driver ends, after which nothing opens.
-    shut_down: bool,
-}
-
-impl Core {
+impl<H: Handle, M, W: Waiter> Core<H, M, W> {
     pub fn new() -> Self {
         Self {
-            sockets: BTreeMap::new(),
-            closing: BTreeMap::new(),
-            next_ack_id: 0,
-            last_receipt: 0,
-            queue: VecDeque::new(),
-            decoder: None,
+            names: BTreeMap::new(),
+            turn: ByteString::new(),
+            held: None,
+            next_id: 0,
+            engine: Engine::Idle,
             client: true,
             shut_down: false,
         }
     }
 
-    pub fn connect(&mut self, ns: ByteString, handles: Handles) -> Result<(), SocketError> {
+    /// Changes one name, forgets it once nothing is left of it, and drops a
+    /// packet held for a socket that ended.
+    fn update<T>(&mut self, ns: &str, change: impl FnOnce(&mut Name<H, M, W>) -> T) -> Option<T> {
+        let name = self.names.get_mut(ns)?;
+        let result = change(name);
+        if name.socket.is_none() {
+            self.held.take_if(|(held, _)| held == ns);
+        }
+        if name.is_over() {
+            self.names.remove(ns);
+        }
+        Some(result)
+    }
+
+    fn socket(&mut self, ns: &str, id: u64) -> Option<&mut Name<H, M, W>> {
+        let owned = |name: &&mut Name<H, M, W>| name.socket.iter().any(|socket| socket.id == id);
+        self.names.get_mut(ns).filter(owned)
+    }
+
+    /// Returns the id of the new socket.
+    pub fn connect(&mut self, ns: ByteString, handle: H) -> Result<u64, SocketError> {
         if self.shut_down {
             return Err(SocketError::Closed);
         }
-        if self.sockets.contains_key(&ns) {
+        let name = self.names.entry(ns.clone()).or_insert(Name {
+            socket: None,
+            wire: Wire::Idle,
+        });
+        if name.socket.is_some() {
             return Err(SocketError::NamespaceConflict { ns });
         }
-        if self.decoder.is_some() && !self.closing.contains_key(&ns) {
-            self.queue.push_back(Write::Connect(ns.clone()));
-        }
-        let socket = Socket {
-            handles,
-            state: State::Connecting {
-                buffer: VecDeque::new(),
-                sent: false,
-            },
-        };
-        self.sockets.insert(ns, socket);
-        Ok(())
-    }
-
-    /// Accepts a packet. Ack ids are assigned now, like `Socket.emit` does.
-    pub fn send(
-        &mut self,
-        ns: &ByteString,
-        packet: ClientPacket,
-        permit: OwnedSemaphorePermit,
-    ) -> Result<(), SocketError> {
-        let socket = self
-            .sockets
-            .get_mut(ns)
-            .filter(|socket| Arc::ptr_eq(&socket.handles.capacity, permit.semaphore()))
-            .ok_or(SocketError::Closed)?;
-        let encode = |kind, id, payload: &str, attachments: Option<Vec<Bytes>>| {
-            let attachments = attachments.unwrap_or_default();
-            ClientMessage {
-                text: parser::encode(kind, ns, attachments.len(), id, payload),
-                attachments,
-                receipt: None,
-            }
-        };
-        let (message, delivery) = match packet {
-            ClientPacket::Event {
-                payload,
-                ack_tx,
-                attachments,
-            } => {
-                let (id, delivery) = match ack_tx {
-                    Some(tx) => {
-                        let id = self.next_ack_id;
-                        self.next_ack_id += 1;
-                        (Some(id), Delivery::Request(id, tx))
-                    }
-                    None => (None, Delivery::Event),
-                };
-                (encode(parser::EVENT, id, &payload, attachments), delivery)
-            }
-            ClientPacket::Ack {
-                payload,
-                id,
-                attachments,
-            } => {
-                if !socket.owns(&id) {
-                    return Err(SocketError::Closed);
-                }
-                let message = encode(parser::ACK, Some(id.id), &payload, attachments);
-                (message, Delivery::ThisSession)
-            }
-        };
-        let queued = Queued {
-            message,
-            delivery,
-            permit,
-        };
-        match &mut socket.state {
-            State::Connecting { buffer, .. } => buffer.push_back(queued),
-            State::Connected(_) => self.queue.push_back(Write::Packet(ns.clone(), queued)),
-        }
-        Ok(())
-    }
-
-    /// Closes `ns` for its handles, like `Socket.disconnect`. A confirmed
-    /// namespace sends DISCONNECT after the packets accepted before it. An
-    /// unconfirmed one drops its buffer. If CONNECT already left, only a
-    /// late success permits DISCONNECT on the shared engine.
-    pub fn disconnect(&mut self, ns: &str, capacity: &Arc<Semaphore>) {
-        if self
-            .sockets
-            .get(ns)
-            .is_none_or(|socket| !Arc::ptr_eq(&socket.handles.capacity, capacity))
-        {
-            return;
-        }
-        let (ns, socket) = self.sockets.remove_entry(ns).expect("found above");
-        match socket.state {
-            State::Connected(_) => {
-                for write in &mut self.queue {
-                    if let Write::Packet(_, queued) = write
-                        && Arc::ptr_eq(queued.permit.semaphore(), capacity)
-                    {
-                        queued.delivery = Delivery::ThisSession;
-                    }
-                }
-                self.flush(ns);
-            }
-            State::Connecting { sent: true, .. } => {
-                self.closing.insert(ns, Closing::AwaitingConnect);
-            }
-            State::Connecting { sent: false, .. } => self
-                .queue
-                .retain(|write| !matches!(write, Write::Connect(name) if *name == ns)),
-        }
-        socket.handles.end(None);
-    }
-
-    fn discard_writes(&mut self, ns: &str) {
-        self.queue.retain(|write| match write {
-            Write::Connect(name) | Write::Disconnect(name) | Write::Packet(name, _) => name != ns,
+        let id = fresh(&mut self.next_id);
+        name.socket = Some(Socket {
+            id,
+            handle,
+            unsent: VecDeque::new(),
         });
+        Ok(id)
     }
 
-    fn flush(&mut self, ns: ByteString) {
-        self.closing.insert(ns.clone(), Closing::Flushing);
-        self.queue.push_back(Write::Disconnect(ns));
+    /// Accepts an event. `encode` gets the ack id of a request, assigned now
+    /// like `Socket.emit` does.
+    pub fn emit(
+        &mut self,
+        ns: &str,
+        socket: u64,
+        waiter: Option<W>,
+        encode: impl FnOnce(Option<u64>) -> M,
+    ) -> Result<(), SocketError> {
+        let request = waiter.map(|waiter| (fresh(&mut self.next_id), waiter));
+        let name = self.socket(ns, socket).ok_or(SocketError::Closed)?;
+        let message = encode(request.as_ref().map(|(id, _)| *id));
+        let kind = request.map_or(Kind::Event, |(id, waiter)| Kind::Request(id, waiter));
+        let socket = name.socket.as_mut().ok_or(SocketError::Closed)?;
+        socket.unsent.push_back((message, kind));
+        Ok(())
     }
 
-    fn release(&mut self, ns: ByteString) {
-        self.closing.remove(&ns);
-        if self.sockets.contains_key(&ns) {
-            self.queue.push_back(Write::Connect(ns));
+    /// Accepts a reply to an event of the current connection.
+    pub fn reply(&mut self, ns: &str, socket: u64, to: u64, message: M) -> Result<(), SocketError> {
+        match self.socket(ns, socket) {
+            Some(Name {
+                wire: Wire::Connected { connection, .. },
+                socket: Some(socket),
+            }) if *connection == to => socket.unsent.push_back((message, Kind::Reply)),
+            _ => return Err(SocketError::Closed),
         }
+        Ok(())
     }
 
-    /// Frees the names whose DISCONNECT the server has processed.
-    pub fn processed(&mut self, receipt: u64) {
-        let left: Vec<_> = self
-            .closing
-            .iter()
-            .filter(|(_, closing)| matches!(closing, Closing::Leaving(id) if *id <= receipt))
-            .map(|(ns, _)| ns.clone())
-            .collect();
-        for ns in left {
-            self.release(ns);
+    pub fn disconnect(&mut self, ns: &str, socket: u64) {
+        if self.socket(ns, socket).is_some() {
+            self.update(ns, |name| name.leave(CloseReason::Local));
         }
     }
 
@@ -301,198 +373,129 @@ impl Core {
         self.client = false;
     }
 
-    /// Keep the engine until the last namespace finishes flushing.
-    pub fn wants_engine(&self) -> bool {
-        !self.sockets.is_empty() || !self.queue.is_empty()
+    /// Ends every namespace at once.
+    fn end_all(&mut self, reason: &CloseReason) {
+        self.engine = Engine::Idle;
+        self.held = None;
+        for mut name in std::mem::take(&mut self.names).into_values() {
+            name.end(reason.clone());
+        }
     }
 
-    /// Whether nothing can need an engine again.
-    pub fn finished(&self) -> bool {
-        !self.client && self.sockets.is_empty()
+    /// The driver stops, so no handle may wait for it.
+    pub fn shut_down(&mut self) {
+        self.shut_down = true;
+        self.end_all(&CloseReason::Local);
+    }
+
+    /// Decides whether an engine is due. The driver asks before each wait.
+    pub fn step(&mut self) -> Step {
+        let wanted = self.names.values().any(Name::needs_engine);
+        match (self.engine, wanted) {
+            (Engine::Idle, true) => {
+                self.engine = Engine::Opening;
+                Step::Open
+            }
+            (Engine::Opening, false) => {
+                self.engine = Engine::Idle;
+                Step::Cancel
+            }
+            (Engine::Open, false) => {
+                self.lost();
+                self.engine = Engine::Idle;
+                Step::Close
+            }
+            (Engine::Idle, false) if !self.client => Step::Finish,
+            _ => Step::Wait,
+        }
+    }
+
+    pub fn opened(&mut self) {
+        self.engine = Engine::Open;
+    }
+
+    /// The session or the attempt failed. Without another attempt, every
+    /// namespace ends.
+    pub fn failed(&mut self, error: TerminalError, retry: bool) {
+        if retry {
+            self.lost();
+            self.engine = Engine::Opening;
+        } else {
+            self.end_all(&CloseReason::Connection(error));
+        }
+    }
+
+    fn lost(&mut self) {
+        debug_assert!(self.held.is_none(), "a held packet delays the end");
+        self.names.retain(|_, name| {
+            name.lose();
+            !name.is_over()
+        });
     }
 
     pub fn has_message(&self) -> bool {
-        !self.queue.is_empty()
+        self.engine == Engine::Open && self.names.values().any(Name::ready)
     }
 
-    /// Sends CONNECT for every namespace on a new engine.
-    pub fn opened(&mut self) {
-        self.decoder = Some(Decoder::default());
-        let connects = self.sockets.keys().cloned().map(Write::Connect);
-        self.queue.extend(connects);
+    /// Takes the next message from the names in turn.
+    pub fn next_message(&mut self) -> Option<Write<'_, H, M>> {
+        let turn = &*self.turn;
+        let ns = self
+            .names
+            .range::<str, _>((Excluded(turn), Unbounded))
+            .chain(self.names.range::<str, _>((Unbounded, Included(turn))))
+            .find_map(|(ns, name)| name.ready().then(|| ns.clone()))?;
+        self.turn = ns.clone();
+        let name = self.names.get_mut(&ns)?;
+        name.write(ns, &mut self.next_id)
     }
 
-    /// Returns the next message for the engine.
-    pub fn next_message(&mut self) -> Option<ClientMessage> {
-        let (text, receipt) = match self.queue.pop_front()? {
-            Write::Connect(ns) => {
-                let socket = self
-                    .sockets
-                    .get_mut(&ns)
-                    .expect("disconnect removes pending CONNECT");
-                let State::Connecting { sent, .. } = &mut socket.state else {
-                    unreachable!("only unconfirmed namespaces queue CONNECT");
-                };
-                *sent = true;
-                let auth = &socket.handles.auth;
-                (parser::encode(parser::CONNECT, &ns, 0, None, auth), None)
+    /// The server has processed every message up to `receipt`.
+    pub fn processed(&mut self, receipt: u64) {
+        self.names.retain(|_, name| {
+            if matches!(name.wire, Wire::Disconnecting(id) if id <= receipt) {
+                name.wire = Wire::Idle;
             }
-            Write::Disconnect(ns) => {
-                let text = parser::encode(parser::DISCONNECT, &ns, 0, None, "");
-                self.last_receipt += 1;
-                self.closing.insert(ns, Closing::Leaving(self.last_receipt));
-                (text, Some(self.last_receipt))
-            }
-            Write::Packet(ns, queued) => {
-                if let Delivery::Request(id, tx) = queued.delivery
-                    && !tx.is_closed()
-                {
-                    let Some(Socket {
-                        state: State::Connected(connection),
-                        ..
-                    }) = self.sockets.get_mut(&ns)
-                    else {
-                        unreachable!("disconnect drops request waiters");
-                    };
-                    let acks = &mut connection.acks;
-                    // Scanning on every request makes a burst quadratic.
-                    if acks.len() == acks.capacity() {
-                        acks.retain(|_, tx| !tx.is_closed());
-                    }
-                    acks.insert(id, tx);
-                }
-                return Some(queued.message);
-            }
-        };
-        Some(ClientMessage {
-            text,
-            attachments: Vec::new(),
-            receipt,
-        })
+            !name.is_over()
+        });
     }
 
-    /// Like `Socket.onclose`, fail submitted requests and keep unsent events.
-    pub fn closed(&mut self) {
-        self.decoder = None;
-        self.closing.clear();
-        for socket in self.sockets.values_mut() {
-            match &mut socket.state {
-                State::Connecting { sent, .. } => *sent = false,
-                State::Connected(_) => {
-                    socket.state = State::Connecting {
-                        buffer: VecDeque::new(),
-                        sent: false,
-                    };
-                }
-            }
-        }
-        for write in self.queue.drain(..) {
-            if let Write::Packet(ns, queued) = write
-                && !matches!(queued.delivery, Delivery::ThisSession)
-                && let Some(Socket {
-                    state: State::Connecting { buffer, .. },
-                    ..
-                }) = self.sockets.get_mut(&ns)
-            {
-                buffer.push_back(queued);
-            }
+    /// Routes a packet from the server. The caller waits while one is held.
+    pub fn receive(&mut self, ns: &str, packet: Decoded, connection: impl FnOnce() -> u64) {
+        debug_assert!(self.held.is_none(), "a held packet pauses reads");
+        let packet = self.update(ns, |name| name.receive(packet, connection));
+        if let Some(Some(packet)) = packet {
+            self.deliver(ns, packet);
         }
     }
 
-    /// Decodes and routes a message from the engine, like `Socket.onpacket`.
-    pub fn receive(&mut self, message: ServerMessage) -> Result<Option<Blocked>, SessionError> {
-        let decoder = self.decoder.as_mut().expect("an open engine sent this");
-        let Some((ns, decoded)) = decoder.add(message)? else {
-            return Ok(None);
-        };
-        if let Some(closing) = self.closing.get(&ns) {
-            match (closing, decoded) {
-                (Closing::AwaitingConnect, Decoded::Packet(ServerPacket::Connect(_))) => {
-                    self.flush(ns)
-                }
-                (Closing::Flushing, Decoded::Packet(ServerPacket::Disconnect))
-                | (Closing::AwaitingConnect, Decoded::Packet(ServerPacket::ConnectError(_))) => {
-                    self.discard_writes(&ns);
-                    self.release(ns);
-                }
-                _ => {}
-            }
-            return Ok(None);
+    fn deliver(&mut self, ns: &str, packet: ServerPacket) {
+        if let Some(name) = self.names.get_mut(ns)
+            && let Some(socket) = &mut name.socket
+            && let Err(packet) = socket.handle.offer(packet)
+        {
+            self.held = Some((ns.into(), packet));
         }
-        let Some(socket) = self.sockets.get_mut(&ns) else {
-            tracing::debug!("ignored packet for a closed namespace");
-            return Ok(None);
-        };
-        let packet = match decoded {
-            Decoded::Ack(id, ack) => {
-                if let State::Connected(connection) = &mut socket.state
-                    && let Some(tx) = connection.acks.remove(&id)
-                {
-                    let _ = tx.send(ack);
-                }
-                return Ok(None);
-            }
-            Decoded::Packet(packet) => packet,
-        };
-        let packet = match (packet, &mut socket.state) {
-            (ServerPacket::Connect(connect), State::Connecting { buffer, sent: true }) => {
-                self.queue.extend(
-                    buffer
-                        .drain(..)
-                        .map(|queued| Write::Packet(ns.clone(), queued)),
-                );
-                socket.state = State::Connected(Connection {
-                    token: Arc::new(CancellationToken::new()),
-                    acks: HashMap::new(),
-                });
-                ServerPacket::Connect(connect)
-            }
-            (ServerPacket::Event(mut event), State::Connected(connection)) => {
-                if let Some(id) = &mut event.id {
-                    id.connection = Some(Arc::clone(&connection.token));
-                }
-                ServerPacket::Event(event)
-            }
-            // A DISCONNECT crossing a replacement CONNECT belongs to the
-            // old socket. Refusal of a pending CONNECT uses CONNECT_ERROR.
-            (packet @ ServerPacket::Disconnect, State::Connected(_))
-            | (
-                packet @ ServerPacket::ConnectError(_),
-                State::Connected(_) | State::Connecting { sent: true, .. },
-            ) => {
-                let socket = self.sockets.remove(&ns).expect("found above");
-                self.discard_writes(&ns);
-                socket.handles.end(Some(Ok(packet)));
-                return Ok(None);
-            }
-            _ => {
-                tracing::debug!("ignored packet out of place");
-                return Ok(None);
-            }
-        };
-        let handles = &socket.handles;
-        Ok(match handles.packet_tx.try_send(packet) {
-            Err(mpsc::error::TrySendError::Full(packet)) => Some(Blocked {
-                tx: handles.packet_tx.clone(),
-                closed: handles.closed.clone(),
-                packet,
-            }),
-            // A dropped receiver discards packets.
-            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => None,
-        })
     }
 
-    /// Ends every namespace, when reconnection gives up or is off.
-    pub fn end_all(&mut self, failure: Option<TerminalError>) {
-        for socket in std::mem::take(&mut self.sockets).into_values() {
-            socket.handles.end(failure.map(Err));
-        }
-        self.queue.clear();
+    /// The handle whose receiver has no room for the held packet.
+    pub fn held(&self) -> Option<&H> {
+        let (ns, _) = self.held.as_ref()?;
+        Some(&self.names.get(ns)?.socket.as_ref()?.handle)
     }
 
-    /// Ends everything when the driver stops, so no handle waits for it.
-    pub fn shut_down(&mut self) {
-        self.shut_down = true;
-        self.end_all(None);
+    /// Offers the held packet again.
+    pub fn retry_held(&mut self) {
+        if let Some((ns, packet)) = self.held.take() {
+            self.deliver(&ns, packet);
+        }
+    }
+
+    /// The receiver took nothing for too long, so its namespace ends before
+    /// the pause costs the others their connection.
+    pub fn expire_held(&mut self) {
+        if let Some((ns, _)) = self.held.take() {
+            self.update(&ns, |name| name.leave(CloseReason::Lagged));
+        }
     }
 }

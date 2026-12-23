@@ -16,6 +16,7 @@ mod fixtures;
 use std::time::Duration;
 
 use bytes::Bytes;
+use sioc::error::CloseReason;
 use sioc::prelude::*;
 
 use self::fixtures::{Count, Server, Total};
@@ -35,14 +36,14 @@ struct Echo(u32);
 struct Item(u32);
 #[derive(Debug, EventType, SerializePayload)]
 struct Kick;
-#[derive(Debug, AckType, DeserializePayload)]
+#[derive(Debug, AckType, SerializePayload, DeserializePayload)]
 #[sioc(ack(binary))]
 struct BinaryAck(Placeholder);
 #[derive(Debug, EventType, SerializePayload, DeserializePayload)]
 #[sioc(event(binary, ack = "BinaryAck"))]
 struct Blob(Placeholder);
 #[derive(Debug, EventType, DeserializePayload)]
-#[sioc(event(name = "blob", binary))]
+#[sioc(event(name = "blob", binary, ack = "BinaryAck"))]
 struct IncomingBlob(Placeholder);
 #[derive(Debug, EventType, SerializePayload)]
 struct Ask(u32);
@@ -183,7 +184,8 @@ async fn drop_sender_mid_flood() {
     .await;
 }
 
-/// A binary event comes back both as an event and as its ack.
+/// A binary event comes back both as an event and as its ack, and the event
+/// gets a binary ack in return.
 #[tokio::test]
 #[ignore = "requires bun; run just test-e2e"]
 async fn binary_roundtrip() {
@@ -193,13 +195,21 @@ async fn binary_roundtrip() {
         let data = Bytes::from_static(b"binary roundtrip");
         let expected = data.clone();
         let handle = tx
-            .emit(|builder: &mut AttachmentsBuilder| Blob(builder.attach(data)))
+            .emit_binary(|builder| Blob(builder.attach(data)))
             .await
             .unwrap();
         let Some(Received::Blob(event)) = rx.listen::<Received>().await.unwrap() else {
             panic!("expected blob");
         };
         assert_eq!(event.attachments[event.payload.0.slot()], expected);
+        let answer = Bytes::from_static(b"answer");
+        tx.acknowledge_binary(event.id, |builder| BinaryAck(builder.attach(answer)))
+            .await
+            .unwrap();
+        let Some(Received::Item(event)) = rx.listen::<Received>().await.unwrap() else {
+            panic!("expected the size of the answer");
+        };
+        assert_eq!(event.payload.0, 6);
         let ack = handle.await.unwrap();
         assert_eq!(ack.attachments[ack.payload.0.slot()], expected);
         fixtures::finish(client, tx, rx).await;
@@ -240,8 +250,8 @@ async fn kick_closes_namespace() {
         let client = server.client(transport, capacity);
         let (tx, mut rx) = fixtures::connected(&client, "/").await;
         tx.emit(Kick).await.unwrap();
-        assert!(matches!(rx.recv().await, Some(ServerPacket::Disconnect)));
         assert!(rx.recv().await.is_none());
+        assert!(matches!(rx.close_reason(), Some(CloseReason::Server)));
         assert!(matches!(
             tx.emit(Count).await,
             Err(sioc::error::SocketError::Closed)
@@ -259,11 +269,8 @@ async fn connect_error_closes_namespace() {
         let client = server.client(transport, capacity);
         for _ in 0..2 {
             let (tx, mut rx) = client.connect("/denied").unwrap();
-            assert!(matches!(
-                rx.recv().await,
-                Some(ServerPacket::ConnectError(_))
-            ));
             assert!(rx.recv().await.is_none());
+            assert!(matches!(tx.closed().await, CloseReason::Refused(_)));
             assert!(matches!(
                 tx.emit(Count).await,
                 Err(sioc::error::SocketError::Closed)
@@ -340,11 +347,11 @@ async fn refused_reconnection_closes_namespace() {
 
         tx.emit(CloseEngine).await.unwrap();
         next_connect(&mut rx).await;
-        assert!(matches!(
-            once_rx.recv().await,
-            Some(ServerPacket::ConnectError(error)) if error.message == "used"
-        ));
         assert!(once_rx.recv().await.is_none());
+        assert!(matches!(
+            once_rx.close_reason(),
+            Some(CloseReason::Refused(error)) if error.message == "used"
+        ));
         assert!(matches!(
             once_tx.emit(Count).await,
             Err(sioc::error::SocketError::Closed)
@@ -362,10 +369,7 @@ async fn pending_ack_fails_on_drop() {
         let client = server.client(transport, capacity);
         let (tx, mut rx) = fixtures::connected(&client, "/").await;
         let handle = tx.emit(HangUp).await.unwrap();
-        assert!(matches!(
-            handle.await,
-            Err(sioc::error::AckError::Closed(_))
-        ));
+        assert!(matches!(handle.await, Err(sioc::error::AckError::Lost)));
         next_connect(&mut rx).await;
         fixtures::finish(client, tx, rx).await;
     })

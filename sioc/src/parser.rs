@@ -2,16 +2,15 @@
 //!
 //! A packet is `<type>[<attachments>-][<ns>,][<id>][<json>]`, where the
 //! namespace is omitted for `/`. Binary packets are followed by their
-//! attachments as separate messages. The decoder checks the JSON of control
-//! packets and placeholders, and leaves event and ack payloads to the typed
-//! conversion.
+//! attachments as separate messages. The decoder checks that events and
+//! acks are arrays, and leaves their elements to the typed conversion.
 
 use bytestring::ByteString;
 
 use crate::binary::MAX_ATTACHMENTS;
 use crate::engine::ServerMessage;
 use crate::error::SessionError;
-use crate::packet::{DynAck, DynEvent, ServerPacket};
+use crate::packet::{Connect, ConnectError, DynAck, DynAckId, DynEvent};
 
 pub(crate) const CONNECT: char = '0';
 pub(crate) const DISCONNECT: char = '1';
@@ -48,11 +47,13 @@ pub(crate) fn encode(
     text
 }
 
-/// A decoded packet for one namespace.
-#[derive(Debug)]
+/// A packet from the server for one namespace.
+#[derive(Debug, Clone)]
 pub(crate) enum Decoded {
-    /// A packet for the namespace's receiver.
-    Packet(ServerPacket),
+    Connect(Connect),
+    ConnectError(ConnectError),
+    Disconnect,
+    Event(DynEvent),
     /// The server's answer to the event with this id.
     Ack(u64, DynAck),
 }
@@ -99,14 +100,11 @@ impl Decoder {
                     .as_mut()
                     .ok_or(protocol("binary without a binary packet"))?;
                 pending.remaining -= 1;
-                let attachments = match &mut pending.packet {
-                    Decoded::Packet(ServerPacket::Event(event)) => &mut event.attachments,
-                    Decoded::Ack(_, ack) => &mut ack.attachments,
-                    Decoded::Packet(_) => unreachable!("only events and acks have attachments"),
-                };
-                attachments
-                    .get_or_insert_with(|| Vec::with_capacity(pending.remaining + 1))
-                    .push(bytes);
+                match &mut pending.packet {
+                    Decoded::Event(event) => event.attachments.push(bytes),
+                    Decoded::Ack(_, ack) => ack.attachments.push(bytes),
+                    _ => unreachable!("only events and acks have attachments"),
+                }
                 let complete = self.pending.take_if(|pending| pending.remaining == 0);
                 Ok(complete.map(|pending| (pending.ns, pending.packet)))
             }
@@ -151,47 +149,54 @@ fn decode(text: &ByteString) -> Result<(ByteString, Decoded, usize), SessionErro
         ),
     };
     let data = text.slice_ref(&rest[digits..]);
-    if attachments > 0 {
-        check_binary(&data, attachments, kind == '5')?;
+    if matches!(kind, '2' | '3' | '5' | '6') {
+        check_payload(&data, attachments, matches!(kind, '2' | '5'))?;
     }
 
     let decoded = match kind {
-        '0' => Decoded::Packet(ServerPacket::Connect(serde_json::from_str(&data)?)),
-        '1' if data.is_empty() && id.is_none() => Decoded::Packet(ServerPacket::Disconnect),
+        '0' => Decoded::Connect(serde_json::from_str(&data)?),
+        '1' if data.is_empty() && id.is_none() => Decoded::Disconnect,
         '1' => return Err(protocol("unexpected data on DISCONNECT")),
-        '2' | '5' => Decoded::Packet(ServerPacket::Event(DynEvent {
+        '2' | '5' => Decoded::Event(DynEvent {
             payload: data,
-            id: id.map(|id| crate::packet::DynAckId {
-                id,
-                connection: None,
-            }),
-            attachments: None,
-        })),
+            id: id.map(|id| DynAckId { id, connection: 0 }),
+            attachments: Vec::new(),
+        }),
         '3' | '6' => Decoded::Ack(
             id.ok_or(protocol("ack without an id"))?,
             DynAck {
                 payload: data,
-                attachments: None,
+                attachments: Vec::new(),
             },
         ),
-        '4' => Decoded::Packet(ServerPacket::ConnectError(serde_json::from_str(&data)?)),
+        '4' => Decoded::ConnectError(serde_json::from_str(&data)?),
         _ => return Err(protocol("unknown Socket.IO packet type")),
     };
     Ok((ns, decoded, attachments))
 }
 
-/// Validate the header before either peer waits for attachments.
-pub(crate) fn check_binary(data: &str, count: usize, event: bool) -> Result<(), SessionError> {
-    use serde_json::Value;
+/// Checks what the protocol asks of an event or ack before either peer waits
+/// for attachments. An event is an array that starts with its name, for which
+/// JavaScript also allows a number, and an ack is any array.
+pub(crate) fn check_payload(
+    data: &str,
+    attachments: usize,
+    event: bool,
+) -> Result<(), SessionError> {
+    use serde::de::IgnoredAny;
 
-    let payload: Value = serde_json::from_str(data)?;
-    let Value::Array(fields) = &payload else {
-        return Err(protocol("expected a binary payload array"));
+    serde_json::from_str::<Vec<IgnoredAny>>(data)?;
+    let first = data.trim_start().strip_prefix('[').map(str::trim_start);
+    let named = |first: &str| {
+        first.starts_with(['"', '-']) || first.starts_with(|c: char| c.is_ascii_digit())
     };
-    if event && !matches!(fields.first(), Some(Value::String(_) | Value::Number(_))) {
-        return Err(protocol("missing binary event name"));
+    if event && !first.is_some_and(named) {
+        return Err(protocol("missing event name"));
     }
-    check_placeholders(&payload, count)
+    match attachments {
+        0 => Ok(()),
+        count => check_placeholders(&serde_json::from_str(data)?, count),
+    }
 }
 
 /// Checks every placeholder before any attachment is held, like the index
@@ -249,8 +254,7 @@ mod tests {
         let mut decoder = Decoder::default();
         let mut add = |message| decoder.add(message).unwrap().unwrap();
 
-        let (ns, Decoded::Packet(ServerPacket::Event(event))) = add(text(r#"2/a-b,12["e"]"#))
-        else {
+        let (ns, Decoded::Event(event)) = add(text(r#"2/a-b,12["e"]"#)) else {
             panic!("expected an event");
         };
         assert_eq!(
@@ -259,7 +263,7 @@ mod tests {
         );
 
         // Like JS, the trailing comma of a namespace is optional.
-        let (ns, Decoded::Packet(ServerPacket::Disconnect)) = add(text("1/a")) else {
+        let (ns, Decoded::Disconnect) = add(text("1/a")) else {
             panic!("expected a disconnect");
         };
         assert_eq!(&*ns, "/a");
@@ -274,7 +278,7 @@ mod tests {
             (r#"4{"data":1}"#, "", Some(1)),
             (r#"4"no""#, "no", None),
         ] {
-            let (_, Decoded::Packet(ServerPacket::ConnectError(error))) = add(text(packet)) else {
+            let (_, Decoded::ConnectError(error)) = add(text(packet)) else {
                 panic!("expected a connect error");
             };
             assert_eq!(error.message, message);
@@ -293,6 +297,14 @@ mod tests {
             "4[]",
             "3[]",
             "1/a,{}",
+            "2",
+            "2{}",
+            "2[]",
+            "2[[1]]",
+            "2[null]",
+            r#"2["e""#,
+            "30",
+            "30{}",
             "51-[]",
             "51-[null]",
             "61-7{}",
@@ -321,7 +333,7 @@ mod tests {
         let Some((_, Decoded::Ack(4, ack))) = decoder.add(binary(b"y")).unwrap() else {
             panic!("expected an ack");
         };
-        assert_eq!(ack.attachments.unwrap(), [&b"x"[..], b"y"]);
+        assert_eq!(ack.attachments, [&b"x"[..], b"y"]);
         assert!(decoder.add(text(r#"2["next"]"#)).unwrap().is_some());
     }
 }

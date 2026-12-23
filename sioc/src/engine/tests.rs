@@ -168,6 +168,7 @@ async fn close_aborts_a_session_that_never_ends() {
     let task = tokio::spawn(std::future::pending());
     let abort = task.abort_handle();
     let engine = Engine {
+        patience: Duration::from_secs(10),
         client_tx: tx,
         server_rx: rx,
         receipts,
