@@ -129,9 +129,8 @@ pub(crate) struct Core {
     next_ack_id: u64,
     last_receipt: u64,
     queue: VecDeque<Write>,
-    decoder: Decoder,
-    /// Whether an engine is open.
-    open: bool,
+    /// Belongs to one session, so it is present while an engine is open.
+    decoder: Option<Decoder>,
     /// A live `Client` can still connect to another namespace.
     client: bool,
     /// Set when the driver ends, after which nothing opens.
@@ -146,8 +145,7 @@ impl Core {
             next_ack_id: 0,
             last_receipt: 0,
             queue: VecDeque::new(),
-            decoder: Decoder::default(),
-            open: false,
+            decoder: None,
             client: true,
             shut_down: false,
         }
@@ -160,7 +158,7 @@ impl Core {
         if self.sockets.contains_key(&ns) {
             return Err(SocketError::NamespaceConflict { ns });
         }
-        if self.open && !self.closing.contains_key(&ns) {
+        if self.decoder.is_some() && !self.closing.contains_key(&ns) {
             self.queue.push_back(Write::Connect(ns.clone()));
         }
         let socket = Socket {
@@ -172,12 +170,6 @@ impl Core {
         };
         self.sockets.insert(ns, socket);
         Ok(())
-    }
-
-    /// Whether a reply to `id` can go out, which [`send`](Self::send) checks
-    /// again once the reply holds a slot.
-    pub fn can_reply(&self, ns: &str, id: &DynAckId) -> bool {
-        self.sockets.get(ns).is_some_and(|socket| socket.owns(id))
     }
 
     /// Accepts a packet. Ack ids are assigned now, like `Socket.emit` does.
@@ -253,7 +245,6 @@ impl Core {
             return;
         }
         let (ns, socket) = self.sockets.remove_entry(ns).expect("found above");
-        self.decoder.discard(&ns);
         match socket.state {
             State::Connected(_) => {
                 for write in &mut self.queue {
@@ -326,7 +317,7 @@ impl Core {
 
     /// Sends CONNECT for every namespace on a new engine.
     pub fn opened(&mut self) {
-        self.open = true;
+        self.decoder = Some(Decoder::default());
         let connects = self.sockets.keys().cloned().map(Write::Connect);
         self.queue.extend(connects);
     }
@@ -382,9 +373,8 @@ impl Core {
 
     /// Like `Socket.onclose`, fail submitted requests and keep unsent events.
     pub fn closed(&mut self) {
-        self.open = false;
+        self.decoder = None;
         self.closing.clear();
-        self.decoder.reset();
         for socket in self.sockets.values_mut() {
             match &mut socket.state {
                 State::Connecting { sent, .. } => *sent = false,
@@ -411,7 +401,8 @@ impl Core {
 
     /// Decodes and routes a message from the engine, like `Socket.onpacket`.
     pub fn receive(&mut self, message: ServerMessage) -> Result<Option<Blocked>, SessionError> {
-        let Some((ns, decoded)) = self.decoder.add(message)? else {
+        let decoder = self.decoder.as_mut().expect("an open engine sent this");
+        let Some((ns, decoded)) = decoder.add(message)? else {
             return Ok(None);
         };
         if let Some(closing) = self.closing.get(&ns) {

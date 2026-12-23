@@ -66,9 +66,8 @@ pub(crate) struct Decoder {
 
 #[derive(Debug)]
 struct Pending {
-    /// `None` once its namespace closed. The remaining attachments are still
-    /// consumed, so the next message decodes as a packet.
-    packet: Option<(ByteString, Decoded)>,
+    ns: ByteString,
+    packet: Decoded,
     remaining: usize,
 }
 
@@ -88,7 +87,8 @@ impl Decoder {
                     return Ok(Some((ns, decoded)));
                 }
                 self.pending = Some(Pending {
-                    packet: Some((ns, decoded)),
+                    ns,
+                    packet: decoded,
                     remaining: attachments,
                 });
                 Ok(None)
@@ -99,38 +99,18 @@ impl Decoder {
                     .as_mut()
                     .ok_or(protocol("binary without a binary packet"))?;
                 pending.remaining -= 1;
-                if let Some((_, packet)) = &mut pending.packet {
-                    let attachments = match packet {
-                        Decoded::Packet(ServerPacket::Event(event)) => &mut event.attachments,
-                        Decoded::Ack(_, ack) => &mut ack.attachments,
-                        Decoded::Packet(_) => {
-                            unreachable!("only events and acks have attachments")
-                        }
-                    };
-                    attachments
-                        .get_or_insert_with(|| Vec::with_capacity(pending.remaining + 1))
-                        .push(bytes);
-                }
-                if pending.remaining > 0 {
-                    return Ok(None);
-                }
-                Ok(self.pending.take().and_then(|pending| pending.packet))
+                let attachments = match &mut pending.packet {
+                    Decoded::Packet(ServerPacket::Event(event)) => &mut event.attachments,
+                    Decoded::Ack(_, ack) => &mut ack.attachments,
+                    Decoded::Packet(_) => unreachable!("only events and acks have attachments"),
+                };
+                attachments
+                    .get_or_insert_with(|| Vec::with_capacity(pending.remaining + 1))
+                    .push(bytes);
+                let complete = self.pending.take_if(|pending| pending.remaining == 0);
+                Ok(complete.map(|pending| (pending.ns, pending.packet)))
             }
         }
-    }
-
-    /// Drops the pending packet of `ns`, which closed.
-    pub fn discard(&mut self, ns: &str) {
-        if let Some(pending) = &mut self.pending
-            && pending.packet.as_ref().is_some_and(|(name, _)| name == ns)
-        {
-            pending.packet = None;
-        }
-    }
-
-    /// Forgets the pending packet, whose attachments went with the engine.
-    pub fn reset(&mut self) {
-        self.pending = None;
     }
 }
 
@@ -342,21 +322,6 @@ mod tests {
             panic!("expected an ack");
         };
         assert_eq!(ack.attachments.unwrap(), [&b"x"[..], b"y"]);
-    }
-
-    #[test]
-    fn discard_keeps_frame_alignment_and_reset_forgets() {
-        let header = r#"52-/old,["e",{"_placeholder":true,"num":0},{"_placeholder":true,"num":1}]"#;
-        let mut decoder = Decoder::default();
-        decoder.add(text(header)).unwrap();
-        decoder.add(binary(b"x")).unwrap();
-        decoder.discard("/other");
-        decoder.discard("/old");
-        assert!(decoder.add(binary(b"y")).unwrap().is_none());
         assert!(decoder.add(text(r#"2["next"]"#)).unwrap().is_some());
-
-        decoder.add(text(header)).unwrap();
-        decoder.reset();
-        assert!(decoder.add(binary(b"x")).is_err());
     }
 }

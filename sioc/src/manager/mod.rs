@@ -50,17 +50,16 @@ impl Shared {
         }
     }
 
-    /// Runs `f` on the core and wakes the driver, or returns `None` if the
-    /// driver panicked.
-    pub fn with<R>(&self, f: impl FnOnce(&mut Core) -> R) -> Option<R> {
-        let result = f(&mut *self.core.lock().ok()?);
+    /// Runs `f` on the core and wakes the driver.
+    pub fn with<R>(&self, f: impl FnOnce(&mut Core) -> R) -> R {
+        let result = f(&mut self.lock());
         self.wake.notify_one();
-        Some(result)
+        result
     }
 
     fn lock(&self) -> MutexGuard<'_, Core> {
-        // A panic under the lock ends the driver, which then only shuts
-        // the core down.
+        // A panic under the lock ends the driver, whose guard shuts the core
+        // down. Handles must still reach it to see that.
         self.core
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -154,16 +153,15 @@ where
             },
             EngineState::Open { engine, blocked } => tokio::select! {
                 result = &mut engine.task => {
-                    let mut core = shared.lock();
                     let mut failure = match result {
                         Ok(Ok(())) => TerminalError::PeerClosed.into(),
                         Ok(Err(error)) => error,
                         Err(error) if error.is_panic() => {
-                            drop(core);
                             std::panic::resume_unwind(error.into_panic())
                         }
                         Err(_) => TerminalError::Transport.into(),
                     };
+                    let mut core = shared.lock();
                     // Retry the held packet before later messages. A receiver
                     // may have made room as the engine ended.
                     if let Some(held) = blocked.take()
