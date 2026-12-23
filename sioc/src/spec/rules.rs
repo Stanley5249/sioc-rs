@@ -2,7 +2,7 @@
 
 use vstd::prelude::*;
 
-use super::client::{Kind, Wire, stays};
+use super::client::{Kind, Out, Wire, stays};
 use super::invariant::{inv_init, inv_next, kept};
 use super::session::{Down, Label, Member, Msg, State, Up};
 
@@ -96,14 +96,19 @@ pub proof fn socket_gets_its_own(s: State, connection: u64)
     inv(s);
 }
 
-/// A2: whatever the server gets next was accepted after all that it got before,
-/// so it sees the order of `emit` and nothing twice.
+/// A2: whatever leaves next was accepted after all that left before, on any
+/// connection, and so was what the server gets next.
 pub proof fn in_order_at_most_once(s: State, label: Label)
     requires
         reachable(s),
         s.enabled(label),
     ensures
+        s.next(label).sent >= s.sent,
         s.next(label).served >= s.served,
+        label is Write ==> match s.client.write(label->Write_0).1 {
+            Out::Message(msg) => s.sent <= msg.number < s.next(label).sent,
+            _ => true,
+        },
         label is Serve && s.up.first() is Msg ==> {
             let number = s.up.first()->Msg_0.number;
             s.served <= number < s.next(label).served && number < s.accepted

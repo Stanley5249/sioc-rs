@@ -23,7 +23,7 @@ The last column names the theorem in [`rules.rs`](../sioc/src/spec/rules.rs) or 
 | C3 | Once the client reads that the server ended a namespace, it sends nothing more for the old socket. | `server_gets_what_fits` |
 | C4 | A payload, name or auth value that makes a server close the whole connection is refused before it is sent. Only its size is not checked. | `Payload`, `Core::connect`, tests |
 | A1 | The namespaces of a `Client` share one connection and submit in turn. | `all_come`, `Core::next_message` |
-| A2 | The server gets the events of a socket in the order of `emit`, each at most once. | `in_order_at_most_once` |
+| A2 | The events of a socket leave in the order of `emit`, each at most once. The server gets them in that order on each connection. | `in_order_at_most_once` |
 | A3 | Events that never left go out after a reconnection. Replies end with their connection. | `events_survive`, `all_come` |
 | A4 | `disconnect` on a confirmed namespace first sends what was accepted. Without confirmation the buffer is dropped. | `nothing_lost`, `all_come` |
 | A5 | An ack that will not come fails. `NotSent` means that the event never left, and `Lost` that the server may have handled it. | `Core::next_message`, `fate`, tests |
@@ -35,6 +35,8 @@ The last column names the theorem in [`rules.rs`](../sioc/src/spec/rules.rs) or 
 C4 leaves out the size, because the server announces `maxPayload` after the client may already hold packets, and servers before 4.5 announce none. The server closes the connection over a larger packet.
 
 C3 cannot cover packets that crossed the server's notice on their way. A Node server may close the connection over them, and then the client reconnects.
+
+A2 speaks of each connection, because a packet that was on its way when the connection got lost may still arrive. The server gives it to its old socket, maybe after the new socket got newer events. No client can call such a packet back. Its ack fails with `Lost`.
 
 A7 has one exception. When the connection ends because no ping came in time, the engine drops the one packet that it was handing over.
 

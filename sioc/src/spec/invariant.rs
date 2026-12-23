@@ -115,20 +115,16 @@ impl State {
     /// Accepted packets keep their order on the way.
     pub open spec fn ordered(self) -> bool {
         let (up, rest, unsent) = (self.up, self.rest(), self.client.unsent);
-        &&& self.served <= self.accepted
+        &&& self.served <= self.sent <= self.accepted
         &&& forall|i| 0 <= i < up.len() && #[trigger] up[i] is Msg
-            ==> self.served <= up[i]->Msg_0.number < self.accepted
-        &&& forall|i| 0 <= i < rest.len() ==> self.served <= (#[trigger] rest[i]).number < self.accepted
-        &&& forall|i| 0 <= i < unsent.len() ==> self.served <= (#[trigger] unsent[i]).0.number < self.accepted
+            ==> self.served <= up[i]->Msg_0.number < self.sent
+        &&& forall|i| 0 <= i < rest.len() ==> self.sent <= (#[trigger] rest[i]).number < self.accepted
+        &&& forall|i| 0 <= i < unsent.len() ==> self.sent <= (#[trigger] unsent[i]).0.number < self.accepted
         &&& forall|i, j| 0 <= i < j < up.len() && #[trigger] up[i] is Msg && #[trigger] up[j] is Msg
             ==> up[i]->Msg_0.number < up[j]->Msg_0.number
         &&& forall|i, j| 0 <= i < j < rest.len() ==> (#[trigger] rest[i]).number < (#[trigger] rest[j]).number
         &&& forall|i, j| 0 <= i < j < unsent.len()
             ==> (#[trigger] unsent[i]).0.number < (#[trigger] unsent[j]).0.number
-        &&& forall|i, j| 0 <= i < up.len() && 0 <= j < rest.len() && #[trigger] up[i] is Msg
-            ==> up[i]->Msg_0.number < (#[trigger] rest[j]).number
-        &&& forall|i, j| 0 <= i < up.len() && 0 <= j < unsent.len() && #[trigger] up[i] is Msg
-            ==> up[i]->Msg_0.number < (#[trigger] unsent[j]).0.number
         &&& forall|i, j| 0 <= i < rest.len() && 0 <= j < unsent.len()
             ==> (#[trigger] rest[i]).number < (#[trigger] unsent[j]).0.number
     }
