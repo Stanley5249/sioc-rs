@@ -12,7 +12,7 @@ use {super::proof::*, crate::spec::driver::*, vstd::prelude::*};
 use super::core::{Step, Write};
 use super::io::{self, Lock, Ready};
 use super::{Backoff, Core, Message, ShutdownGuard};
-use crate::engine::{self, ClientMessage, Engine};
+use crate::engine::{self, ClientMessage, Engine, ServerMessage};
 use crate::error::{SessionError, TerminalError};
 use crate::packet::ServerPacket;
 use crate::parser::{self, Decoded, Decoder};
@@ -89,6 +89,9 @@ impl<F: Future<Output = Result<Engine, SessionError>>> Io<F> {
                 }
                 Ready::Event(event) => return event,
             };
+            if let ServerMessage::Text(text) = &message {
+                io::trace("received packet", text.as_str());
+            }
             match session.decoder.add(message) {
                 Ok(Some((ns, packet))) => return Event::Packet(ns, packet),
                 Ok(None) => {}
@@ -221,7 +224,9 @@ fn tell(core: &mut Core, args: (Event, bool)) {
         Event::Receipt(receipt) => core.processed(receipt),
         Event::Writable(permit) => {
             if let Some(write) = core.next_message() {
-                permit.send(encode(write));
+                let message = encode(write);
+                io::trace("sent packet", message.text.as_str());
+                permit.send(message);
             }
         }
         Event::Room => core.retry_held(),

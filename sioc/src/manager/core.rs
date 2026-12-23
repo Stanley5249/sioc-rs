@@ -310,16 +310,11 @@ impl<H: Handle, M, W: Waiter> Name<H, M, W> {
                 None
             }
             _ => {
-                ignored();
+                super::io::ignored();
                 None
             }
         }
     }
-}
-
-#[cfg_attr(verus_only, verus_verify(external_body))]
-fn ignored() {
-    tracing::debug!("ignored a packet out of place");
 }
 
 /// Takes the messages of a socket that leaves. The server may see its
@@ -801,6 +796,7 @@ impl<H: Handle, M, W: Waiter> Core<H, M, W> {
     ))]
     pub(crate) fn receive(&mut self, ns: &str, packet: Decoded, connection: u64) {
         let Some(at) = self.find(ns) else {
+            super::io::ignored();
             return;
         };
         match self.names[at].receive(packet, connection) {

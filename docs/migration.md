@@ -35,6 +35,6 @@ Follow the [installation instructions](../README.md#installation) for 0.6. Remov
 
 A typed `emit` of an event named `connect`, `connect_error`, `disconnect`, `disconnecting`, `newListener` or `removeListener` no longer compiles, because the JavaScript server closes the connection on one. Rename the event.
 
-Traces no longer include packet contents, session ids or namespaces. `sioc=trace` logs only kinds and lengths of WebSocket packets and polling payloads, so capture payloads in your application if you need them.
+Traces no longer include packet contents or session ids. `sioc=trace` logs each packet with its type, length, namespace and ack id, so capture payloads in your application if you need them.
 
 Binary packets must carry 1 to `MAX_ATTACHMENTS` attachments with valid placeholder indices. After a connection loss, the client retries only events that still have live handles and never reached the engine. Retrying a submitted event yourself can duplicate it.

@@ -13,11 +13,15 @@
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
 use sioc::error::CloseReason;
 use sioc::prelude::*;
+use tracing::Level;
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::layer::SubscriberExt;
 
 use self::fixtures::{Count, Server, Total};
 
@@ -423,4 +427,65 @@ async fn failed_websocket_probe_keeps_polling() {
         fixtures::finish(client, tx, rx).await;
     }).await.unwrap();
     server.stop().await;
+}
+
+/// Collects the log of `sioc` in memory.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// At trace level, the log shows each packet in both directions, but nothing
+/// that the application or the server keeps secret.
+#[tokio::test]
+#[ignore = "requires bun; run just test-e2e"]
+async fn traces_show_every_packet_without_its_content() {
+    run(&ORDINARY, async |server: &Server, transport, capacity| {
+        let log = Log::default();
+        let writer = log.clone();
+        let layer = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(move || writer.clone());
+        let subscriber = tracing_subscriber::registry()
+            .with(Targets::new().with_target("sioc", Level::TRACE))
+            .with(layer);
+        let guard = tracing::subscriber::set_default(subscriber);
+
+        let client = server.client(transport, capacity);
+        let auth = serde_json::json!({ "token": format!("secret-{transport:?}") });
+        let socket = client.socket().namespace("/once").auth(&auth);
+        let (tx, mut rx) = socket.connect().unwrap();
+        let sid = next_connect(&mut rx).await.sid;
+        let (root_tx, root_rx) = fixtures::connected(&client, "/").await;
+        root_tx.emit(Count).await.unwrap().await.unwrap();
+        root_tx.disconnect();
+        drop(root_rx);
+        fixtures::finish(client, tx, rx).await;
+        drop(guard);
+
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        for line in [
+            r#"sent packet header="0/once,""#,
+            r#"received packet header="0/once,""#,
+            r#"sent packet header="2"#,
+            r#"received packet header="3"#,
+            r#"sent packet header="1/once,""#,
+            r#"sent packet kind="message""#,
+            r#"received packet kind="message""#,
+        ] {
+            assert!(log.contains(line), "no {line} in\n{log}");
+        }
+        for secret in ["secret", "count", sid.as_ref()] {
+            assert!(!log.contains(secret), "{secret} in\n{log}");
+        }
+    })
+    .await;
 }

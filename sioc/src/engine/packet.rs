@@ -14,6 +14,7 @@ use {
     vstd::utf8::encode_utf8,
 };
 
+use super::io;
 use crate::error::SessionError;
 use crate::text;
 
@@ -297,6 +298,7 @@ pub(crate) fn encode_payload(queue: &mut VecDeque<Packet>, max_payload: u64) -> 
         if count > 0 && (text::size(&body) as u64) + (text::size(&next) as u64) > max_payload {
             break;
         }
+        io::trace("sent packet", packet);
         body.push_str(&next);
         queue.pop_front();
         count += 1;

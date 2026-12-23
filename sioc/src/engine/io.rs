@@ -52,6 +52,16 @@ pub(crate) fn trace(event: &'static str, packet: &Packet) {
     tracing::trace!(kind, len, "{event}");
 }
 
+#[cfg_attr(verus_only, verus_verify(external_body))]
+pub(crate) fn ignored(kind: &'static str) {
+    tracing::warn!(kind, "ignored a packet out of place");
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+pub(crate) fn upgraded() {
+    tracing::debug!("upgraded to WebSocket");
+}
+
 pub(crate) type Task = AbortOnDropHandle<Result<(), SessionError>>;
 
 #[cfg_attr(verus_only, verus_verify(external_body))]
