@@ -28,7 +28,9 @@ pub(crate) struct Handshake {
     pub max_payload: Option<u64>,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl Handshake {
+    #[cfg_attr(verus_only, verus_verify(external_body))]
     pub(crate) fn offers_websocket(&self) -> bool {
         self.upgrades.iter().any(|upgrade| upgrade == "websocket")
     }

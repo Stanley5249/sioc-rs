@@ -48,6 +48,8 @@ pub struct ExAttachmentsError(crate::error::AttachmentsError);
 #[verifier::external_type_specification]
 pub struct ExReconnectionConfig(crate::client::ReconnectionConfig);
 
+pub assume_specification[ core::time::Duration::from_millis ](millis: u64) -> core::time::Duration;
+
 #[verifier::external_type_specification]
 #[verifier::external_body]
 pub struct ExRng(fastrand::Rng);
@@ -102,6 +104,15 @@ pub uninterp spec fn base64(bytes: bytes::Bytes) -> Seq<char>;
 pub assume_specification[ ByteString::as_str ](text: &ByteString) -> (out: &str)
     ensures
         out@ == ns_text(*text),
+;
+
+/// The `ByteString` made from this text.
+pub uninterp spec fn packed(text: Seq<char>) -> ByteString;
+
+pub assume_specification[ <ByteString as From<String>>::from ](text: String) -> (out: ByteString)
+    ensures
+        out == packed(text@),
+        ns_text(out) == text@,
 ;
 
 pub assume_specification[ ByteString::from_static ](text: &'static str) -> (out: ByteString)

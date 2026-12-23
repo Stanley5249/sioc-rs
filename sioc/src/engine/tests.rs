@@ -34,17 +34,21 @@ pub(super) fn message(text: impl Into<String>, attachments: Vec<Bytes>) -> Clien
     }
 }
 
+pub(super) fn config(url: &str) -> Arc<Config> {
+    Arc::new(Config {
+        url: Url::parse(url).unwrap(),
+        http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        connector: Box::new(|url| connect(url).boxed()),
+        transport: Transport::WebSocket,
+        capacity: 4,
+    })
+}
+
 /// Connects an engine to a server that answers the handshake with `first`.
 async fn serve(first: String) -> (Result<Engine, SessionError>, Server) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/socket.io/", listener.local_addr().unwrap());
-    let config = Arc::new(Config {
-        url: Url::parse(&url).unwrap(),
-        http: reqwest::Client::new(),
-        connector: Box::new(|url| connect(url).boxed()),
-        transport: Transport::WebSocket,
-        capacity: 4,
-    });
+    let config = config(&url);
     let server = async {
         let (tcp, _) = listener.accept().await.unwrap();
         let mut server = tokio_tungstenite::accept_async(tcp).await.unwrap();
