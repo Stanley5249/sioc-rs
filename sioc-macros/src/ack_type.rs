@@ -14,12 +14,7 @@ pub fn expand(input: &syn::DeriveInput) -> darling::Result<TokenStream> {
 
     let (impl_generics, type_generics, where_clause) = input.generics.split_for_impl();
     let ident = &input.ident;
-
-    let binary_marker = if input.ack.binary.is_present() {
-        quote! { ::sioc::prelude::HasBinary }
-    } else {
-        quote! { ::sioc::prelude::NoBinary }
-    };
+    let binary_marker = crate::attrs::binary_marker(input.ack.binary);
 
     Ok(quote! {
         impl #impl_generics ::sioc::prelude::AckType for #ident #type_generics #where_clause {
