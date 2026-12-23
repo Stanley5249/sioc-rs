@@ -195,129 +195,160 @@ async fn post(http: &reqwest::Client, url: &Url, body: String) -> Result<(), Ses
     }
 }
 
-#[tokio::test]
-async fn a_stalled_post_cannot_suspend_the_heartbeat_during_upgrade() {
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use bytes::Bytes;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::sync::mpsc;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::{mpsc, watch};
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
-    let http = reqwest::Client::builder().no_proxy().build().unwrap();
-    let (server_tx, _rx) = mpsc::channel(1);
-    let (tx, client_rx) = mpsc::channel(1);
-    let handshake = Handshake {
-        sid: "s".into(),
-        upgrades: vec![],
-        ping_interval: 500,
-        ping_timeout: 500,
-        max_payload: None,
-    };
-    let (receipts, _) = tokio::sync::watch::channel(0);
-    let (mut reader, mut writer) = super::channels(&handshake, server_tx, client_rx, receipts);
-    tx.send(super::ClientMessage {
-        text: "0".into(),
-        attachments: vec![],
-        receipt: None,
-    })
-    .await
-    .unwrap();
-    let pause = CancellationToken::new();
-    let mut paused = false;
-    let server = async {
-        let (mut first, _) = listener.accept().await.unwrap();
-        let (mut second, _) = listener.accept().await.unwrap();
-        let methods = (
-            first.read_u8().await.unwrap(),
-            second.read_u8().await.unwrap(),
-        );
-        let get = match methods {
-            (b'G', b'P') => &mut first,
-            (b'P', b'G') => &mut second,
-            _ => panic!("expected a GET and a POST"),
-        };
-        pause.cancel();
-        get.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n6")
-            .await
-            .unwrap();
-        paused = true;
-        std::future::pending::<()>().await;
-    };
-    let result = tokio::select! {
-        result = poll(&http, &url, 1000, IntoIter::default(), &mut reader, &mut writer, &pause) => result,
-        () = server => unreachable!(),
-        () = tokio::time::sleep(std::time::Duration::from_secs(3)) => panic!("heartbeat stalled"),
-    };
-    assert!(paused);
-    assert!(matches!(
-        result,
-        Err(SessionError::Failure(
-            crate::error::TerminalError::HeartbeatTimeout
-        ))
-    ));
-}
+    use super::super::tests::{handshake, message};
+    use super::super::{ClientMessage, ServerMessage, channels};
+    use super::*;
+    use crate::error::TerminalError;
 
-#[tokio::test]
-async fn a_full_channel_does_not_block_writes_or_close() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::sync::mpsc;
+    struct Rig {
+        listener: TcpListener,
+        http: reqwest::Client,
+        url: Url,
+        reader: Reader,
+        writer: Writer,
+        client_tx: mpsc::Sender<ClientMessage>,
+        _server_rx: mpsc::Receiver<ServerMessage>,
+        receipts: watch::Receiver<u64>,
+    }
 
-    // The upgrade must not pause the writer before the reader can pause.
-    for upgrading in [false, true] {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
-        let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let handshake = Handshake {
-            sid: "s".into(),
-            upgrades: vec![],
-            ping_interval: 60_000,
-            ping_timeout: 10_000,
-            max_payload: None,
-        };
-        let (server_tx, _rx) = mpsc::channel(1);
-        let (tx, client_rx) = mpsc::channel(1);
-        let (receipts, _) = tokio::sync::watch::channel(0);
-        let (mut reader, mut writer) = super::channels(&handshake, server_tx, client_rx, receipts);
-        let rest = ["first", "second"].map(|text| Packet::Message(text.into()));
-        let pause = CancellationToken::new();
-        if upgrading {
-            pause.cancel();
+    /// The loops of a session whose heartbeat expires after `window`
+    /// milliseconds and whose receiver holds one unread message.
+    async fn rig(window: u64) -> Rig {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let handshake = handshake(window, 0);
+        let (server_tx, _server_rx) = mpsc::channel(1);
+        let (client_tx, client_rx) = mpsc::channel(4);
+        let (receipts_tx, receipts) = watch::channel(0);
+        let (reader, writer) = channels(&handshake, server_tx, client_rx, receipts_tx);
+        Rig {
+            listener,
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            url: url.parse().unwrap(),
+            reader,
+            writer,
+            client_tx,
+            _server_rx,
+            receipts,
         }
-        let server = async move {
-            let mut tx = Some(tx);
-            let message = super::ClientMessage {
-                text: "x".into(),
-                attachments: vec![],
-                receipt: None,
+    }
+
+    async fn expect_post(socket: &mut TcpStream, body: &str) {
+        let mut request = Vec::new();
+        while !request.ends_with(format!("\r\n\r\n{body}").as_bytes()) {
+            request.push(socket.read_u8().await.unwrap());
+        }
+        assert!(request.starts_with(b"POST "));
+    }
+
+    async fn answer(socket: &mut TcpStream, body: &str) {
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+        socket.write_all((head + body).as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stalled_post_cannot_suspend_the_heartbeat_during_upgrade() {
+        let mut rig = rig(1000).await;
+        rig.client_tx.send(message("0", vec![])).await.unwrap();
+        let pause = CancellationToken::new();
+        let mut paused = false;
+        let server = async {
+            let (mut first, _) = rig.listener.accept().await.unwrap();
+            let (mut second, _) = rig.listener.accept().await.unwrap();
+            let methods = (
+                first.read_u8().await.unwrap(),
+                second.read_u8().await.unwrap(),
+            );
+            let get = match methods {
+                (b'G', b'P') => &mut first,
+                (b'P', b'G') => &mut second,
+                _ => panic!("expected a GET and a POST"),
             };
-            tx.as_ref().unwrap().send(message).await.unwrap();
-            let (mut socket, _) = listener.accept().await.unwrap();
-            for body in ["4x", "1"] {
-                let mut request = Vec::new();
-                while !request.ends_with(format!("\r\n\r\n{body}").as_bytes()) {
-                    request.push(socket.read_u8().await.unwrap());
-                }
-                assert!(request.starts_with(b"POST "));
-                tx.take();
-                socket
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
-                    .await
-                    .unwrap();
-            }
+            pause.cancel();
+            answer(get, "6").await;
+            paused = true;
+            std::future::pending::<()>().await;
         };
-        let client = poll(
-            &http,
-            &url,
-            1000,
-            Vec::from(rest).into_iter(),
-            &mut reader,
-            &mut writer,
-            &pause,
-        );
-        let (flow, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::join!(client, server)
-        })
-        .await
-        .expect("the writer stalled");
+        let rest = IntoIter::default();
+        let (reader, writer) = (&mut rig.reader, &mut rig.writer);
+        let result = tokio::select! {
+            result = poll(&rig.http, &rig.url, 1000, rest, reader, writer, &pause) => result,
+            () = server => unreachable!(),
+            () = tokio::time::sleep(Duration::from_secs(3)) => panic!("heartbeat stalled"),
+        };
+        assert!(paused);
+        assert!(matches!(
+            result,
+            Err(SessionError::Failure(TerminalError::HeartbeatTimeout))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_full_channel_does_not_block_writes_or_close() {
+        // The upgrade must not pause the writer before the reader can pause.
+        for upgrading in [false, true] {
+            let mut rig = rig(70_000).await;
+            let rest = ["first", "second"].map(|text| Packet::Message(text.into()));
+            let pause = CancellationToken::new();
+            if upgrading {
+                pause.cancel();
+            }
+            let server = async {
+                rig.client_tx.send(message("x", vec![])).await.unwrap();
+                let (mut socket, _) = rig.listener.accept().await.unwrap();
+                expect_post(&mut socket, "4x").await;
+                drop(rig.client_tx);
+                answer(&mut socket, "ok").await;
+                expect_post(&mut socket, "1").await;
+                answer(&mut socket, "ok").await;
+            };
+            let rest = Vec::from(rest).into_iter();
+            let (reader, writer) = (&mut rig.reader, &mut rig.writer);
+            let client = poll(&rig.http, &rig.url, 1000, rest, reader, writer, &pause);
+            let both = async { tokio::join!(client, server) };
+            let (flow, ()) = tokio::time::timeout(Duration::from_secs(5), both)
+                .await
+                .expect("the writer stalled");
+            assert!(matches!(flow, Ok(Flow::Ended)));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_keeps_attachments_and_ends_at_a_receipt() {
+        let mut rig = rig(70_000).await;
+        let binary = message("y", vec![Bytes::from_static(b"a")]);
+        let mut last = message("1", vec![]);
+        last.receipt = Some(7);
+        for message in [message("x", vec![]), binary, last, message("0", vec![])] {
+            rig.client_tx.try_send(message).unwrap();
+        }
+        drop(rig.client_tx);
+        let server = async {
+            let (mut socket, _) = rig.listener.accept().await.unwrap();
+            expect_post(&mut socket, "4x\x1e4y\x1ebYQ==\x1e41").await;
+            assert_eq!(*rig.receipts.borrow(), 0);
+            answer(&mut socket, "ok").await;
+            expect_post(&mut socket, "40").await;
+            assert_eq!(*rig.receipts.borrow(), 7);
+            answer(&mut socket, "ok").await;
+            expect_post(&mut socket, "1").await;
+            answer(&mut socket, "ok").await;
+        };
+        let pause = CancellationToken::new();
+        let client = write(&rig.http, &rig.url, 1000, &mut rig.writer, &pause);
+        let both = async { tokio::join!(client, server) };
+        let (flow, ()) = tokio::time::timeout(Duration::from_secs(5), both)
+            .await
+            .expect("the server got other bodies");
         assert!(matches!(flow, Ok(Flow::Ended)));
     }
 }
