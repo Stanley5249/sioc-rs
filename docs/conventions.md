@@ -5,6 +5,7 @@
 - Follow the [design](design.md). Give mutable state one owner, and give each component one signal that ends it.
 - Put decisions in synchronous code, where Verus and Loom reach them. Add a task, channel, buffer or flag only for a job that nothing else has.
 - Use cancel-safe branches in `select!`. Keep a future that must survive another branch winning, such as an HTTP request in flight, outside the selection.
+- Poll the inputs of a loop in a random order. With a fixed order, one that is always ready can hold up the rest. `biased` needs a reason.
 - Before you add a wait, find what wakes it, and check that two loops cannot wait for each other.
 - A line count is a signal to look closer. It is never a reason to delete code, a log or a test.
 

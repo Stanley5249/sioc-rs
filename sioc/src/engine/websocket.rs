@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 
 use bytestring::ByteString;
-use futures_util::future::{BoxFuture, Either, select};
+use futures_util::future::{BoxFuture, Either};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio_tungstenite::MaybeTlsStream;
@@ -148,7 +148,7 @@ pub(super) async fn run(
     }
     let read = read(&mut source, &mut reader, &mut receipts_tx);
     let write = write(&mut sink, &mut queue);
-    let awaiting_answer = match select(Box::pin(read), Box::pin(write)).await {
+    let awaiting_answer = match io::race(Box::pin(read), Box::pin(write)).await {
         Either::Left((out, _)) | Either::Right((out, _)) => out,
     };
     if let Ok(true) = awaiting_answer {
@@ -201,8 +201,16 @@ async fn recv(source: &mut Source) -> Result<Read, SessionError> {
         let frame = frame?;
         proof! { read_more(*source, before, frame); }
         match frame {
-            Frame::Text(text) => return Ok(Read::Packet(Packet::decode(&io::text(text))?)),
-            Frame::Binary(bytes) => return Ok(Read::Packet(Packet::Binary(bytes))),
+            Frame::Text(text) => {
+                let packet = Packet::decode(&io::text(text))?;
+                io::trace("received packet", &packet);
+                return Ok(Read::Packet(packet));
+            }
+            Frame::Binary(bytes) => {
+                let packet = Packet::Binary(bytes);
+                io::trace("received packet", &packet);
+                return Ok(Read::Packet(packet));
+            }
             Frame::Close(_) => break,
             Frame::Pong(data) => {
                 if let Some(receipt) = io::pong(data) {

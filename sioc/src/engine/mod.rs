@@ -288,7 +288,6 @@ impl Reader {
                 _ => asked,
             });
         }
-        io::trace("received packet", &packet);
         let (kind, _) = packet.describe();
         let message = match packet {
             Packet::Message(text) => ServerMessage::Text(text),

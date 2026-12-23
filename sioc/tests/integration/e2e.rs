@@ -482,6 +482,7 @@ async fn traces_show_every_packet_without_its_content() {
             r#"sent packet header="1/once,""#,
             r#"sent packet kind="message""#,
             r#"received packet kind="message""#,
+            r#"received packet kind="open""#,
         ] {
             assert!(log.contains(line), "no {line} in\n{log}");
         }

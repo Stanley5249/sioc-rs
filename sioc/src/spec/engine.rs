@@ -6,7 +6,7 @@
 use std::pin::Pin;
 
 use bytestring::ByteString;
-use futures_util::future::{Either, Select, select};
+use futures_util::future::Either;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
@@ -145,12 +145,6 @@ pub assume_specification[ <bytes::Bytes as From<Utf8Bytes>>::from ](text: Utf8By
 ;
 
 #[verifier::external_type_specification]
-#[verifier::external_body]
-#[verifier::reject_recursive_types(A)]
-#[verifier::reject_recursive_types(B)]
-pub struct ExSelect<A, B>(Select<A, B>);
-
-#[verifier::external_type_specification]
 pub struct ExEither<A, B>(Either<A, B>);
 
 #[verifier::external_type_specification]
@@ -210,22 +204,21 @@ pub assume_specification<F: IntoFuture>[ tokio::time::timeout_at::<F> ](deadline
 ;
 
 /// The first to end, and the other as it is then.
-pub assume_specification<A: Future + Unpin, B: Future + Unpin>[ select::<A, B> ](a: A, b: B) -> (out: Select<A, B>)
-    ensures
-        out.obeys_future_laws(),
-        out.awaited() ==> match out@ {
-            Either::Left((out, rest)) => {
-                &&& a.awaited() && (a.obeys_future_laws() ==> out == a@)
-                &&& (rest.awaited() ==> b.awaited()) && rest@ == b@
-                &&& rest.obeys_future_laws() == b.obeys_future_laws()
-            },
-            Either::Right((out, rest)) => {
-                &&& b.awaited() && (b.obeys_future_laws() ==> out == b@)
-                &&& (rest.awaited() ==> a.awaited()) && rest@ == a@
-                &&& rest.obeys_future_laws() == a.obeys_future_laws()
-            },
+#[verifier::prophetic]
+pub(crate) open spec fn raced<A: Future, B: Future>(a: A, b: B, out: Either<(A::Output, B), (B::Output, A)>) -> bool {
+    match out {
+        Either::Left((out, rest)) => {
+            &&& a.awaited() && (a.obeys_future_laws() ==> out == a@)
+            &&& (rest.awaited() ==> b.awaited()) && rest@ == b@
+            &&& rest.obeys_future_laws() == b.obeys_future_laws()
         },
-;
+        Either::Right((out, rest)) => {
+            &&& b.awaited() && (b.obeys_future_laws() ==> out == b@)
+            &&& (rest.awaited() ==> a.awaited()) && rest@ == a@
+            &&& rest.obeys_future_laws() == a.obeys_future_laws()
+        },
+    }
+}
 
 #[verifier::external_type_specification]
 pub(crate) struct ExOutgoing(Outgoing);

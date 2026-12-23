@@ -47,6 +47,44 @@ pub(crate) enum Event {
 }
 
 #[cfg_attr(verus_only, verus_verify)]
+impl Session {
+    /// Waits for the next event, or returns `None` once the engine ended.
+    /// Cancel safe.
+    #[cfg_attr(verus_only, verifier::exec_allows_no_decreases_clause, verus_spec(out =>
+        requires old(self).decoder.wf(),
+        ensures
+            final(self).decoder.wf() || out is Some && out->0 is Failed,
+            out is None ==> held is None,
+            out is Some ==> match out->0 {
+                Event::Packet(..) | Event::Failed(_) => held is None,
+                Event::Receipt(_) | Event::Writable(_) | Event::Room => true,
+                _ => false,
+            },
+    ))]
+    async fn next(
+        &mut self,
+        held: Option<mpsc::Sender<ServerPacket>>,
+        writable: bool,
+    ) -> Option<Event> {
+        #[cfg_attr(verus_only, verifier::loop_isolation(false), verus_spec(invariant self.decoder.wf()))]
+        loop {
+            let message = match io::ready(&mut self.engine, held.as_ref(), writable).await {
+                Ready::Message(message) => message?,
+                Ready::Event(event) => return Some(event),
+            };
+            if let ServerMessage::Text(text) = &message {
+                io::trace("received packet", text.as_str());
+            }
+            match self.decoder.add(message) {
+                Ok(Some((ns, packet))) => return Some(Event::Packet(ns, packet)),
+                Ok(None) => {}
+                Err(error) => return Some(Event::Failed(error)),
+            }
+        }
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify)]
 impl<F: Future<Output = Result<Engine, SessionError>>> Io<F> {
     /// Waits for the next event. Cancel safe.
     #[cfg_attr(verus_only, verifier::exec_allows_no_decreases_clause, verus_spec(event =>
@@ -75,29 +113,18 @@ impl<F: Future<Output = Result<Engine, SessionError>>> Io<F> {
             }
             Self::Open(session) => session,
         };
-        #[cfg_attr(verus_only, verifier::loop_isolation(false), verus_spec(invariant session.decoder.wf()))]
-        loop {
-            let message = match io::ready(&mut session.engine, held.as_ref(), writable).await {
-                Ready::Message(Some(message)) => message,
-                Ready::Message(None) => {
-                    let result = (&mut session.engine.task).await;
-                    return Event::Failed(match result {
-                        Ok(Ok(())) => SessionError::Failure(TerminalError::PeerClosed),
-                        Ok(Err(error)) => error,
-                        Err(error) => io::stopped(error),
-                    });
-                }
-                Ready::Event(event) => return event,
-            };
-            if let ServerMessage::Text(text) = &message {
-                io::trace("received packet", text.as_str());
-            }
-            match session.decoder.add(message) {
-                Ok(Some((ns, packet))) => return Event::Packet(ns, packet),
-                Ok(None) => {}
-                Err(error) => return Event::Failed(error),
-            }
+        if let Some(event) = session.next(held, writable).await {
+            return event;
         }
+        let result = (&mut session.engine.task).await;
+        // The task is over and must not be awaited again, so `switch` finds
+        // nothing to close.
+        *self = Self::Idle;
+        Event::Failed(match result {
+            Ok(Ok(())) => SessionError::Failure(TerminalError::PeerClosed),
+            Ok(Err(error)) => error,
+            Err(error) => io::stopped(error),
+        })
     }
 
     /// Moves on, if there is a `next`, and closes the engine of the session
