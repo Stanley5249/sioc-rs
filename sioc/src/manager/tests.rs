@@ -294,6 +294,19 @@ async fn a_dropped_session_reconnects_and_keeps_unsent_events() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_request_that_a_disconnect_flushes_may_have_been_handled() {
+    let mut rig = Rig::new();
+    let (tx, _rx, mut session) = rig.confirmed("/a").await;
+    let (packet, ack) = event_with_ack(r#"["last"]"#);
+    tx.send(packet).await.unwrap();
+    // The driver has not run since, so the request is still unsent.
+    tx.disconnect();
+    assert!(matches!(acked(ack).await, Err(AckError::Lost)));
+    session.expect(r#"2/a,2["last"]"#).await;
+    session.expect("1/a,").await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_ended_session_delivers_everything_it_read_first() {
     let mut rig = Rig::with(None, ChannelConfig::from(1));
     let (tx, mut rx, session) = rig.confirmed("/").await;

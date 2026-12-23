@@ -129,6 +129,23 @@ async fn the_handshake_needs_an_open_packet() {
     assert!(matches!(engine, Err(SessionError::Protocol(_))));
 }
 
+#[tokio::test]
+async fn an_upgrade_needs_the_answer_to_its_probe() {
+    for (answer, upgrades) in [("3probe", true), ("3", false), ("2probe", false)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut server = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            assert_eq!(next(&mut server).await.unwrap(), Frame::text("2probe"));
+            server.send(Frame::text(answer)).await.unwrap();
+        };
+        let config = config(&url, 1);
+        let (probe, ()) = tokio::join!(websocket::probe(&config, "s"), server);
+        assert_eq!(probe.is_ok(), upgrades, "{answer}");
+    }
+}
+
 #[test]
 fn a_huge_heartbeat_window_does_not_overflow() {
     let handshake = handshake(u64::MAX, u64::MAX);

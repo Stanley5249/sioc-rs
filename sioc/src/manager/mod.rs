@@ -130,6 +130,7 @@ impl self::core::Waiter for Waiter {
 
     #[cfg_attr(verus_only, verus_verify)]
     fn resolve(mut self, ack: DynAck) {
+        proof! { broadcast use {waiter_gave_up, waiter_answer}; }
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(Ok(ack));
         }
