@@ -6,6 +6,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::{self, Message as Frame};
 
 use super::*;
+use crate::error::TerminalError;
 
 type Server = tokio_tungstenite::WebSocketStream<TcpStream>;
 
@@ -150,7 +151,7 @@ async fn only_pings_extend_the_heartbeat() {
     let mut pass = async |packet| {
         tokio::time::advance(Duration::from_millis(60)).await;
         assert!(reader.on_packet(packet).await.unwrap());
-        reader.heartbeat.limit(tokio::task::yield_now()).await
+        io::before(reader.heartbeat.deadline, tokio::task::yield_now()).await
     };
     for _ in 0..3 {
         assert!(pass(Packet::Ping("".into())).await.is_ok());

@@ -1,17 +1,16 @@
 //! The WebSocket transport, like engine.io-client's `WS`.
 
-use bytes::Bytes;
-use bytestring::ByteString;
+use std::collections::VecDeque;
+
 use futures_util::future::BoxFuture;
-use futures_util::{FutureExt, SinkExt, Stream, StreamExt};
 use tokio::net::TcpStream;
-use tokio_tungstenite::MaybeTlsStream;
-use tokio_tungstenite::tungstenite::error::ProtocolError;
-use tokio_tungstenite::tungstenite::{self, Message as Frame};
+use tokio_tungstenite::{MaybeTlsStream, tungstenite};
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use super::packet::{Handshake, Packet};
-use super::{Config, Reader, Transport, Writer};
+use super::io::{self, Outgoing, Queue, Sink, Source};
+use super::packet::{Handshake, MAX_BATCH, Packet};
+use super::{Config, Reader, Writer};
 use crate::error::SessionError;
 
 /// An open WebSocket connection.
@@ -59,23 +58,22 @@ fn rustls() -> tungstenite::Result<tokio_tungstenite::Connector> {
 }
 
 /// Opens a session over WebSocket from the start.
-pub(super) async fn handshake(
-    config: &Config,
-) -> Result<(WebSocketStream, Handshake), SessionError> {
-    let mut stream = open(config, None).await?;
-    match recv(&mut stream).await? {
-        Some(Packet::Open(handshake)) => Ok((stream, handshake)),
+pub(super) async fn handshake(config: &Config) -> Result<(Sink, Source, Handshake), SessionError> {
+    let (sink, mut source) = io::open(config, None).await?;
+    match source.recv().await? {
+        Some(Packet::Open(handshake)) => Ok((sink, source, handshake)),
         _ => Err(SessionError::Protocol("expected an Open packet")),
     }
 }
 
 /// Opens a WebSocket for the polling session `sid` and checks that the server
 /// answers a ping probe on it.
-pub(super) async fn probe(config: &Config, sid: &str) -> Result<WebSocketStream, SessionError> {
-    let mut stream = open(config, Some(sid)).await?;
-    stream.send(frame(Packet::Ping("probe".into()))).await?;
-    match recv(&mut stream).await? {
-        Some(Packet::Pong(data)) if data == "probe" => Ok(stream),
+pub(super) async fn probe(config: &Config, sid: &str) -> Result<(Sink, Source), SessionError> {
+    let (mut sink, mut source) = io::open(config, Some(sid)).await?;
+    sink.feed(Packet::Ping("probe".into())).await?;
+    sink.flush().await?;
+    match source.recv().await? {
+        Some(Packet::Pong(data)) if data == "probe" => Ok((sink, source)),
         _ => Err(SessionError::Protocol("expected a probe Pong")),
     }
 }
@@ -87,137 +85,71 @@ pub(super) async fn probe(config: &Config, sid: &str) -> Result<WebSocketStream,
 /// [`Engine::close`] bounds that wait. Any other end sends or answers a close
 /// frame only if the socket takes it at once.
 ///
-/// A Ping follows each message that asks for a receipt, because peers answer
-/// control frames in order. An Engine.IO ping only flows from the server.
-///
 /// [`Engine::close`]: super::Engine::close
 pub(super) async fn run(
-    mut stream: WebSocketStream,
+    mut sink: Sink,
+    mut source: Source,
     upgraded: bool,
     mut reader: Reader,
     mut writer: Writer,
 ) -> Result<(), SessionError> {
     if upgraded {
-        reader
-            .heartbeat
-            .limit(stream.send(frame(Packet::Upgrade)))
-            .await??;
+        tracing::debug!("upgraded to WebSocket");
+        sink.feed(Packet::Upgrade).await?;
+        io::before(reader.heartbeat.deadline, sink.flush()).await??;
     }
-    let (mut sink, stream) = stream.split();
-    let receipts_tx = writer.receipts_tx.clone();
-    let mut stream = stream.inspect(|frame| {
-        if let Ok(Frame::Pong(data)) = frame
-            && let Ok(receipt) = data[..].try_into()
-        {
-            receipts_tx.send_replace(u64::from_be_bytes(receipt));
-        }
-    });
-    let read = async {
-        while let Some(packet) = reader.heartbeat.limit(recv(&mut stream)).await?? {
-            if !reader.on_packet(packet).await? {
-                break;
-            }
-        }
-        Ok(())
-    };
-    // Returns whether the server still owes an answer to the close frame.
-    let write = async {
-        while let Some(first) = writer.next().await {
-            // Never wait to fill a batch. Flush after a pong or a large
-            // message, keeping each header and its attachments together.
-            let ready = std::iter::once(first).chain(std::iter::from_fn(|| writer.try_next()));
-            let mut bytes = 0;
-            for (packet, attachments, receipt) in ready.take(16) {
-                let pong = matches!(packet, Packet::Pong(_));
-                let ping = receipt.map(|id| Frame::Ping(id.to_be_bytes().to_vec().into()));
-                let frames = std::iter::once(packet)
-                    .chain(attachments.into_iter().map(Packet::Binary))
-                    .map(frame)
-                    .chain(ping);
-                for frame in frames {
-                    bytes += frame.len();
-                    if closed(sink.feed(frame).await)? {
-                        return Ok(false);
-                    }
-                }
-                if pong || bytes >= 64 * 1024 {
-                    break;
-                }
-            }
-            if closed(sink.flush().await)? {
-                return Ok(false);
-            }
-        }
-        if closed(sink.send(frame(Packet::Close)).await)? {
-            return Ok(false);
-        }
-        Ok::<_, SessionError>(!closed(sink.close().await)?)
-    };
-    let awaiting_answer = tokio::select! {
-        result = read => result.map(|()| false),
-        result = write => result,
-    };
+    source.report_to(writer.receipts_tx.clone());
+    let read = read(&mut source, &mut reader);
+    let write = write(&mut sink, &mut writer.queue);
+    let awaiting_answer = io::first(read, write).await;
     if let Ok(true) = awaiting_answer {
-        while let Some(Ok(frame)) = stream.next().await
-            && !frame.is_close()
-        {}
+        source.drain().await;
     } else {
-        let _ = sink.close().now_or_never();
+        sink.close_now();
     }
     awaiting_answer.map(drop)
 }
 
-async fn open(config: &Config, sid: Option<&str>) -> Result<WebSocketStream, SessionError> {
-    let url = Transport::WebSocket.url(&config.url, sid)?;
-    Ok((config.connector)(url).await?)
-}
-
-/// Reads the next packet, skipping WebSocket control frames, or `None` at the
-/// close frame or the end of the stream.
-async fn recv<S>(stream: &mut S) -> Result<Option<Packet>, SessionError>
-where
-    S: Stream<Item = tungstenite::Result<Frame>> + Unpin,
-{
-    loop {
-        let Some(frame) = stream.next().await else {
-            return Ok(None);
-        };
-        return match frame? {
-            Frame::Text(text) => {
-                let text = ByteString::try_from(Bytes::from(text));
-                let text = text.expect("tungstenite reads only UTF-8");
-                Packet::decode(&text).map(Some)
-            }
-            Frame::Binary(bytes) => Ok(Some(Packet::Binary(bytes))),
-            Frame::Close(_) => Ok(None),
-            Frame::Ping(_) | Frame::Pong(_) | Frame::Frame(_) => continue,
-        };
-    }
-}
-
-fn frame(packet: Packet) -> Frame {
-    let (kind, len) = packet.describe();
-    tracing::trace!(kind, len, "sent packet");
-    match packet {
-        Packet::Binary(bytes) => Frame::Binary(bytes),
-        packet => {
-            let mut text = String::new();
-            packet.write(&mut text);
-            Frame::text(text)
+async fn read(source: &mut Source, reader: &mut Reader) -> Result<bool, SessionError> {
+    while let Some(packet) = io::before(reader.heartbeat.deadline, source.recv()).await?? {
+        if !reader.on_packet(packet).await? {
+            break;
         }
     }
+    Ok(false)
 }
 
-/// Whether a write found the connection closed, which ends the session like
-/// the end of the stream does.
-fn closed(result: tungstenite::Result<()>) -> Result<bool, SessionError> {
-    match result {
-        Ok(()) => Ok(false),
-        Err(
-            tungstenite::Error::ConnectionClosed
-            | tungstenite::Error::AlreadyClosed
-            | tungstenite::Error::Protocol(ProtocolError::SendAfterClosing),
-        ) => Ok(true),
-        Err(error) => Err(error.into()),
+/// Returns whether the server still owes an answer to the close frame.
+async fn write(sink: &mut Sink, queue: &mut Queue) -> Result<bool, SessionError> {
+    let never = CancellationToken::new();
+    let mut packets = VecDeque::new();
+    while let Some(outgoing) = queue.next(&never).await {
+        // Never wait to fill a batch. Flush after a pong or a large message,
+        // keeping each header and its attachments together.
+        let (mut next, mut bytes, mut count) = (Some(outgoing), 0, 0);
+        while let Some(outgoing) = next {
+            let pong = matches!(outgoing, Outgoing::Pong(_));
+            let receipt = outgoing.append_to(&mut packets);
+            while let Some(packet) = packets.pop_front() {
+                bytes += packet.describe().1;
+                if !sink.feed(packet).await? {
+                    return Ok(false);
+                }
+            }
+            if let Some(receipt) = receipt
+                && !sink.ping(receipt).await?
+            {
+                return Ok(false);
+            }
+            count += 1;
+            next = match pong || bytes >= 64 * 1024 || count == MAX_BATCH {
+                true => None,
+                false => queue.try_next(),
+            };
+        }
+        if !sink.flush().await? {
+            return Ok(false);
+        }
     }
+    Ok(sink.feed(Packet::Close).await? && sink.flush().await? && sink.close().await?)
 }

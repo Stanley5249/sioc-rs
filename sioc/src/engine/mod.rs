@@ -10,6 +10,7 @@
 //! its sender. The manager observes task completion and drains the messages
 //! the reader delivered.
 
+mod io;
 mod packet;
 mod polling;
 mod websocket;
@@ -25,10 +26,11 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
 use url::Url;
 
+use self::io::Queue;
 use self::packet::{Handshake, Packet};
 pub use self::websocket::WebSocketStream;
 pub(crate) use self::websocket::{Connector, connect};
-use crate::error::{SessionError, TerminalError};
+use crate::error::SessionError;
 
 /// How long a closing session may take to send Close before it is aborted,
 /// like the `closeTimeout` of `ws`. A socket that accepts no writes, or a
@@ -145,9 +147,9 @@ pub(crate) async fn open(config: Arc<Config>) -> Result<Engine, SessionError> {
             tokio::spawn(session.instrument(span))
         }
         Transport::WebSocket => {
-            let (stream, handshake) = websocket::handshake(&config).await?;
+            let (sink, source, handshake) = websocket::handshake(&config).await?;
             let (reader, writer) = channels(&handshake, server_tx, client_rx, receipts_tx);
-            let session = websocket::run(stream, false, reader, writer);
+            let session = websocket::run(sink, source, false, reader, writer);
             tokio::spawn(session.instrument(span))
         }
     };
@@ -166,7 +168,6 @@ fn channels(
     client_rx: mpsc::Receiver<ClientMessage>,
     receipts_tx: watch::Sender<u64>,
 ) -> (Reader, Writer) {
-    // The server needs one pong per window. Keep the first unsent pong.
     let (pong_tx, pong_rx) = mpsc::channel(1);
     let reader = Reader {
         server_tx,
@@ -174,8 +175,7 @@ fn channels(
         heartbeat: Heartbeat::new(handshake),
     };
     let writer = Writer {
-        client_rx,
-        pong_rx,
+        queue: Queue { client_rx, pong_rx },
         receipts_tx,
     };
     (reader, writer)
@@ -191,75 +191,30 @@ impl Reader {
     /// Handles one server packet, like `Socket._onPacket`, and returns `false`
     /// at Close. Packets out of place are ignored, like the JS client does.
     async fn on_packet(&mut self, packet: Packet) -> Result<bool, SessionError> {
-        let (kind, len) = packet.describe();
-        tracing::trace!(kind, len, "received packet");
+        io::trace("received packet", &packet);
         let message = match packet {
             Packet::Message(text) => ServerMessage::Text(text),
             Packet::Binary(bytes) => ServerMessage::Binary(bytes),
             Packet::Ping(data) => {
                 self.heartbeat.reset();
-                let _ = self.pong_tx.try_send(data);
+                io::offer(&mut self.pong_tx, data);
                 return Ok(true);
             }
             Packet::Close => return Ok(false),
-            Packet::Noop => return Ok(true),
-            Packet::Open(_) | Packet::Pong(_) | Packet::Upgrade => {
-                tracing::warn!(kind, "ignored out-of-place packet");
-                return Ok(true);
-            }
+            Packet::Open(_) | Packet::Pong(_) | Packet::Upgrade | Packet::Noop => return Ok(true),
         };
-        if self
-            .heartbeat
-            .limit(self.server_tx.send(message))
-            .await?
-            .is_err()
-        {
-            // The manager is gone, so the writer sends Close and ends the
-            // session, which drops this future.
-            std::future::pending::<()>().await;
+        let delivery = io::deliver(&mut self.server_tx, message);
+        if !io::before(self.heartbeat.deadline, delivery).await? {
+            io::never().await;
         }
         Ok(true)
     }
 }
 
 struct Writer {
-    client_rx: mpsc::Receiver<ClientMessage>,
-    pong_rx: mpsc::Receiver<ByteString>,
+    queue: Queue,
     receipts_tx: watch::Sender<u64>,
 }
-
-/// A packet, the attachments that follow it, and the receipt it asks for.
-type Outgoing = (Packet, Vec<Bytes>, Option<u64>);
-
-impl Writer {
-    /// Waits for the next packet to send, pongs first, or `None` once the
-    /// manager hung up. Cancel safe.
-    async fn next(&mut self) -> Option<Outgoing> {
-        tokio::select! {
-            biased;
-            Some(data) = self.pong_rx.recv() => Some((Packet::Pong(data), Vec::new(), None)),
-            message = self.client_rx.recv() => message.map(ClientMessage::split),
-        }
-    }
-
-    /// Like [`next`](Self::next), without waiting.
-    fn try_next(&mut self) -> Option<Outgoing> {
-        match self.pong_rx.try_recv() {
-            Ok(data) => Some((Packet::Pong(data), Vec::new(), None)),
-            Err(_) => self.client_rx.try_recv().ok().map(ClientMessage::split),
-        }
-    }
-}
-
-impl ClientMessage {
-    fn split(self) -> Outgoing {
-        let packet = Packet::Message(self.text.into());
-        (packet, self.attachments, self.receipt)
-    }
-}
-
-/// A server may announce times past what `Instant` can hold.
-const FAR: Duration = Duration::from_secs(86_400 * 365 * 30);
 
 /// The ping deadline, like `_pingTimeoutTimer`.
 struct Heartbeat {
@@ -272,23 +227,15 @@ impl Heartbeat {
         let millis = handshake
             .ping_interval
             .saturating_add(handshake.ping_timeout);
-        let mut heartbeat = Self {
-            window: Duration::from_millis(millis),
-            deadline: Instant::now(),
-        };
-        heartbeat.reset();
-        heartbeat
+        let window = Duration::from_millis(millis);
+        Self {
+            window,
+            deadline: io::after(window),
+        }
     }
 
     fn reset(&mut self) {
-        let now = Instant::now();
-        self.deadline = now.checked_add(self.window).unwrap_or(now + FAR);
-    }
-
-    async fn limit<F: Future>(&self, future: F) -> Result<F::Output, SessionError> {
-        tokio::time::timeout_at(self.deadline, future)
-            .await
-            .map_err(|_| TerminalError::HeartbeatTimeout.into())
+        self.deadline = io::after(self.window);
     }
 }
 

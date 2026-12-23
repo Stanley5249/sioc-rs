@@ -28,6 +28,12 @@ pub(crate) struct Handshake {
     pub max_payload: Option<u64>,
 }
 
+impl Handshake {
+    pub(crate) fn offers_websocket(&self) -> bool {
+        self.upgrades.iter().any(|upgrade| upgrade == "websocket")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(verus_only, verus_verify)]
 pub(crate) enum Packet {
@@ -186,8 +192,8 @@ impl Packet {
     &&& packets.len() == parts.len()
     &&& forall|i| 0 <= i < packets.len() ==> (#[trigger] packets[i]).is_read(parts[i])
 }))]
-pub(crate) fn decode_payload(body: &ByteString) -> Result<Vec<Packet>, SessionError> {
-    let mut packets = Vec::new();
+pub(crate) fn decode_payload(body: &ByteString) -> Result<VecDeque<Packet>, SessionError> {
+    let mut packets = VecDeque::new();
     let mut rest = Some(body.as_str());
     #[cfg_attr(verus_only, verus_spec(
         invariant
@@ -206,7 +212,7 @@ pub(crate) fn decode_payload(body: &ByteString) -> Result<Vec<Packet>, SessionEr
             Some((part, more)) => (part, Some(more)),
             None => (text, None),
         };
-        packets.push(match text::pop(part) {
+        packets.push_back(match text::pop(part) {
             Some(('b', base64)) => Packet::Binary(text::from_base64(base64)?),
             _ => Packet::decode_part(body, part)?,
         });
