@@ -32,7 +32,7 @@
 - Unit tests sit at the bottom of their file or in the module's `tests.rs`. Derive and end-to-end tests share the `sioc/tests/integration` binary. Put performance measurements in Cargo benchmark targets under `sioc/benches`.
 - Test a rule at the layer that decides it, unless a contract states it. Manager tests drive the client against a fake engine for what the handles and the waits add, engine tests run against local HTTP and WebSocket servers, and end-to-end tests check interoperability with the reference server.
 - Change a rule in `docs/spec.md` first, then in `sioc/src/spec`, then in the code, and run `just prove`.
-- Never weaken a rule to make its proof pass. Break the code on purpose once, and check that the proof fails.
+- Never weaken a rule to make its proof pass. After you change a contract, break the code on purpose and check that the proof fails. Where no contract covers the break, a test must fail.
 - Name each test after the contract it protects, and assert the whole outcome, including order and the absence of extra outputs.
 - Synchronize on an explicit event or Tokio's paused clock, never a fixed wait.
 
