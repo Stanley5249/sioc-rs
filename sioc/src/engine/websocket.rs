@@ -279,7 +279,7 @@ async fn read(
 /// Returns `false` once the connection is closed, which ends the session like
 /// the end of the stream.
 #[cfg_attr(verus_only, verus_spec(out => ensures out == Ok::<_, SessionError>(true) ==> result is Ok))]
-fn opened(result: tungstenite::Result<()>) -> Result<bool, SessionError> {
+pub(super) fn opened(result: tungstenite::Result<()>) -> Result<bool, SessionError> {
     match result {
         Ok(()) => Ok(true),
         Err(error) if io::is_closed(&error) => Ok(false),
@@ -357,6 +357,7 @@ async fn write(sink: &mut Sink, queue: &mut Queue) -> Result<bool, SessionError>
                 out + due(next) == wire(since(taken(*queue), start.1)),
             ensures
                 next is None,
+            decreases MAX_BATCH - count,
         ))]
         while let Some(outgoing) = next {
             let pong = matches!(outgoing, Outgoing::Pong(_));
@@ -371,6 +372,7 @@ async fn write(sink: &mut Sink, queue: &mut Queue) -> Result<bool, SessionError>
                     out + outs(left) + asked(receipt) == wire(since(taken(*queue), start.1)),
                 ensures
                     packets@.len() == 0,
+                decreases packets@.len(),
             ))]
             while let Some(packet) = packets.pop_front() {
                 bytes = bytes.saturating_add(packet.describe().1);

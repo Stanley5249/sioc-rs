@@ -1,5 +1,5 @@
 //! The I/O and the waits of the engine. Verus takes each function here as its
-//! contract says, so decisions belong elsewhere.
+//! contract says, so decisions belong elsewhere or need a test of their own.
 
 use std::time::Duration;
 
@@ -24,13 +24,10 @@ use super::packet::Packet;
 use super::{ClientMessage, Config, Connector, ServerMessage, Transport, WebSocketStream};
 use crate::error::{SessionError, TerminalError};
 
-/// A server may announce times past what `Instant` can hold.
-const FAR: Duration = Duration::from_secs(86_400 * 365 * 30);
-
 #[cfg_attr(verus_only, verus_verify(external_body))]
 #[cfg_attr(verus_only, verus_spec(out => ensures renewed(out, window)))]
 pub(crate) fn after(window: Duration) -> Instant {
-    Instant::now() + window.min(FAR)
+    Instant::now() + window
 }
 
 #[cfg_attr(verus_only, verus_spec(out => ensures

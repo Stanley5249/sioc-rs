@@ -163,7 +163,7 @@ spec fn reads(out: Pending, frame: Frame) -> bool {
         Decoded::Connect(_) => frame.kind == '0',
         Decoded::Disconnect => frame.kind == '1',
         Decoded::Event(event) => frame.kind == '2' && ns_text(event.payload) == frame.data
-            && frame.id == match event.id { Some(id) => Some(id.id), None => None },
+            && frame.id == match event.id { Some(id) => Some(id.wire()), None => None },
         Decoded::Ack(id, ack) => frame.kind == '3' && ns_text(ack.payload) == frame.data && frame.id == Some(id),
         Decoded::ConnectError(_) => frame.kind == '4',
     }

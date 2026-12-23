@@ -14,6 +14,18 @@ macro_rules! proof_decl {
     ($($tokens:tt)*) => {};
 }
 
+/// A closure with a contract, which an ordinary build skips. Stable Rust takes
+/// no attribute on a closure.
+macro_rules! contract {
+    ([$($contract:tt)*] |$arg:ident: $ty:ty| -> $out:ty $body:block) => {{
+        #[cfg(verus_only)]
+        let closure = #[vstd::prelude::verus_spec($($contract)*)] |$arg: $ty| -> $out { $body };
+        #[cfg(not(verus_only))]
+        let closure = |$arg: $ty| -> $out { $body };
+        closure
+    }};
+}
+
 pub mod ack;
 pub mod binary;
 pub mod client;

@@ -20,7 +20,7 @@ use crate::engine::{ClientMessage, Engine, ServerMessage};
 use crate::error::{AckError, CloseReason, SessionError, SocketError, TerminalError, TryRecvError};
 use crate::manager::Backoff;
 use crate::manager::core::Wire;
-use crate::packet::{ClientPacket, DynAck, DynAckId, ServerPacket};
+use crate::packet::{ClientPacket, DynAck, DynAckId, DynEvent, ServerPacket};
 
 pub type Ack = oneshot::Receiver<Result<DynAck, AckError>>;
 
@@ -192,7 +192,7 @@ fn failure(rx: &SocketReceiver) -> Option<TerminalError> {
     }
 }
 
-async fn next_event(rx: &mut SocketReceiver) -> crate::packet::DynEvent {
+async fn next_event(rx: &mut SocketReceiver) -> DynEvent {
     match within(rx.recv()).await {
         Some(ServerPacket::Event(event)) => event,
         other => panic!("expected an event, got {other:?}"),
@@ -391,6 +391,31 @@ async fn namespaces_end_when_reconnection_is_off_or_gives_up() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_socket_tells_what_ended_it() {
+    type Matches = fn(&CloseReason) -> bool;
+    let cases: [(Option<&str>, Matches); 3] = [
+        (None, |reason| matches!(reason, CloseReason::Local)),
+        (Some("1"), |reason| matches!(reason, CloseReason::Server)),
+        (
+            Some(r#"4{"message":"no"}"#),
+            |reason| matches!(reason, CloseReason::Refused(error) if error.message == "no"),
+        ),
+    ];
+    for (packet, expected) in cases {
+        let mut rig = Rig::new();
+        let (tx, mut rx, session) = rig.confirmed("/").await;
+        match packet {
+            Some(packet) => session.send(packet).await,
+            None => tx.disconnect(),
+        }
+        let reason = within(tx.closed()).await;
+        assert!(expected(&reason), "{reason:?} after {packet:?}");
+        assert!(rx.recv().await.is_none());
+        assert!(rx.close_reason().is_some_and(expected));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_protocol_error_closes_the_engine_and_reconnects() {
     let mut rig = Rig::new();
     let (_tx, _rx, mut session) = rig.confirmed("/").await;
@@ -431,6 +456,22 @@ async fn a_panic_of_the_engine_reaches_join() {
         let join = within(tokio::spawn(rig.client.join())).await;
         assert!(join.unwrap_err().is_panic(), "closing: {closing}");
         assert!(rx.close_reason().is_some());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn listen_skips_a_reconnection() {
+    let mut rig = Rig::new();
+    let (_tx, mut rx, session) = rig.confirmed("/").await;
+    session.send("2[1]").await;
+    drop(session);
+    let mut session = rig.accept().await;
+    session.expect("0").await;
+    session.send(r#"0{"sid":"t"}"#).await;
+    session.send("2[2]").await;
+    for payload in ["[1]", "[2]"] {
+        let event = within(rx.listen::<DynEvent>()).await.unwrap();
+        assert_eq!(event.unwrap().payload, payload);
     }
 }
 
@@ -656,8 +697,14 @@ async fn the_builder_configures_handshakes_and_failures_hide_the_url() {
 }
 
 #[tokio::test]
-async fn invalid_names_never_reach_the_shared_engine() {
+async fn what_a_server_would_close_over_never_reaches_the_shared_engine() {
     let rig = Rig::new();
+    for auth in [json!(null), json!(1), json!("{}"), json!([{}])] {
+        assert!(matches!(
+            rig.client.socket().auth(&auth).connect(),
+            Err(SocketError::Auth)
+        ));
+    }
     for ns in ["", "chat", "/one,two", "/one\x1e41"] {
         assert!(matches!(
             rig.client.connect(ns),
