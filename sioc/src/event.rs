@@ -21,6 +21,19 @@ use crate::payload::{DeserializePayload, SerializePayload, event_from_json, even
 
 /// Builds the packet of an emit. `Output` is `()`, or an [`AckHandle`] when
 /// the event expects an ack. The markers only keep the blanket impls apart.
+///
+/// Socket.IO reserves `connect`, `connect_error`, `disconnect`,
+/// `disconnecting`, `newListener` and `removeListener`. The JavaScript server
+/// closes the whole connection if it receives one, so an event with such a
+/// name does not build.
+///
+/// ```rust,compile_fail
+/// # use sioc::prelude::*;
+/// #[derive(EventType, SerializePayload)]
+/// struct Disconnect;
+///
+/// let packet = Disconnect.prepare();
+/// ```
 pub trait Emit<A: AckMarker, B: BinaryMarker> {
     /// What [`emit`](crate::client::SocketSender::emit) returns.
     type Output;
@@ -88,11 +101,24 @@ where
     }
 }
 
+const fn is_reserved(name: &str) -> bool {
+    matches!(
+        name.as_bytes(),
+        b"connect"
+            | b"connect_error"
+            | b"disconnect"
+            | b"disconnecting"
+            | b"newListener"
+            | b"removeListener"
+    )
+}
+
 fn packet<E: EventType + SerializePayload>(
     event: &E,
     ack_tx: Option<oneshot::Sender<crate::packet::DynAck>>,
     attachments: Option<Vec<Bytes>>,
 ) -> Result<ClientPacket, PayloadError> {
+    const { assert!(!is_reserved(E::NAME), "Socket.IO reserves this event name") };
     Ok(ClientPacket::Event {
         payload: event_to_json(event)?.into(),
         ack_tx,
