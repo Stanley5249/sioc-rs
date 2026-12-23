@@ -94,6 +94,10 @@ impl Inbox {
 }
 
 impl Handle for Inbox {
+    fn auth(&self) -> ByteString {
+        ByteString::new()
+    }
+
     fn offer(&mut self, packet: ServerPacket) -> Result<(), ServerPacket> {
         if self.packets.len() == self.slots {
             return Err(packet);
@@ -260,9 +264,12 @@ impl World {
         }
     }
 
+    fn name(&self, name: usize) -> Option<&Name<Inbox, Message, Request>> {
+        self.core.names.iter().find(|of| of.ns == NAMES[name])
+    }
+
     pub fn inbox(&self, name: usize) -> Option<&Inbox> {
-        let socket = self.core.names.get(NAMES[name])?.socket.as_ref()?;
-        Some(&socket.handle)
+        Some(&self.name(name)?.socket.as_ref()?.handle)
     }
 
     fn session(&mut self) -> &mut Session {
@@ -280,7 +287,7 @@ impl World {
                 offer(self.core.client, Action::Connect(name));
                 continue;
             };
-            let socket = self.core.names[NAMES[name]].socket.as_ref().unwrap();
+            let socket = self.name(name).unwrap().socket.as_ref().unwrap();
             assert_eq!(socket.id, id, "the application lost its socket");
             let room = socket.unsent.len() < config.slots;
             offer(true, Action::Leave(name));
@@ -397,14 +404,10 @@ impl World {
                 assert_eq!(self.core, before);
             }
             Action::Read(name) => {
-                let socket = self
-                    .core
-                    .names
-                    .get_mut(NAMES[name])
-                    .unwrap()
-                    .socket
-                    .as_mut();
-                let packet = socket.unwrap().handle.packets.pop_front().unwrap();
+                let mut names = self.core.names.iter_mut();
+                let of_core = names.find(|of| of.ns == NAMES[name]).unwrap();
+                let inbox = &mut of_core.socket.as_mut().unwrap().handle;
+                let packet = inbox.packets.pop_front().unwrap();
                 self.questions[name] = packet.or(self.questions[name]);
             }
             Action::DropClient => self.core.drop_client(),
@@ -482,17 +485,15 @@ impl World {
     }
 
     fn submit(&mut self) {
-        let turn = self.core.turn.clone();
-        let ready = |name: &&str| self.core.names.get(*name).is_some_and(Name::ready);
-        let others_ready = NAMES.iter().filter(|name| turn != **name).any(ready);
-        let up = match self.core.next_message().expect("offered a message") {
+        let first = self.core.names.iter().find(|name| name.ready());
+        let first = first.expect("offered a message").ns.clone();
+        let up = match self.core.next_message().unwrap() {
             Write::Connect(..) => None,
             Write::Disconnect(_, receipt) => Some(Up::Disconnect { receipt }),
             Write::Message(message) => Some(Up::Message(message)),
         };
-        let took_turn = self.core.turn != turn;
-        assert!(took_turn || !others_ready, "a name took another's turn");
-        let name = usize::from(self.core.turn != NAMES[0]);
+        assert_eq!(self.core.names.last().unwrap().ns, first, "a stolen turn");
+        let name = usize::from(first != NAMES[0]);
         let up = up.unwrap_or_else(|| Up::Connect {
             socket: self.sockets[name].expect("only a socket connects"),
         });
@@ -515,7 +516,7 @@ impl World {
         let decoded = Decoder::default().add(ServerMessage::Text(text.into()));
         let (ns, decoded) = decoded.unwrap().unwrap();
         let before = self.inbox(name).cloned();
-        self.core.receive(&ns, decoded, || connection);
+        self.core.receive(&ns, decoded, connection);
         let changed = before.as_ref() != self.inbox(name) || self.core.held.is_some();
         let current = self.sockets[name] == Some(socket);
         assert!(current || !changed, "{packet:?} reached another socket");
@@ -580,7 +581,8 @@ impl World {
         let core = &self.core;
         let open = core.engine == Engine::Open;
         assert_eq!(open, self.session.is_some());
-        for (ns, name) in &core.names {
+        for name in &core.names {
+            let ns = &name.ns;
             let socket = name.socket.as_ref();
             assert!(socket.is_some() || name.wire != Wire::Idle, "{ns} leaked");
             assert!(open || name.wire == Wire::Idle, "{ns} outlived its session");
@@ -596,7 +598,9 @@ impl World {
             }
         }
         if let Some((ns, _)) = &core.held {
-            assert!(core.names[ns].socket.is_some(), "held for nobody");
+            let mut names = core.names.iter();
+            let owner = names.find(|name| name.ns == *ns);
+            assert!(owner.unwrap().socket.is_some(), "held for nobody");
         }
         assert!(!self.finished || core.names.is_empty() && core.held.is_none());
     }
@@ -612,7 +616,7 @@ impl World {
         };
         assert!(session.up.is_empty() && session.down.is_empty());
         for (name, id) in self.sockets.iter().enumerate() {
-            let Some(of_core) = self.core.names.get(NAMES[name]) else {
+            let Some(of_core) = self.name(name) else {
                 continue;
             };
             let Wire::Connected { acks, .. } = &of_core.wire else {
@@ -626,7 +630,7 @@ impl World {
 
     /// Situations that a run must reach, or its checks say little.
     fn situations(&self) -> [bool; 7] {
-        let wire = self.core.names.get(NAMES[0]).map(|name| &name.wire);
+        let wire = self.name(0).map(|name| &name.wire);
         let question = self.questions[0];
         [
             matches!(wire, Some(Wire::Connected { acks, .. }) if acks.len() == 2),
@@ -728,7 +732,7 @@ impl World {
     /// The fields of `State` in `spec/Sioc/Name.lean`, with a number for each
     /// constructor.
     fn spec(&self, name: usize) -> impl Hash + use<> {
-        let of_core = self.core.names.get(NAMES[name]);
+        let of_core = self.name(name);
         let socket = of_core.and_then(|name| name.socket.as_ref());
         let unsent = socket.iter().flat_map(|socket| &socket.unsent);
         let unsent: Vec<_> = unsent.map(|(message, _)| msg(message)).collect();

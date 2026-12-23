@@ -36,7 +36,7 @@ impl Shared {
                 Step::Wait if core.has_message() => match core.next_message().unwrap() {
                     Write::Connect(ns, _) => {
                         let connect = serde_json::from_str(r#"{"sid":""}"#).unwrap();
-                        core.receive(&ns, Decoded::Connect(connect), || 1);
+                        core.receive(&ns, Decoded::Connect(connect), 1);
                     }
                     Write::Message(()) => {}
                     Write::Disconnect(_, receipt) => core.processed(receipt),

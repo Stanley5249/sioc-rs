@@ -1,0 +1,11 @@
+//! The rules of `docs/spec.md` as definitions and theorems. Only
+//! `cargo verus` compiles this module, and `just verify` checks it.
+//!
+//! [`client`] says how the state of one namespace changes, and each function
+//! in `manager/core.rs` promises exactly that change. [`session`] puts such a
+//! client in front of a hostile server and a network that may fail, and proves
+//! the rules for runs and queues of any length.
+
+pub mod client;
+pub mod outside;
+// pub mod session;

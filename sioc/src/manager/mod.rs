@@ -5,6 +5,8 @@
 
 mod backoff;
 mod core;
+#[cfg(verus_only)]
+mod proof;
 
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -71,6 +73,10 @@ impl Drop for Waiter {
 }
 
 impl self::core::Handle for Handle {
+    fn auth(&self) -> ByteString {
+        self.auth.clone()
+    }
+
     fn offer(&mut self, packet: ServerPacket) -> Result<(), ServerPacket> {
         match self.packet_tx.try_send(packet) {
             Err(mpsc::error::TrySendError::Full(packet)) => Err(packet),
@@ -280,7 +286,7 @@ where
                     decoder: Decoder::default(),
                 });
             }
-            Event::Packet(ns, packet) => shared.lock().receive(&ns, packet, new_connection),
+            Event::Packet(ns, packet) => shared.lock().receive(&ns, packet, new_connection()),
             Event::Receipt(receipt) => shared.lock().processed(receipt),
             Event::Writable(permit) => {
                 if let Some(write) = shared.lock().next_message() {
@@ -318,14 +324,14 @@ fn ended(result: Result<Result<(), SessionError>, JoinError>) -> SessionError {
     }
 }
 
-fn encode(write: Write<'_, Handle, Message>) -> ClientMessage {
+fn encode(write: Write<Message>) -> ClientMessage {
     let control = |kind, ns: &str, data: &str, receipt| ClientMessage {
         text: parser::encode(kind, ns, 0, None, data),
         attachments: Vec::new(),
         receipt,
     };
     match write {
-        Write::Connect(ns, handle) => control(parser::CONNECT, &ns, &handle.auth, None),
+        Write::Connect(ns, auth) => control(parser::CONNECT, &ns, &auth, None),
         Write::Disconnect(ns, receipt) => control(parser::DISCONNECT, &ns, "", Some(receipt)),
         Write::Message(message) => message.packet,
     }

@@ -6,6 +6,8 @@ use bytestring::ByteString;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use thiserror::Error;
+#[cfg(verus_only)]
+use vstd::prelude::*;
 
 use crate::ack::AckSender;
 
@@ -84,6 +86,7 @@ impl DynEvent {
 /// server may count ack ids per connection, so a reply on a later connection
 /// could answer a different request.
 #[derive(Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(verus_only, verus_verify)]
 pub struct DynAckId {
     pub(crate) id: u64,
     /// The connection that delivered the event, 0 for an id from

@@ -20,9 +20,9 @@ const LENGTH: usize = 5;
 
 /// What both cores must agree on. Their numbers and packets differ.
 fn state<H: Handle, M, W: Waiter>(core: &Core<H, M, W>) -> String {
-    let names = core.names.iter().map(|(ns, name)| {
+    let names = core.names.iter().map(|name| {
         let unsent = name.socket.as_ref().map(|socket| socket.unsent.len());
-        (ns, unsent, wire_number(&name.wire))
+        (&name.ns, unsent, wire_number(&name.wire))
     });
     let held = core.held.as_ref().map(|(ns, _)| ns);
     format!("{:?} {held:?} {:?}", core.engine, names.collect::<Vec<_>>())

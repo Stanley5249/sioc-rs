@@ -1,4 +1,18 @@
 #![doc = include_str!("../README.md")]
+#![cfg_attr(
+    verus_only,
+    feature(allocator_ext, proc_macro_hygiene, sized_hierarchy)
+)]
+
+/// Proof steps inside functions, which an ordinary build skips.
+#[cfg(not(verus_only))]
+macro_rules! proof {
+    ($($tokens:tt)*) => {};
+}
+#[cfg(not(verus_only))]
+macro_rules! proof_decl {
+    ($($tokens:tt)*) => {};
+}
 
 pub mod ack;
 pub mod binary;
@@ -12,6 +26,8 @@ pub mod payload;
 mod engine;
 mod manager;
 mod parser;
+#[cfg(verus_only)]
+mod spec;
 
 /// The Socket.IO protocol revision this crate speaks, over Engine.IO
 /// revision 4.

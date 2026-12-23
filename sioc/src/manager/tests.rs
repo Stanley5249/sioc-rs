@@ -533,7 +533,7 @@ async fn abandoned_requests_do_not_pile_up() {
         session.next().await.unwrap();
     }
     let core = rig.client.shared.0.lock();
-    let Wire::Connected { acks, .. } = &core.names["/a"].wire else {
+    let Wire::Connected { acks, .. } = &core.names[0].wire else {
         panic!("the namespace is connected");
     };
     assert!((1..=64).contains(&acks.len()), "{} waiters", acks.len());
