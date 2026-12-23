@@ -17,11 +17,11 @@ macro_rules! proof_decl {
 /// A closure with a contract, which an ordinary build skips. Stable Rust takes
 /// no attribute on a closure.
 macro_rules! contract {
-    ([$($contract:tt)*] |$arg:ident: $ty:ty| -> $out:ty $body:block) => {{
+    ([$($contract:tt)*] |$($arg:ident: $ty:ty),+| -> $out:ty $body:block) => {{
         #[cfg(verus_only)]
-        let closure = #[vstd::prelude::verus_spec($($contract)*)] |$arg: $ty| -> $out { $body };
+        let closure = #[vstd::prelude::verus_spec($($contract)*)] |$($arg: $ty),+| -> $out { $body };
         #[cfg(not(verus_only))]
-        let closure = |$arg: $ty| -> $out { $body };
+        let closure = |$($arg: $ty),+| -> $out { $body };
         closure
     }};
 }

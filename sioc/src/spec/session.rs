@@ -60,6 +60,8 @@ pub struct State {
     pub connection: u64,
     /// How many packets the client accepted.
     pub accepted: nat,
+    /// The client sent no packet with this number or a later one.
+    pub sent: nat,
     /// The server handled no packet with this number or a later one.
     pub served: nat,
     /// Nothing went wrong: no lost connection, no server that ended or refused
@@ -112,6 +114,7 @@ impl State {
             owner: 0,
             connection: 0,
             accepted: 0,
+            sent: 0,
             served: 0,
             calm: true,
         }
@@ -161,7 +164,8 @@ impl State {
                         let owner = client.socket->0;
                         State { client, owner, up: self.up.push(Up::Connect(owner)), ..self }
                     },
-                    Out::Message(msg) => State { client, up: self.up.push(Up::Msg(msg)), ..self },
+                    Out::Message(msg) =>
+                        State { client, up: self.up.push(Up::Msg(msg)), sent: msg.number + 1, ..self },
                     Out::Disconnect(_) => State { client, up: self.up.push(Up::Disconnect), ..self },
                 }
             },
@@ -179,6 +183,7 @@ impl State {
                 member: if self.acknowledges(receipt) { Member::Absent } else { self.member },
                 ..self
             },
+            // What still arrives later belongs to the old socket of the server.
             Label::Lose => State {
                 client: client.lose(),
                 up: Seq::empty(),
