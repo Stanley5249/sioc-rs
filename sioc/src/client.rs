@@ -474,8 +474,9 @@ impl Inner {
         &self,
         payload: &str,
         attachments: Vec<Bytes>,
-        DynAckId { id, connection }: DynAckId,
+        id: DynAckId,
     ) -> Result<(), SocketError> {
+        let (id, connection) = id.into_parts();
         let payload = Payload::new(payload, attachments, false)?;
         // The buffer may stay full across a reconnection, which leaves the
         // reply without a recipient.

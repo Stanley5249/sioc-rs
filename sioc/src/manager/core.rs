@@ -301,7 +301,7 @@ impl<H: Handle, M, W: Waiter> Name<H, M, W> {
             }
             (Decoded::Event(mut event), Wire::Connected { connection, .. }) => {
                 if let Some(id) = &mut event.id {
-                    id.connection = *connection;
+                    id.received_on(*connection);
                 }
                 Some(ServerPacket::Event(event))
             }

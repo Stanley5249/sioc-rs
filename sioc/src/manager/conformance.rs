@@ -47,7 +47,7 @@ impl Handle for Inbox {
             return Err(packet);
         }
         self.packets.push_back(match packet {
-            ServerPacket::Event(event) => event.id.map(|id| id.connection),
+            ServerPacket::Event(event) => event.id.map(|id| id.into_parts().1),
             ServerPacket::Connect(_) => None,
         });
         Ok(())

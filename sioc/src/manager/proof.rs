@@ -70,8 +70,8 @@ pub(crate) open spec fn shown(packet: Decoded, connection: u64, out: ServerPacke
         (Decoded::Event(event), ServerPacket::Event(shown)) => {
             &&& shown.payload == event.payload && shown.attachments == event.attachments
             &&& event.id is Some <==> shown.id is Some
-            &&& event.id is Some ==> shown.id->0.id == event.id->0.id
-                && shown.id->0.connection == connection
+            &&& event.id is Some ==> shown.id->0.wire() == event.id->0.wire()
+                && shown.id->0.asker() == connection
         },
         _ => false,
     }
