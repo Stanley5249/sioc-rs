@@ -83,3 +83,87 @@ pub(crate) fn push_base64(text: &mut String, bytes: &Bytes) {
 pub(crate) fn from_base64(text: &str) -> Option<Bytes> {
     BASE64_STANDARD.decode(text).ok().map(Bytes::from)
 }
+
+/// Compares each function that the proofs trust with the definition in
+/// `spec/wire.rs`, written out by hand.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Texts of up to `len` characters that matter to a codec, and one that
+    /// takes four bytes.
+    fn texts(len: usize) -> Vec<String> {
+        let mut texts = vec![String::new()];
+        let mut start = 0;
+        for _ in 0..len {
+            let end = texts.len();
+            for at in start..end {
+                for next in ['0', '7', '9', ',', '-', '/', ' ', '\x1e', '🦀'] {
+                    texts.push(format!("{}{next}", texts[at]));
+                }
+            }
+            start = end;
+        }
+        texts
+    }
+
+    fn until(text: &str, stops: impl Fn(char) -> bool) -> (String, Vec<char>) {
+        let chars: Vec<_> = text.chars().collect();
+        let at = chars.iter().position(|&c| stops(c)).unwrap_or(chars.len());
+        (chars[..at].iter().collect(), chars[at..].to_vec())
+    }
+
+    #[test]
+    fn texts_split_as_the_specification_says() {
+        for text in texts(4) {
+            let (before, rest) = until(&text, |c| c == ',');
+            let after = rest.get(1..).map(String::from_iter);
+            let expected = after.as_ref().map(|after| (&*before, &**after));
+            assert_eq!(cut(&text, ','), expected, "{text:?}");
+
+            let (lead, rest) = until(&text, |c| !c.is_ascii_digit());
+            let rest = String::from_iter(rest);
+            assert_eq!(digits(&text), (&*lead, &*rest), "{text:?}");
+
+            let (_, rest) = until(&text, |c| c != ' ');
+            assert_eq!(trim(&text), String::from_iter(rest), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn numbers_read_and_write_as_the_specification_says() {
+        for (text, expected) in [
+            ("", None),
+            ("0", Some(0)),
+            ("007", Some(7)),
+            ("18446744073709551615", Some(u64::MAX)),
+            ("18446744073709551616", None),
+        ] {
+            assert_eq!(number(text), expected, "{text:?}");
+        }
+        for number in [0, 9, 10, 1_000_203, u64::MAX] {
+            let mut digits = Vec::new();
+            let mut rest = number;
+            while digits.is_empty() || rest > 0 {
+                digits.insert(0, char::from(b'0' + (rest % 10) as u8));
+                rest /= 10;
+            }
+            let mut text = "a".to_owned();
+            push_number(&mut text, number);
+            assert_eq!(text[1..], String::from_iter(digits));
+        }
+    }
+
+    /// `from_base64` promises that its text is the only one for these bytes.
+    #[test]
+    fn base64_has_one_text_for_the_same_bytes() {
+        for bytes in [&b""[..], b"a", b"ab", b"abc", &[0xfb, 0xff]] {
+            let mut text = String::new();
+            push_base64(&mut text, &Bytes::copy_from_slice(bytes));
+            assert_eq!(from_base64(&text).as_deref(), Some(bytes));
+        }
+        for text in ["YQ", "YR==", "YQ==\n", "-_8=", "Y Q=="] {
+            assert_eq!(from_base64(text), None, "{text:?}");
+        }
+    }
+}
