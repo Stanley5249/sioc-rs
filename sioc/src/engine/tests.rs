@@ -126,6 +126,14 @@ async fn messages_pings_and_close_cross_the_websocket() {
 }
 
 #[tokio::test]
+async fn the_queues_hold_as_much_as_configured() {
+    let (engine, _server) = serve_with(handshake_packet(60_000, 60_000), 3).await;
+    let engine = engine.unwrap();
+    assert_eq!(engine.client_tx.max_capacity(), 3);
+    assert_eq!(engine.server_rx.max_capacity(), 3);
+}
+
+#[tokio::test]
 async fn the_handshake_needs_an_open_packet() {
     let (engine, _server) = serve("4hello".into()).await;
     assert!(matches!(engine, Err(SessionError::Protocol(_))));
