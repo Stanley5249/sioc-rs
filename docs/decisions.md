@@ -79,6 +79,8 @@ This repository records the current decisions. The cited issues, pull requests a
 - Recipes skip lockfile flags, and CI enforces every lockfile. Public recipes take no arguments, because a variadic recipe consumes the recipe names after it.
 - CI runs tools directly. Raw commands show exactly what runs, use annotated output, and split into parallel jobs without a Rust toolchain for the Python and JavaScript checks.
 - The MSRV job also checks the published crates against the latest dependency versions. The MSRV-aware lockfile kept an older `bytestring` and hid that a new dependent needed a newer Rust.
+- `manager/model.rs` runs random sequences of `Core` calls against a strict server. Handles and the driver change the core one locked transition at a time, so a sequence stands for any interleaving of them. Hand-written scenarios had missed the CONNECT that overtook a DISCONNECT. A seeded loop over `fastrand` needs no new dependency, and most sequences are too short to need shrinking.
+- [Shuttle](https://github.com/awslabs/shuttle) checked the driver's wakeups outside the repository and found no fault. Running it here needs renamed Tokio crates in the source and a cold build of minutes. In `shuttle-tokio-impl-inner` 0.1.8, a cancelled `reserve_owned` also keeps its channel open, which looks like a deadlock in the manager.
 - The integration tests share one binary, and trybuild runs only on Linux. Each test binary linked the whole client again, and trybuild took minutes on a cold Windows runner for errors that match on every platform.
 
 [a0d9a07]: https://github.com/Stanley5249/sioc-rs/commit/a0d9a07
