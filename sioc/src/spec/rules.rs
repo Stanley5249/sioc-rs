@@ -2,7 +2,7 @@
 
 use vstd::prelude::*;
 
-use super::client::{Kind, Wire, stays};
+use super::client::{Kind, Out, Wire, stays};
 use super::invariant::{inv_init, inv_next, kept};
 use super::session::{Down, Label, Member, Msg, State, Up};
 
@@ -42,13 +42,25 @@ proof fn holds(labels: Seq<Label>)
     }
 }
 
-proof fn inv(s: State)
+pub proof fn inv(s: State)
     requires
         reachable(s),
     ensures
         s.inv(),
 {
     holds(choose|labels| run(labels) == Some(s));
+}
+
+pub proof fn reaches(s: State, label: Label)
+    requires
+        reachable(s),
+        s.enabled(label),
+    ensures
+        reachable(s.next(label)),
+{
+    let labels = choose|labels| run(labels) == Some(s);
+    assert(labels.push(label).drop_last() =~= labels);
+    assert(run(labels.push(label)) == Some(s.next(label)));
 }
 
 /// P1, P2, C1, C2 and C3: what the server may rely on. It either ended the name
@@ -84,14 +96,19 @@ pub proof fn socket_gets_its_own(s: State, connection: u64)
     inv(s);
 }
 
-/// A2: whatever the server gets next was accepted after all that it got before,
-/// so it sees the order of `emit` and nothing twice.
+/// A2: whatever leaves next was accepted after all that left before, on any
+/// connection, and so was what the server gets next.
 pub proof fn in_order_at_most_once(s: State, label: Label)
     requires
         reachable(s),
         s.enabled(label),
     ensures
+        s.next(label).sent >= s.sent,
         s.next(label).served >= s.served,
+        label is Write ==> match s.client.write(label->Write_0).1 {
+            Out::Message(msg) => s.sent <= msg.number < s.next(label).sent,
+            _ => true,
+        },
         label is Serve && s.up.first() is Msg ==> {
             let number = s.up.first()->Msg_0.number;
             s.served <= number < s.next(label).served && number < s.accepted
@@ -208,28 +225,6 @@ pub proof fn settled(s: State)
     assert(!progress(s, Label::Forget));
     if s.client.wire is Disconnecting {
         assert(!progress(s, Label::Receipt(s.client.wire->Disconnecting_0)));
-    }
-}
-
-/// Every name of a client goes through a run of its own, because a step of the
-/// client changes each name as one of its own steps would, or not at all.
-pub open spec fn together(old: spec_fn(Seq<char>) -> State, new: spec_fn(Seq<char>) -> State) -> bool {
-    forall|ns| #[trigger] new(ns) == old(ns)
-        || exists|label| #[trigger] old(ns).enabled(label) && new(ns) == old(ns).next(label)
-}
-
-pub proof fn each_name(old: spec_fn(Seq<char>) -> State, new: spec_fn(Seq<char>) -> State, ns: Seq<char>)
-    requires
-        reachable(old(ns)),
-        together(old, new),
-    ensures
-        reachable(new(ns)),
-{
-    if new(ns) != old(ns) {
-        let label = choose|label| #[trigger] old(ns).enabled(label) && new(ns) == old(ns).next(label);
-        let labels = choose|labels| run(labels) == Some(old(ns));
-        assert(labels.push(label).drop_last() =~= labels);
-        assert(run(labels.push(label)) == Some(new(ns)));
     }
 }
 
