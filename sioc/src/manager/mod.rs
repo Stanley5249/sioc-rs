@@ -244,4 +244,6 @@ async fn deliver(
 }
 
 #[cfg(test)]
+mod model;
+#[cfg(test)]
 mod tests;

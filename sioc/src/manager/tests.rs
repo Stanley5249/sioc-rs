@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use bytestring::ByteString;
+use futures_util::FutureExt;
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::task::AbortOnDropHandle;
@@ -73,7 +74,7 @@ impl Rig {
             client_rx,
             server_tx,
             receipts_tx,
-            _end: end,
+            end,
         }
     }
 
@@ -101,7 +102,7 @@ struct Session {
     client_rx: mpsc::Receiver<ClientMessage>,
     server_tx: mpsc::Sender<ServerMessage>,
     receipts_tx: watch::Sender<u64>,
-    _end: oneshot::Sender<()>,
+    end: oneshot::Sender<()>,
 }
 
 impl Session {
@@ -124,9 +125,12 @@ impl Session {
         self.server_tx.send(message).await.unwrap();
     }
 
-    /// Checks that the client closed the engine after what it sent.
+    /// Checks that the client closed the engine after what it sent, and
+    /// lets the session finish instead of aborting it.
     async fn expect_closed(&mut self) {
         assert_eq!(self.next().await, None);
+        settle().await;
+        assert!(!self.end.is_closed(), "the client aborted the session");
     }
 
     async fn expect_quiet(&mut self) {
@@ -368,7 +372,9 @@ async fn a_client_disconnect_flushes_then_closes_the_engine() {
 
     // The name is free again, and a new engine opens for it.
     let (_tx, _rx) = rig.client.connect("/a").unwrap();
-    rig.accept().await.expect("0/a,").await;
+    let mut session = rig.accept().await;
+    session.expect("0/a,").await;
+    session.expect_quiet().await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -462,10 +468,16 @@ async fn namespaces_end_when_reconnection_is_off_or_gives_up() {
     };
     let mut rig = Rig::with(Some(reconnection), ChannelConfig::default());
     let (tx, mut rx) = rig.client.connect("/").unwrap();
-    for _ in 0..3 {
+    let fail = async |rig: &mut Rig| {
         let failure = Err(TerminalError::HandshakeTimeout.into());
         assert!(rig.attempt().await.send(failure).is_ok());
-    }
+    };
+    // A handshake restores both attempts, and losing its session uses one.
+    fail(&mut rig).await;
+    fail(&mut rig).await;
+    drop(rig.accept().await);
+    fail(&mut rig).await;
+    fail(&mut rig).await;
     assert!(within(rx.recv()).await.is_none());
     within(tx.closed()).await;
 
@@ -496,6 +508,7 @@ async fn the_client_ends_with_its_last_namespace() {
     drop(tx);
     session.expect("1").await;
     session.expect_closed().await;
+    assert!(!join.is_finished(), "a closing engine keeps the client");
     drop(session);
     within(join).await.unwrap();
 }
@@ -577,6 +590,37 @@ async fn a_waiting_reply_wakes_on_session_loss_even_if_the_buffer_stays_full() {
     );
     drop(session);
     assert!(matches!(within(reply).await, Err(SocketError::Closed)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waiting_event_fails_at_disconnect_even_if_the_transport_stalls() {
+    let mut rig = Rig::with(Some(ReconnectionConfig::default()), ChannelConfig::from(1));
+    let (tx, _rx, _session) = rig.confirmed("/").await;
+    tx.send(event("[1]")).await.unwrap();
+    tx.send(event("[2]")).await.unwrap();
+    let mut waiting = Box::pin(tx.send(event("[3]")));
+    assert!((&mut waiting).now_or_never().is_none());
+    tx.disconnect();
+    assert!(matches!(within(waiting).await, Err(SocketError::Closed)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_packet_takes_room_made_as_the_session_ends() {
+    // The driver picks at random which of the two it sees first.
+    for _ in 0..16 {
+        let mut rig = Rig::with(None, ChannelConfig::from(1));
+        let (_tx, mut rx, session) = rig.confirmed("/").await;
+        session.send("2[1]").await;
+        session.send("2[2]").await;
+        settle().await;
+        // The session task ends, this one makes room, then the driver runs.
+        drop(session);
+        let read = tokio::spawn(async move { (rx.try_recv(), rx) });
+        let (first, mut rx) = read.await.unwrap();
+        assert!(matches!(first, Ok(ServerPacket::Event(e)) if e.payload == "[1]"));
+        assert_eq!(next_event(&mut rx).await.payload, "[2]");
+        assert!(rx.recv().await.is_none());
+    }
 }
 
 #[tokio::test(start_paused = true)]
