@@ -24,6 +24,7 @@ concurrency:
 # actions-rust-lang/setup-rust-toolchain reads rust-toolchain.toml, caches
 # with rust-cache, annotates cargo and rustfmt output, and sets
 # CARGO_BUILD_WARNINGS=deny, which fails clippy and rustdoc on warnings.
+# setup-pixi installs every other tool.
 jobs:
   format:
     timeout-minutes: 10
@@ -36,9 +37,10 @@ jobs:
           toolchain: nightly-2026-12-10
           components: rustfmt
           cache: false
-      - uses: taiki-e/install-action@v2
+      - uses: prefix-dev/setup-pixi@v0.11.4
         with:
-          tool: just
+          run-install: false
+          global-environments: just
       - run: cargo fmt --all --check
       - if: ${{ !cancelled() }}
         run: just --fmt --check && just --fmt --check --justfile examples/justfile
@@ -51,9 +53,10 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           cache-save-if: ${{ env.CACHE_SAVE }}
-      - uses: taiki-e/install-action@v2
+      - uses: prefix-dev/setup-pixi@v0.11.4
         with:
-          tool: cargo-deny
+          run-install: false
+          global-environments: cargo-deny
       - run: cargo clippy --locked --workspace --all-targets
       - if: ${{ !cancelled() }}
         run: cargo clippy --locked --workspace --all-targets --all-features
@@ -74,7 +77,10 @@ jobs:
       UV_LOCKED: 1
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v7
+      - uses: prefix-dev/setup-pixi@v0.11.4
+        with:
+          run-install: false
+          global-environments: uv
       - run: uv run ruff format --check
       - if: ${{ !cancelled() }}
         run: uv run ruff check --output-format=github
@@ -86,7 +92,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: oven-sh/setup-bun@v2
+      - uses: prefix-dev/setup-pixi@v0.11.4
+        with:
+          run-install: false
+          global-environments: bun
       - run: bun ci
       - run: bun run oxfmt --check
       # .oxlintrc.json enables type-aware rules and denies warnings.
@@ -127,10 +136,12 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           cache-save-if: ${{ env.CACHE_SAVE }}
-      - uses: oven-sh/setup-bun@v2
-      - uses: taiki-e/install-action@v2
+      - uses: prefix-dev/setup-pixi@v0.11.4
         with:
-          tool: cargo-nextest
+          run-install: false
+          global-environments: |
+            bun
+            cargo-nextest
       - run: bun ci
       # This enables every ignored test, so review new ones before adding them.
       - run: cargo nextest run --locked --workspace --all-targets --run-ignored all ${{ matrix.filter }}
@@ -146,10 +157,13 @@ jobs:
         with:
           components: llvm-tools-preview
           cache-save-if: ${{ env.CACHE_SAVE }}
-      - uses: taiki-e/install-action@v2
+      - uses: prefix-dev/setup-pixi@v0.11.4
         with:
-          tool: cargo-llvm-cov, cargo-nextest
-      - uses: oven-sh/setup-bun@v2
+          run-install: false
+          global-environments: |
+            bun
+            cargo-llvm-cov
+            cargo-nextest
       - run: bun ci
       # trybuild compiles in child processes, which add no coverage.
       - run: cargo llvm-cov nextest --locked --workspace --all-targets --run-ignored all --lcov --output-path lcov.info -E 'not test(misused_derives_point_at_the_mistake)'
