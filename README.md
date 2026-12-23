@@ -101,6 +101,7 @@ println!("count: {}", reply.payload.0);
 
 - [Examples](examples/README.md)
 - [Protocol compatibility](docs/parity.md)
+- [Design](docs/design.md)
 - [Contributing](CONTRIBUTING.md)
 
 ## Origin
