@@ -628,14 +628,21 @@ impl SocketSender {
     /// # Errors
     ///
     /// Returns [`SocketError::InvalidPayload`] if the protocol does not allow
-    /// the payload, or any error of the typed methods.
+    /// the payload or reserves the event name, or any error of the typed
+    /// methods.
     pub async fn send(&self, packet: ClientPacket) -> Result<(), SocketError> {
         match packet {
             ClientPacket::Event {
                 payload,
                 ack_tx,
                 attachments,
-            } => self.inner.event(&payload, attachments, ack_tx).await,
+            } => {
+                // Typed events check their name when they compile.
+                if crate::payload::event_name(&payload).is_ok_and(|name| is_reserved(&name)) {
+                    return Err(SocketError::InvalidPayload);
+                }
+                self.inner.event(&payload, attachments, ack_tx).await
+            }
             ClientPacket::Ack {
                 payload,
                 id,

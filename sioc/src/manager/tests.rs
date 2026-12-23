@@ -243,7 +243,11 @@ async fn a_confirmed_namespace_exchanges_events_and_acks() {
         r#"51-/a,["blob",{"_placeholder":true,"num":0}]"#
     );
     assert_eq!(message.attachments, [Bytes::from_static(b"x")]);
-    for payload in [r#"["blob",{"_placeholder":true,"num":1}]"#, "[]"] {
+    for payload in [
+        r#"["blob",{"_placeholder":true,"num":1}]"#,
+        "[]",
+        r#" ["\u0064isconnect"]"#,
+    ] {
         let invalid = ClientPacket::Event {
             payload: payload.into(),
             ack_tx: None,
