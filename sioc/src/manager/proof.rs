@@ -315,6 +315,20 @@ impl<H, M, W> Core<H, M, W> {
     }
 }
 
+/// A1: whenever another name goes first, a name that waits moves up one place.
+/// New names start last, so fewer names than there are go before it.
+pub(crate) proof fn turn_comes<H, M, W>(old: Core<H, M, W>, new: Core<H, M, W>, out: Write<M>, first: int, at: int)
+    requires
+        old.first_ready(first),
+        new.took_turn(old, first, out),
+        0 <= at < old.names@.len() && at != first,
+        old.names@[at]@.ready(),
+    ensures
+        first < at,
+        new.names@[at - 1] == old.names@[at],
+{
+}
+
 pub(crate) broadcast proof fn view_push<M, W>(items: Seq<(M, Kind<W>)>, next: (M, Kind<W>))
     ensures
         #[trigger] view(items.push(next)) == view(items).push(item(next)),
