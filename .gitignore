@@ -5,6 +5,9 @@
 # Rust Artifacts
 target/
 
+# Lean
+.lake/
+
 # Python
 .venv/
 __pycache__/

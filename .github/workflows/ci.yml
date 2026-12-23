@@ -137,6 +137,32 @@ jobs:
       - if: ${{ !cancelled() }}
         run: cargo test --locked --workspace --doc
 
+  # docs/spec.md lists what each step shows. Keep in sync with `just prove`.
+  prove:
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    env:
+      SIOC_STEPS: ${{ github.workspace }}/target/proof
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache-save-if: ${{ env.CACHE_SAVE }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - run: cargo nextest run --locked --release -p sioc --lib --run-ignored all --ignore-default-filter -E 'test(/^manager::(checker|wake)::/)'
+      - run: |
+          curl -sSf https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - run: lake build && lake exe refine "$SIOC_STEPS"
+        working-directory: spec
+      - run: |
+          curl -sSfLO https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers auto -lncheck final Client.tla
+        if: ${{ !cancelled() }}
+        working-directory: spec
+
   coverage:
     timeout-minutes: 30
     runs-on: ubuntu-latest
@@ -160,7 +186,7 @@ jobs:
 
   release:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [format, rust-lint, python, js, msrv, test]
+    needs: [format, rust-lint, python, js, msrv, test, prove]
     runs-on: ubuntu-latest
     environment: publish
     permissions:
