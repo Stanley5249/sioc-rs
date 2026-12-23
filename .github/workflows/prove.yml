@@ -27,12 +27,10 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           cache-save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
-      - run: cargo nextest run --locked --release -p sioc --lib --run-ignored all --ignore-default-filter -E 'test(/^manager::wake::/)'
       - uses: prefix-dev/setup-pixi@v0.11.4
         with:
           manifest-path: spec/pixi.toml
           locked: true
+          global-environments: cargo-nextest
+      - run: cargo nextest run --locked --release -p sioc --lib --run-ignored all --ignore-default-filter -E 'test(/^manager::wake::/)'
       - run: pixi run --locked --manifest-path spec/pixi.toml verus

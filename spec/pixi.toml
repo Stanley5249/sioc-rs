@@ -13,6 +13,10 @@ verus = { path = "tools/verus" }
 [activation.env]
 VERUS_USE_RUSTUP = "0"
 
+# Rustup would tell Verus where the compiler's libraries are.
+[target.linux-64.activation.env]
+LD_LIBRARY_PATH = "$CONDA_PREFIX/lib"
+
 # `focus` proves this crate and trusts the proofs that vstd was released with.
 [tasks.verus]
 cmd = "$CONDA_PREFIX/share/verus/cargo-verus verus focus -p sioc --no-default-features --target-dir target/verus --lib"
