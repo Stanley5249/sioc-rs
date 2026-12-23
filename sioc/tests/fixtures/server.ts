@@ -20,7 +20,7 @@ interface ClientToServer {
 
 interface ServerToClient {
   item: (seq: number) => void;
-  blob: (data: Buffer) => void;
+  blob: (data: Buffer, ack: (data: Buffer) => void) => void;
   gone: () => void;
   question: (n: number, ack: (answer: number) => void) => void;
   upgraded: () => void;
@@ -85,7 +85,8 @@ sio.on("connection", (socket) => {
   });
 
   socket.on("blob", (data, ack) => {
-    socket.emit("blob", data);
+    // Reports the size of the client's binary answer.
+    socket.emit("blob", data, (answer) => socket.emit("item", answer.length));
     ack(data);
   });
 

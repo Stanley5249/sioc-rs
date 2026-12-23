@@ -10,20 +10,24 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use bytestring::ByteString;
+use futures_util::FutureExt;
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::client::{ChannelConfig, Client, ReconnectionConfig, SocketReceiver, SocketSender};
 use crate::engine::{ClientMessage, Engine, ServerMessage};
-use crate::error::{SessionError, SocketError, TerminalError, TryRecvError};
+use crate::error::{AckError, CloseReason, SessionError, SocketError, TerminalError, TryRecvError};
 use crate::manager::Backoff;
+use crate::manager::core::Wire;
 use crate::packet::{ClientPacket, DynAck, ServerPacket};
+
+pub type Ack = oneshot::Receiver<Result<DynAck, AckError>>;
 
 type Attempt = oneshot::Sender<Result<Engine, SessionError>>;
 
-struct Rig {
-    client: Client,
+pub struct Rig {
+    pub client: Client,
     attempts: mpsc::UnboundedReceiver<Attempt>,
 }
 
@@ -32,7 +36,7 @@ impl Rig {
         Self::with(Some(ReconnectionConfig::default()), ChannelConfig::from(4))
     }
 
-    fn with(reconnection: Option<ReconnectionConfig>, channels: ChannelConfig) -> Self {
+    pub fn with(reconnection: Option<ReconnectionConfig>, channels: ChannelConfig) -> Self {
         let (attempts_tx, attempts) = mpsc::unbounded_channel();
         let connect = move || {
             let (tx, rx) = oneshot::channel();
@@ -53,7 +57,7 @@ impl Rig {
             .expect("the client tries to connect")
     }
 
-    async fn accept(&mut self) -> Session {
+    pub async fn accept(&mut self) -> Session {
         let (tx, client_rx) = mpsc::channel(1);
         let (server_tx, rx) = mpsc::channel(4);
         let (receipts_tx, receipts) = watch::channel(0);
@@ -73,7 +77,7 @@ impl Rig {
             client_rx,
             server_tx,
             receipts_tx,
-            _end: end,
+            end,
         }
     }
 
@@ -97,16 +101,16 @@ impl Rig {
 }
 
 /// One engine session from the server's side, which ends when dropped.
-struct Session {
+pub struct Session {
     client_rx: mpsc::Receiver<ClientMessage>,
-    server_tx: mpsc::Sender<ServerMessage>,
+    pub server_tx: mpsc::Sender<ServerMessage>,
     receipts_tx: watch::Sender<u64>,
-    _end: oneshot::Sender<()>,
+    end: oneshot::Sender<()>,
 }
 
 impl Session {
     /// Reads the next message and processes it at once.
-    async fn next(&mut self) -> Option<ClientMessage> {
+    pub async fn next(&mut self) -> Option<ClientMessage> {
         let message = within(self.client_rx.recv()).await;
         if let Some(receipt) = message.as_ref().and_then(|message| message.receipt) {
             let _ = self.receipts_tx.send(receipt);
@@ -119,14 +123,17 @@ impl Session {
         assert_eq!(message.text, text);
     }
 
-    async fn send(&self, text: &str) {
+    pub async fn send(&self, text: &str) {
         let message = ServerMessage::Text(ByteString::from(text));
         self.server_tx.send(message).await.unwrap();
     }
 
-    /// Checks that the client closed the engine after what it sent.
+    /// Checks that the client closed the engine after what it sent, and
+    /// lets the session finish instead of aborting it.
     async fn expect_closed(&mut self) {
         assert_eq!(self.next().await, None);
+        settle().await;
+        assert!(!self.end.is_closed(), "the client aborted the session");
     }
 
     async fn expect_quiet(&mut self) {
@@ -142,26 +149,38 @@ async fn within<F: Future>(future: F) -> F::Output {
 }
 
 /// Lets every task run until it waits.
-async fn settle() {
+pub async fn settle() {
     tokio::time::sleep(Duration::from_millis(1)).await;
 }
 
-fn event(payload: &str) -> ClientPacket {
+pub fn event(payload: &str) -> ClientPacket {
     ClientPacket::Event {
         payload: payload.to_owned().into(),
         ack_tx: None,
-        attachments: None,
+        attachments: Vec::new(),
     }
 }
 
-fn event_with_ack(payload: &str) -> (ClientPacket, oneshot::Receiver<DynAck>) {
+pub fn event_with_ack(payload: &str) -> (ClientPacket, Ack) {
     let (tx, rx) = oneshot::channel();
     let packet = ClientPacket::Event {
         payload: payload.to_owned().into(),
         ack_tx: Some(tx),
-        attachments: None,
+        attachments: Vec::new(),
     };
     (packet, rx)
+}
+
+async fn acked(ack: Ack) -> Result<ByteString, AckError> {
+    within(ack).await.unwrap().map(|ack| ack.payload)
+}
+
+/// The connection failure that ended the namespace.
+fn failure(rx: &SocketReceiver) -> Option<TerminalError> {
+    match rx.close_reason() {
+        Some(CloseReason::Connection(error)) => Some(*error),
+        _ => None,
+    }
 }
 
 async fn next_event(rx: &mut SocketReceiver) -> crate::packet::DynEvent {
@@ -198,16 +217,16 @@ async fn a_confirmed_namespace_exchanges_events_and_acks() {
 
     let (packet, ack) = event_with_ack(r#"["ask"]"#);
     tx.send(packet).await.unwrap();
-    session.expect(r#"2/a,0["ask"]"#).await;
-    session.send("3/a,0[1]").await;
-    assert_eq!(within(ack).await.unwrap().payload, "[1]");
+    session.expect(r#"2/a,2["ask"]"#).await;
+    session.send("3/a,2[1]").await;
+    assert_eq!(acked(ack).await.unwrap(), "[1]");
 
     session.send(r#"2/a,7["question"]"#).await;
     let question = next_event(&mut rx).await;
     let reply = ClientPacket::Ack {
         payload: "[true]".into(),
         id: question.id.unwrap(),
-        attachments: None,
+        attachments: Vec::new(),
     };
     tx.send(reply).await.unwrap();
     session.expect("3/a,7[true]").await;
@@ -215,7 +234,7 @@ async fn a_confirmed_namespace_exchanges_events_and_acks() {
     let binary = ClientPacket::Event {
         payload: r#"["blob",{"_placeholder":true,"num":0}]"#.into(),
         ack_tx: None,
-        attachments: Some(vec![Bytes::from_static(b"x")]),
+        attachments: vec![Bytes::from_static(b"x")],
     };
     tx.send(binary).await.unwrap();
     let message = session.next().await.unwrap();
@@ -224,45 +243,18 @@ async fn a_confirmed_namespace_exchanges_events_and_acks() {
         r#"51-/a,["blob",{"_placeholder":true,"num":0}]"#
     );
     assert_eq!(message.attachments, [Bytes::from_static(b"x")]);
-    let invalid = ClientPacket::Event {
-        payload: r#"["blob",{"_placeholder":true,"num":1}]"#.into(),
-        ack_tx: None,
-        attachments: Some(vec![Bytes::from_static(b"x")]),
-    };
-    assert!(matches!(
-        tx.send(invalid).await,
-        Err(SocketError::InvalidBinaryPayload)
-    ));
+    for payload in [r#"["blob",{"_placeholder":true,"num":1}]"#, "[]"] {
+        let invalid = ClientPacket::Event {
+            payload: payload.into(),
+            ack_tx: None,
+            attachments: vec![Bytes::from_static(b"x")],
+        };
+        assert!(matches!(
+            tx.send(invalid).await,
+            Err(SocketError::InvalidPayload)
+        ));
+    }
     session.expect_quiet().await;
-    let empty = ClientPacket::Event {
-        payload: "[]".into(),
-        ack_tx: None,
-        attachments: Some(Vec::new()),
-    };
-    assert!(matches!(
-        tx.send(empty).await,
-        Err(SocketError::AttachmentCount { count: 0 })
-    ));
-}
-
-#[tokio::test(start_paused = true)]
-async fn events_wait_for_the_namespace_confirmation() {
-    let mut rig = Rig::new();
-    let (tx, mut rx) = rig.client.socket().connect().unwrap();
-    // Before the engine opens, and before the server confirms.
-    tx.send(event("[1]")).await.unwrap();
-    let mut session = rig.accept().await;
-    session.expect("0").await;
-    tx.send(event("[2]")).await.unwrap();
-    session.expect_quiet().await;
-
-    session.send(r#"0{"sid":"s"}"#).await;
-    session.expect("2[1]").await;
-    session.expect("2[2]").await;
-    assert!(matches!(
-        within(rx.recv()).await,
-        Some(ServerPacket::Connect(_))
-    ));
 }
 
 #[tokio::test(start_paused = true)]
@@ -293,158 +285,79 @@ async fn a_dropped_session_reconnects_and_keeps_unsent_events() {
 
     // The sent event's ack fails, like `_clearAcks`, and the reply to the
     // old connection's event has nowhere to go.
-    assert!(within(sent_ack).await.is_err());
+    assert!(matches!(acked(sent_ack).await, Err(AckError::Lost)));
     let reply = ClientPacket::Ack {
         payload: "[]".into(),
         id: question.id.unwrap(),
-        attachments: None,
+        attachments: Vec::new(),
     };
     assert!(matches!(tx.send(reply).await, Err(SocketError::Closed)));
 
     let mut session = rig.accept().await;
     session.expect(r#"0/a,{"token":1}"#).await;
     session.send(r#"0/a,{"sid":"t"}"#).await;
-    session.expect(r#"2/a,1["unsent"]"#).await;
-    session.send("3/a,1[2]").await;
-    assert_eq!(within(unsent_ack).await.unwrap().payload, "[2]");
+    session.expect(r#"2/a,3["unsent"]"#).await;
+    session.send("3/a,3[2]").await;
+    assert_eq!(acked(unsent_ack).await.unwrap(), "[2]");
     let Some(ServerPacket::Connect(connect)) = within(rx.recv()).await else {
         panic!("a reconnection shows up as another CONNECT");
     };
     assert_eq!(connect.sid, "t");
+
+    // A request that never left says so.
+    let (other, _) = rig.client.connect("/b").unwrap();
+    let (packet, ack) = event_with_ack("[1]");
+    other.send(packet).await.unwrap();
+    other.disconnect();
+    assert!(matches!(acked(ack).await, Err(AckError::NotSent)));
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_server_ends_a_namespace_with_disconnect_or_connect_error() {
-    let mut rig = Rig::new();
-    let (tx, mut rx, mut session) = rig.confirmed("/a").await;
-    tx.send(event(r#"["sent"]"#)).await.unwrap();
-    tx.send(event(r#"["unsent"]"#)).await.unwrap();
-    let (_b_tx, mut b_rx) = rig.client.connect("/b").unwrap();
-    settle().await;
-    session.send("1/a,").await;
-    within(tx.closed()).await;
-    // The final packet waits outside the bounded queue.
-    assert!(rx.is_empty());
-    assert!(matches!(rx.recv().await, Some(ServerPacket::Disconnect)));
-    assert!(rx.recv().await.is_none());
-    assert!(matches!(
-        tx.send(event("[]")).await,
-        Err(SocketError::Closed)
-    ));
-
-    // The queued event and a DISCONNECT must not follow the server's.
-    session.expect(r#"2/a,["sent"]"#).await;
-    session.expect("0/b,").await;
-    session.send(r#"4/b,{"message":"no"}"#).await;
-    let Some(ServerPacket::ConnectError(error)) = within(b_rx.recv()).await else {
-        panic!("expected a CONNECT_ERROR");
-    };
-    assert_eq!(error.message, "no");
-    assert!(b_rx.recv().await.is_none());
-    assert_eq!(b_rx.terminal_error(), None);
-
-    // With no namespace left, the engine closed, and a new one opens.
-    session.expect_closed().await;
-    let (_b_tx, _b_rx) = rig.client.connect("/b").unwrap();
-    rig.accept().await.expect("0/b,").await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_client_disconnect_flushes_then_closes_the_engine() {
-    let mut rig = Rig::new();
-    let (tx, mut rx, mut session) = rig.confirmed("/a").await;
-    tx.send(event("[1]")).await.unwrap();
-    tx.send(event("[2]")).await.unwrap();
-    tx.disconnect();
-    assert!(within(rx.recv()).await.is_none());
-    assert!(matches!(
-        tx.send(event("[3]")).await,
-        Err(SocketError::Closed)
-    ));
-    session.expect("2/a,[1]").await;
-    session.expect("2/a,[2]").await;
-    session.expect("1/a,").await;
-    session.expect_closed().await;
-
-    // The name is free again, and a new engine opens for it.
-    let (_tx, _rx) = rig.client.connect("/a").unwrap();
-    rig.accept().await.expect("0/a,").await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_replacement_never_replays_the_previous_sockets_flush() {
-    let mut rig = Rig::new();
-    let (old, _, session) = rig.confirmed("/").await;
-    // Fill the engine channel so the request cannot leave before disconnect.
-    old.send(event("[1]")).await.unwrap();
-    settle().await;
-    let (packet, ack) = event_with_ack("[2]");
-    old.send(packet).await.unwrap();
-    old.disconnect();
-    let (new, _) = rig.client.connect("/").unwrap();
-    drop(old);
-    new.send(event("[3]")).await.unwrap();
-    assert!(within(ack).await.is_err());
+async fn an_ended_session_delivers_everything_it_read_first() {
+    let mut rig = Rig::with(None, ChannelConfig::from(1));
+    let (tx, mut rx, session) = rig.confirmed("/").await;
+    for text in ["2[1]", "2[2]", "2[3]", "9"] {
+        session.send(text).await;
+    }
     drop(session);
-
-    let mut session = rig.accept().await;
-    session.expect("0").await;
-    session.send(r#"0{"sid":"new"}"#).await;
-    session.expect("2[3]").await;
-    session.expect_quiet().await;
+    settle().await;
+    assert!(rx.close_reason().is_none());
+    for payload in ["[1]", "[2]", "[3]"] {
+        assert_eq!(next_event(&mut rx).await.payload, payload);
+    }
+    within(tx.closed()).await;
+    assert!(rx.recv().await.is_none());
+    assert_eq!(failure(&rx), Some(TerminalError::Protocol));
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_unconfirmed_namespace_leaves_without_disconnect() {
-    let mut rig = Rig::new();
-    // Before the engine opens, the attempt is dropped.
-    let (tx, _rx) = rig.client.connect("/a").unwrap();
-    let mut attempt = rig.attempt().await;
-    tx.disconnect();
-    within(attempt.closed()).await;
-
-    // After CONNECT went out, nothing follows it.
-    let (tx, _rx) = rig.client.connect("/a").unwrap();
-    let mut session = rig.accept().await;
-    session.expect("0/a,").await;
-    tx.disconnect();
-    session.expect_closed().await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_full_receiver_holds_back_the_whole_connection() {
+async fn a_full_receiver_holds_back_every_namespace_and_loses_nothing() {
     let mut rig = Rig::with(Some(ReconnectionConfig::default()), ChannelConfig::from(1));
-    let (a_tx, mut a_rx, mut session) = rig.confirmed("/a").await;
-    let (_b_tx, mut b_rx) = rig.client.connect("/b").unwrap();
+    let (_a_tx, mut a_rx, mut session) = rig.confirmed("/a").await;
+    let (b_tx, mut b_rx) = rig.client.connect("/b").unwrap();
     session.expect("0/b,").await;
     session.send(r#"0/b,{"sid":"s"}"#).await;
     within(b_rx.recv()).await;
 
-    for text in ["2/a,[1]", "2/a,[2]", "2/b,[3]"] {
+    for text in ["2/a,[1]", "2/a,[2]", "2/a,[3]", "2/b,[4]", "2/a,[5]"] {
         session.send(text).await;
     }
-    settle().await;
-    assert!(b_rx.try_recv().is_err());
-    assert_eq!(next_event(&mut a_rx).await.payload, "[1]");
-    assert_eq!(next_event(&mut a_rx).await.payload, "[2]");
-    assert_eq!(next_event(&mut b_rx).await.payload, "[3]");
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    assert!(a_rx.close_reason().is_none() && b_rx.is_empty());
+    b_tx.send(event("[0]")).await.unwrap();
+    session.expect("2/b,[0]").await;
 
-    // A namespace that closes releases the packet held for it.
-    session.send("2/a,[4]").await;
-    session.send("2/a,[5]").await;
-    session.send("2/b,[6]").await;
+    for payload in ["[1]", "[2]", "[3]"] {
+        assert_eq!(next_event(&mut a_rx).await.payload, payload);
+    }
+    assert_eq!(next_event(&mut b_rx).await.payload, "[4]");
+    // A dropped receiver holds back nothing.
+    session.send("2/a,[6]").await;
+    session.send("2/b,[7]").await;
     settle().await;
-    a_tx.disconnect();
-    assert_eq!(next_event(&mut b_rx).await.payload, "[6]");
-}
-
-#[tokio::test(start_paused = true)]
-async fn an_ended_session_delivers_what_it_read() {
-    let mut rig = Rig::new();
-    let (_tx, mut rx, session) = rig.confirmed("/").await;
-    session.send(r#"2["last"]"#).await;
-    drop(session);
-    assert_eq!(next_event(&mut rx).await.payload, r#"["last"]"#);
+    assert!(b_rx.is_empty());
+    drop(a_rx);
+    assert_eq!(next_event(&mut b_rx).await.payload, "[7]");
 }
 
 #[tokio::test(start_paused = true)]
@@ -453,7 +366,7 @@ async fn namespaces_end_when_reconnection_is_off_or_gives_up() {
     let (tx, mut rx, session) = rig.confirmed("/").await;
     drop(session);
     assert!(within(rx.recv()).await.is_none());
-    assert_eq!(rx.terminal_error(), Some(TerminalError::PeerClosed));
+    assert_eq!(failure(&rx), Some(TerminalError::PeerClosed));
     within(tx.closed()).await;
 
     let reconnection = ReconnectionConfig {
@@ -462,14 +375,20 @@ async fn namespaces_end_when_reconnection_is_off_or_gives_up() {
     };
     let mut rig = Rig::with(Some(reconnection), ChannelConfig::default());
     let (tx, mut rx) = rig.client.connect("/").unwrap();
-    for _ in 0..3 {
+    let fail = async |rig: &mut Rig| {
         let failure = Err(TerminalError::HandshakeTimeout.into());
         assert!(rig.attempt().await.send(failure).is_ok());
-    }
+    };
+    // A handshake restores both attempts, and losing its session uses one.
+    fail(&mut rig).await;
+    fail(&mut rig).await;
+    drop(rig.accept().await);
+    fail(&mut rig).await;
+    fail(&mut rig).await;
     assert!(within(rx.recv()).await.is_none());
     within(tx.closed()).await;
 
-    assert_eq!(rx.terminal_error(), Some(TerminalError::HandshakeTimeout));
+    assert_eq!(failure(&rx), Some(TerminalError::HandshakeTimeout));
 
     // A new namespace starts over.
     let (_tx, _rx) = rig.client.connect("/").unwrap();
@@ -496,19 +415,9 @@ async fn the_client_ends_with_its_last_namespace() {
     drop(tx);
     session.expect("1").await;
     session.expect_closed().await;
+    assert!(!join.is_finished(), "a closing engine keeps the client");
     drop(session);
     within(join).await.unwrap();
-}
-
-#[tokio::test(start_paused = true)]
-async fn acks_fail_when_the_namespace_closes() {
-    let mut rig = Rig::new();
-    let (tx, _rx, mut session) = rig.confirmed("/").await;
-    let (packet, ack) = event_with_ack("[]");
-    tx.send(packet).await.unwrap();
-    session.expect("20[]").await;
-    tx.disconnect();
-    assert!(within(ack).await.is_err());
 }
 
 #[test]
@@ -523,6 +432,7 @@ fn dropping_an_unpolled_driver_closes_its_handles() {
     drop(enter);
     drop(runtime);
     assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+    assert!(matches!(rig.client.connect("/"), Err(SocketError::Closed)));
 }
 
 #[tokio::test]
@@ -550,7 +460,7 @@ async fn a_reply_belongs_to_one_client_even_with_the_same_namespace() {
     let reply = ClientPacket::Ack {
         payload: "[]".into(),
         id: next_event(&mut rx).await.id.unwrap(),
-        attachments: None,
+        attachments: Vec::new(),
     };
     assert!(matches!(other.send(reply).await, Err(SocketError::Closed)));
     second.expect_quiet().await;
@@ -567,7 +477,7 @@ async fn a_waiting_reply_wakes_on_session_loss_even_if_the_buffer_stays_full() {
     let reply = tx.send(ClientPacket::Ack {
         payload: "[]".into(),
         id,
-        attachments: None,
+        attachments: Vec::new(),
     });
     tokio::pin!(reply);
     assert!(
@@ -580,111 +490,15 @@ async fn a_waiting_reply_wakes_on_session_loss_even_if_the_buffer_stays_full() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn server_termination_cancels_a_local_flush_before_reuse() {
-    let mut rig = Rig::new();
-    let (tx, _, mut session) = rig.confirmed("/a").await;
-    let (_b, _) = rig.client.connect("/b").unwrap();
-    settle().await;
+async fn a_waiting_event_fails_at_disconnect_even_if_the_transport_stalls() {
+    let mut rig = Rig::with(Some(ReconnectionConfig::default()), ChannelConfig::from(1));
+    let (tx, _rx, _session) = rig.confirmed("/").await;
     tx.send(event("[1]")).await.unwrap();
+    tx.send(event("[2]")).await.unwrap();
+    let mut waiting = Box::pin(tx.send(event("[3]")));
+    assert!((&mut waiting).now_or_never().is_none());
     tx.disconnect();
-    let (_new, mut rx) = rig.client.connect("/a").unwrap();
-    session.send("1/a,").await;
-    settle().await;
-    session.expect("0/b,").await;
-    session.expect("0/a,").await;
-    session.send(r#"0/a,{"sid":"new"}"#).await;
-    assert!(matches!(
-        within(rx.recv()).await,
-        Some(ServerPacket::Connect(_))
-    ));
-    session.expect_quiet().await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_replacement_connects_once_the_server_processed_disconnect() {
-    let mut rig = Rig::new();
-    let (root, _, mut session) = rig.confirmed("/").await;
-    let (old, mut old_rx) = rig.client.connect("/a").unwrap();
-    session.expect("0/a,").await;
-    session.send(r#"0/a,{"sid":"old"}"#).await;
-    within(old_rx.recv()).await;
-    old.disconnect();
-    let (_new, _) = rig.client.connect("/a").unwrap();
-
-    // Reading DISCONNECT only shows that the transport took it.
-    let disconnect = within(session.client_rx.recv()).await.unwrap();
-    assert_eq!(disconnect.text, "1/a,");
-    // A crossed termination changes nothing, and other namespaces go on.
-    session.send("1/a,").await;
-    session.expect_quiet().await;
-    root.send(event("[1]")).await.unwrap();
-    session.expect("2[1]").await;
-    session.expect_quiet().await;
-    session
-        .receipts_tx
-        .send(disconnect.receipt.unwrap())
-        .unwrap();
-    session.expect("0/a,").await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn replacement_auth_waits_for_the_previous_connect_to_settle() {
-    for response in [
-        Some(r#"0/x,{"sid":"old"}"#),
-        Some(r#"4/x,{"message":"no"}"#),
-        None,
-    ] {
-        let mut rig = Rig::new();
-        let (_root, _, mut session) = rig.confirmed("/").await;
-        let (old, _) = rig.client.connect("/x").unwrap();
-        session.expect("0/x,").await;
-        old.disconnect();
-        let (_new, mut rx) = rig
-            .client
-            .socket()
-            .namespace("/x")
-            .auth(&json!({"user":2}))
-            .connect()
-            .unwrap();
-        session.expect_quiet().await;
-        if let Some(response) = response {
-            session.send(response).await;
-            if response.starts_with('0') {
-                session.expect("1/x,").await;
-            }
-        } else {
-            drop(session);
-            session = rig.accept().await;
-            session.expect("0").await;
-        }
-        session.expect(r#"0/x,{"user":2}"#).await;
-        session.send(r#"0/x,{"sid":"new"}"#).await;
-        assert!(
-            matches!(within(rx.recv()).await, Some(ServerPacket::Connect(c)) if c.sid == "new")
-        );
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn only_submitted_requests_accept_acks_across_namespace_reuse() {
-    let mut rig = Rig::new();
-    let (old, _, mut session) = rig.confirmed("/").await;
-    let (packet, _ack) = event_with_ack("[1]");
-    old.send(packet).await.unwrap();
-    session.expect("20[1]").await;
-    old.disconnect();
-    let (new, _) = rig.client.connect("/").unwrap();
-    let (packet, ack) = event_with_ack("[2]");
-    new.send(packet).await.unwrap();
-    session.send("30[1]").await;
-    session.send("31[2]").await;
-    session.expect("1").await;
-    session.expect("0").await;
-    session.send(r#"0{"sid":"new"}"#).await;
-    session.expect("21[2]").await;
-    session.send("30[3]").await;
-    session.send("31[4]").await;
-    assert_eq!(within(ack).await.unwrap().payload, "[4]");
+    assert!(matches!(within(waiting).await, Err(SocketError::Closed)));
 }
 
 #[tokio::test(start_paused = true)]
@@ -693,38 +507,36 @@ async fn ack_timeout_stops_waiting_but_keeps_the_event() {
     let (tx, _) = rig.client.connect("/").unwrap();
     let mut session = rig.accept().await;
     session.expect("0").await;
-    for id in 0..2 {
-        let (packet, ack) = event_with_ack("[]");
+    for id in 2..4 {
+        let (packet, ack) = event_with_ack("[1]");
         tx.send(packet).await.unwrap();
         let handle = crate::ack::AckHandle::<()>::new(ack);
         assert!(matches!(
             handle.timeout(Duration::from_secs(1)).await,
             Err(crate::error::AckError::Timeout(_))
         ));
-        if id == 0 {
+        if id == 2 {
             session.send(r#"0{"sid":"s"}"#).await;
         }
-        session.expect(&format!("2{id}[]")).await;
+        session.expect(&format!("2{id}[1]")).await;
     }
 }
 
+/// An application may give up on acks for as long as the connection lasts.
 #[tokio::test(start_paused = true)]
-async fn concurrent_requests_match_out_of_order_acks() {
+async fn abandoned_requests_do_not_pile_up() {
     let mut rig = Rig::new();
-    let (tx, _, mut session) = rig.confirmed("/").await;
-    let mut requests = Vec::new();
-    for id in 0..256 {
-        let (packet, ack) = event_with_ack(r#"["ask"]"#);
-        tx.send(packet).await.unwrap();
-        session.expect(&format!(r#"2{id}["ask"]"#)).await;
-        requests.push((id, ack));
+    let (tx, _rx, mut session) = rig.confirmed("/a").await;
+    for _ in 0..200 {
+        let (request, _ack) = event_with_ack("[1]");
+        tx.send(request).await.unwrap();
+        session.next().await.unwrap();
     }
-    fastrand::Rng::with_seed(42).shuffle(&mut requests);
-    for (id, ack) in requests {
-        let payload = format!("[{id}]");
-        session.send(&format!("3{id}{payload}")).await;
-        assert_eq!(within(ack).await.unwrap().payload, payload);
-    }
+    let core = rig.client.shared.0.lock();
+    let Wire::Connected { acks, .. } = &core.names["/a"].wire else {
+        panic!("the namespace is connected");
+    };
+    assert!((1..=64).contains(&acks.len()), "{} waiters", acks.len());
 }
 
 #[tokio::test]
@@ -795,30 +607,6 @@ async fn cancelling_backoff_or_a_retry_restores_the_next_sessions_budget() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_crossed_disconnect_cannot_end_the_replacement_before_confirmation() {
-    let mut rig = Rig::new();
-    let (old, _, mut session) = rig.confirmed("/a").await;
-    assert!(matches!(
-        rig.client.connect("/a"),
-        Err(SocketError::NamespaceConflict { .. })
-    ));
-    let (_b, _) = rig.client.connect("/b").unwrap();
-    session.expect("0/b,").await;
-    old.disconnect();
-    let (_new, mut rx) = rig.client.connect("/a").unwrap();
-    session.expect("1/a,").await;
-    session.expect("0/a,").await;
-    session.send("1/a,").await;
-    session.send(r#"0/a,{"sid":"new"}"#).await;
-    assert!(matches!(within(rx.recv()).await, Some(ServerPacket::Connect(c)) if c.sid == "new"));
-    session.send("1/a,").await;
-    assert!(matches!(
-        within(rx.recv()).await,
-        Some(ServerPacket::Disconnect)
-    ));
-}
-
-#[tokio::test(start_paused = true)]
 async fn terminal_failure_follows_buffered_packets_on_every_receiver() {
     let mut rig = Rig::with(None, ChannelConfig::from(1));
     let (tx, mut a, mut session) = rig.confirmed("/a").await;
@@ -827,63 +615,60 @@ async fn terminal_failure_follows_buffered_packets_on_every_receiver() {
     session.send("2/a,[1]").await;
     session.send("9").await;
     within(tx.closed()).await;
-    assert_eq!(a.terminal_error(), None);
+    // The reason shows before the last packet is read.
+    assert_eq!(failure(&a), Some(TerminalError::Protocol));
     assert_eq!(a.len(), 1);
     assert_eq!(next_event(&mut a).await.payload, "[1]");
     assert!(a.is_empty());
     assert!(matches!(a.try_recv(), Err(TryRecvError::Disconnected)));
-    assert_eq!(a.terminal_error(), Some(TerminalError::Protocol));
+    assert_eq!(failure(&a), Some(TerminalError::Protocol));
     assert!(b.recv().await.is_none());
-    assert_eq!(b.terminal_error(), a.terminal_error());
+    assert_eq!(failure(&b), failure(&a));
     assert!(a.recv().await.is_none());
-    assert_eq!(a.terminal_error(), Some(TerminalError::Protocol));
+    assert_eq!(failure(&a), Some(TerminalError::Protocol));
 }
 
 #[tokio::test]
-async fn both_handshakes_report_http_status_without_the_url() {
+async fn the_builder_configures_handshakes_and_failures_hide_the_url() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use crate::client::{ClientBuilder, Transport};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/?token=private", listener.local_addr().unwrap());
-    for (transport, status) in [(Transport::Polling, 401), (Transport::WebSocket, 503)] {
+    let http = reqwest::Client::builder().no_proxy().user_agent("custom");
+    let http = http.build().unwrap();
+    for (transport, status, expected) in [
+        (Transport::Polling, 401, TerminalError::HttpStatus(401)),
+        (Transport::WebSocket, 503, TerminalError::HttpStatus(503)),
+        (Transport::Polling, 0, TerminalError::HandshakeTimeout),
+    ] {
+        let limit = Duration::from_millis(if status == 0 { 500 } else { 20_000 });
         let client = ClientBuilder::new(url.parse().unwrap())
+            .path("custom/")
             .transport(transport)
-            .http_client(reqwest::Client::builder().no_proxy().build().unwrap())
+            .http_client(http.clone())
+            .timeout(Some(limit))
             .reconnection(None)
             .open()
             .unwrap();
         let (_tx, mut rx) = client.connect("/").unwrap();
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut buf = [0; 2048];
-        assert!(stream.read(&mut buf).await.unwrap() > 0);
-        let response =
-            format!("HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-        stream.write_all(response.as_bytes()).await.unwrap();
-        assert!(rx.recv().await.is_none());
-        assert_eq!(rx.terminal_error(), Some(TerminalError::HttpStatus(status)));
+        let len = stream.read(&mut buf).await.unwrap();
+        let request = String::from_utf8_lossy(&buf[..len]);
+        assert!(request.starts_with("GET /custom/?token=private&"));
+        let agent = request.contains("user-agent: custom");
+        assert_eq!(agent, transport == Transport::Polling);
+        if status != 0 {
+            let response =
+                format!("HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+        assert!(within(rx.recv()).await.is_none());
+        assert_eq!(failure(&rx), Some(expected));
         client.join().await;
     }
-}
-
-#[tokio::test(start_paused = true)]
-async fn draining_reports_a_bad_packet_behind_a_full_receiver() {
-    let mut rig = Rig::with(None, ChannelConfig::from(1));
-    let (tx, mut rx, session) = rig.confirmed("/").await;
-    session.send("2[1]").await;
-    session.send("2[2]").await;
-    session.send("9").await;
-    settle().await;
-    assert_eq!(
-        session.server_tx.max_capacity() - session.server_tx.capacity(),
-        1
-    );
-    drop(session);
-    within(tx.closed()).await;
-    assert_eq!(next_event(&mut rx).await.payload, "[1]");
-    assert!(rx.recv().await.is_none());
-    assert_eq!(rx.terminal_error(), Some(TerminalError::Protocol));
 }
 
 #[tokio::test]

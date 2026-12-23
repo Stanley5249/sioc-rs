@@ -141,7 +141,8 @@ pub(crate) async fn open(config: Arc<Config>) -> Result<Engine, SessionError> {
         Transport::Polling => {
             let (url, handshake, rest) = polling::handshake(&config).await?;
             let io = channels(&handshake, server_tx, client_rx, receipts_tx);
-            tokio::spawn(polling::run(config, url, handshake, rest, io).instrument(span))
+            let session = polling::run(config, url, handshake, rest, io);
+            tokio::spawn(session.instrument(span))
         }
         Transport::WebSocket => {
             let (stream, handshake) = websocket::handshake(&config).await?;
@@ -257,6 +258,9 @@ impl ClientMessage {
     }
 }
 
+/// A server may announce times past what `Instant` can hold.
+const FAR: Duration = Duration::from_secs(86_400 * 365 * 30);
+
 /// The ping deadline, like `_pingTimeoutTimer`.
 struct Heartbeat {
     window: Duration,
@@ -277,8 +281,6 @@ impl Heartbeat {
     }
 
     fn reset(&mut self) {
-        // A server may announce a window past what `Instant` can hold.
-        const FAR: Duration = Duration::from_secs(86_400 * 365 * 30);
         let now = Instant::now();
         self.deadline = now.checked_add(self.window).unwrap_or(now + FAR);
     }

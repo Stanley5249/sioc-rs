@@ -15,11 +15,19 @@ use std::marker::PhantomData;
 
 use bytes::Bytes;
 
+use crate::ack::{AckHandle, AckSender};
 use crate::error::{AttachmentsError, EventError};
 use crate::packet::DynAckId;
 
-/// Whether a received event carries an ack id.
+/// Whether an event expects an acknowledgement.
 pub trait AckMarker {
+    /// What an emit returns, an [`AckHandle`] when an ack is expected and
+    /// `()` when not.
+    type Handle;
+
+    /// Creates the handle and the sender that resolves it.
+    fn request() -> (Option<AckSender>, Self::Handle);
+
     /// [`AckId`] when an ack is expected, `()` when not.
     type Id: Debug;
 
@@ -36,7 +44,12 @@ pub trait AckMarker {
 pub struct NoAck;
 
 impl AckMarker for NoAck {
+    type Handle = ();
     type Id = ();
+
+    fn request() -> (Option<AckSender>, ()) {
+        (None, ())
+    }
 
     fn parse(id: Option<DynAckId>) -> Result<(), EventError> {
         match id {
@@ -51,7 +64,13 @@ impl AckMarker for NoAck {
 pub struct HasAck<A>(PhantomData<A>);
 
 impl<A: AckType> AckMarker for HasAck<A> {
+    type Handle = AckHandle<A>;
     type Id = AckId<A>;
+
+    fn request() -> (Option<AckSender>, AckHandle<A>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (Some(tx), AckHandle::new(rx))
+    }
 
     fn parse(id: Option<DynAckId>) -> Result<AckId<A>, EventError> {
         let id = id.ok_or(EventError::MissingAckId)?;
@@ -99,7 +118,7 @@ pub trait BinaryMarker {
     /// # Errors
     ///
     /// Returns an error if their presence does not match the policy.
-    fn parse(attachments: Option<Vec<Bytes>>) -> Result<Self::Attachments, AttachmentsError>;
+    fn parse(attachments: Vec<Bytes>) -> Result<Self::Attachments, AttachmentsError>;
 }
 
 /// The packet carries binary attachments.
@@ -109,8 +128,11 @@ pub struct HasBinary;
 impl BinaryMarker for HasBinary {
     type Attachments = Vec<Bytes>;
 
-    fn parse(attachments: Option<Vec<Bytes>>) -> Result<Vec<Bytes>, AttachmentsError> {
-        attachments.ok_or(AttachmentsError::Missing)
+    fn parse(attachments: Vec<Bytes>) -> Result<Vec<Bytes>, AttachmentsError> {
+        if attachments.is_empty() {
+            return Err(AttachmentsError::Missing);
+        }
+        Ok(attachments)
     }
 }
 
@@ -121,11 +143,11 @@ pub struct NoBinary;
 impl BinaryMarker for NoBinary {
     type Attachments = ();
 
-    fn parse(attachments: Option<Vec<Bytes>>) -> Result<(), AttachmentsError> {
-        match attachments {
-            Some(_) => Err(AttachmentsError::Unexpected),
-            None => Ok(()),
+    fn parse(attachments: Vec<Bytes>) -> Result<(), AttachmentsError> {
+        if attachments.is_empty() {
+            return Ok(());
         }
+        Err(AttachmentsError::Unexpected)
     }
 }
 
