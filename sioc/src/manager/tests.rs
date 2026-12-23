@@ -942,3 +942,16 @@ async fn invalid_names_never_reach_the_shared_engine() {
     rig.client.join().await;
     assert!(rig.attempts.is_empty());
 }
+
+#[tokio::test]
+async fn open_rejects_capacities_that_no_queue_can_hold() {
+    use crate::client::ClientBuilder;
+
+    for capacity in [0, tokio::sync::Semaphore::MAX_PERMITS + 1] {
+        let open = || {
+            let url = "http://localhost".parse().unwrap();
+            ClientBuilder::new(url).channels(capacity).open()
+        };
+        assert!(std::panic::catch_unwind(open).is_err());
+    }
+}
