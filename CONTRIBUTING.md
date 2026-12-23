@@ -22,7 +22,7 @@ just _nextest -E 'test(ack)'
 
 ### Optional checks
 
-- `just prove` proves that the code follows the [specification](docs/spec.md). Run it after a change to `sioc/src/manager` or `sioc/src/spec`. It needs [pixi](https://pixi.sh/latest/installation/), which installs the rest.
+- `just prove` proves that the code follows the [specification](docs/spec.md). Run it after a change in `sioc/src`. It needs [pixi](https://pixi.sh/latest/installation/), which installs the rest.
 - `just msrv` needs the Rust toolchain named by `msrv` in the `justfile`.
 - `just deny` needs [cargo-deny](https://embarkstudios.github.io/cargo-deny/cli/index.html).
 - `just coverage` runs the Bun tests too. Install [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov#installation) and run `rustup component add llvm-tools-preview`.
