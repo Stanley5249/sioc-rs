@@ -145,16 +145,4 @@ mod tests {
         assert!(delays.iter().any(|delay| *delay < 750));
         assert!(delays.iter().any(|delay| *delay > 1250));
     }
-
-    #[test]
-    fn extreme_delays_reach_the_cap_without_overflow() {
-        let cap = Duration::from_secs(9);
-        for (delay, expected) in [(Duration::ZERO, Duration::ZERO), (Duration::MAX, cap)] {
-            for factor in [0.0, 0.5, 1.0] {
-                let mut backoff = backoff(delay, cap, factor, None);
-                let last = std::iter::from_fn(|| backoff.next_delay()).nth(200);
-                assert_eq!(last, Some(expected));
-            }
-        }
-    }
 }

@@ -10,7 +10,7 @@ use futures_util::{FutureExt, SinkExt, StreamExt};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::error::ProtocolError::SendAfterClosing;
-use tokio_tungstenite::tungstenite::{self, Error as Closed, Message as Frame, Utf8Bytes};
+use tokio_tungstenite::tungstenite::{self, Error as WsError, Message as Frame, Utf8Bytes};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
@@ -238,7 +238,7 @@ impl Source {
 pub(crate) fn is_closed(error: &tungstenite::Error) -> bool {
     matches!(
         error,
-        Closed::ConnectionClosed | Closed::AlreadyClosed | Closed::Protocol(SendAfterClosing)
+        WsError::ConnectionClosed | WsError::AlreadyClosed | WsError::Protocol(SendAfterClosing)
     )
 }
 

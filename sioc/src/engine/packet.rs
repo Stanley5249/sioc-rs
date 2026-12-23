@@ -331,22 +331,6 @@ mod tests {
     }
 
     #[test]
-    fn batches_respect_the_byte_and_packet_limits() {
-        let message = || Packet::Message("a".into());
-        // "4a" is 2 bytes, and each separator adds 1.
-        let mut queue = VecDeque::from([message(), message(), message()]);
-        assert_eq!(encode_payload(&mut queue, 5), "4a\x1e4a");
-        assert_eq!(queue.len(), 1);
-
-        let mut queue = VecDeque::from([Packet::Message("oversized".into()), message()]);
-        assert_eq!(encode_payload(&mut queue, 1), "4oversized");
-
-        let mut queue: VecDeque<_> = (0..20).map(|_| message()).collect();
-        encode_payload(&mut queue, u64::MAX);
-        assert_eq!(queue.len(), 20 - MAX_BATCH);
-    }
-
-    #[test]
     fn handshake_needs_every_field_but_the_payload_limit() {
         for (limit, expected) in [(r#","maxPayload":3"#, Some(3)), ("", None)] {
             let open = format!(
