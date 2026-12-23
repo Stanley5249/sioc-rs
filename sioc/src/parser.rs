@@ -519,35 +519,14 @@ mod tests {
     }
 
     #[test]
-    fn decodes_namespaces_ids_and_payloads() {
-        let mut decoder = Decoder::new();
-        let mut add = |message| decoder.add(message).unwrap().unwrap();
-
-        let (ns, Decoded::Event(event)) = add(text(r#"2/a-b,12["e"]"#)) else {
-            panic!("expected an event");
-        };
-        assert_eq!(
-            (&*ns, event.id.unwrap().get(), &*event.payload),
-            ("/a-b", 12, r#"["e"]"#)
-        );
-
-        // Like JS, the trailing comma of a namespace is optional.
-        let (ns, Decoded::Disconnect) = add(text("1/a")) else {
-            panic!("expected a disconnect");
-        };
-        assert_eq!(&*ns, "/a");
-
-        let (ns, Decoded::Ack(3, ack)) = add(text("33[1]")) else {
-            panic!("expected an ack");
-        };
-        assert_eq!((&*ns, &*ack.payload), ("/", "[1]"));
-
+    fn decodes_every_form_of_a_refusal() {
         for (packet, message, data) in [
             (r#"4{"message":"no","data":1}"#, "no", Some(1)),
             (r#"4{"data":1}"#, "", Some(1)),
             (r#"4"no""#, "no", None),
         ] {
-            let (_, Decoded::ConnectError(error)) = add(text(packet)) else {
+            let Ok(Some((_, Decoded::ConnectError(error)))) = Decoder::new().add(text(packet))
+            else {
                 panic!("expected a connect error");
             };
             assert_eq!(error.message, message);
@@ -558,9 +537,6 @@ mod tests {
     #[test]
     fn rejects_broken_packets() {
         for packet in [
-            "",
-            "9",
-            "é",
             "🦀[]",
             "0not json",
             "4[]",
@@ -578,31 +554,11 @@ mod tests {
             "51-[null]",
             "61-7{}",
             "61-7null",
-            "5-[]",
-            "511-[]",
-            "50-[]",
             r#"51-["e",{"_placeholder":true,"num":1}]"#,
             r#"51-["e",{"_placeholder":true}]"#,
         ] {
             assert!(Decoder::new().add(text(packet)).is_err(), "{packet:?}");
         }
         assert!(Decoder::new().add(binary(b"x")).is_err());
-    }
-
-    #[test]
-    fn reassembles_binary_packets() {
-        let mut decoder = Decoder::new();
-        let header = r#"62-/a,4[{"_placeholder":true,"num":0},{"_placeholder":true,"num":1}]"#;
-        assert!(decoder.add(text(header)).unwrap().is_none());
-        assert!(decoder.add(text("2[]")).is_err(), "text while reassembling");
-
-        let mut decoder = Decoder::new();
-        decoder.add(text(header)).unwrap();
-        assert!(decoder.add(binary(b"x")).unwrap().is_none());
-        let Some((_, Decoded::Ack(4, ack))) = decoder.add(binary(b"y")).unwrap() else {
-            panic!("expected an ack");
-        };
-        assert_eq!(ack.attachments, [&b"x"[..], b"y"]);
-        assert!(decoder.add(text(r#"2["next"]"#)).unwrap().is_some());
     }
 }

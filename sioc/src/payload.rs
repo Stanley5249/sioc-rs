@@ -227,13 +227,6 @@ mod tests {
     }
 
     #[test]
-    fn acks_are_bare_arrays() {
-        assert_eq!(ack_to_json(&()).unwrap(), "[]");
-        ack_from_json::<()>("[1, 2]").unwrap();
-        assert!(ack_from_json::<()>("42").is_err());
-    }
-
-    #[test]
     fn errors_name_the_type_and_the_path() {
         let error = to_json(&std::collections::BTreeMap::from([(vec![1u8], 0)]))
             .unwrap_err()

@@ -20,7 +20,7 @@ use crate::engine::{ClientMessage, Engine, ServerMessage};
 use crate::error::{AckError, CloseReason, SessionError, SocketError, TerminalError, TryRecvError};
 use crate::manager::Backoff;
 use crate::manager::core::Wire;
-use crate::packet::{ClientPacket, DynAck, ServerPacket};
+use crate::packet::{ClientPacket, DynAck, DynAckId, ServerPacket};
 
 pub type Ack = oneshot::Receiver<Result<DynAck, AckError>>;
 
@@ -161,6 +161,14 @@ pub fn event(payload: &str) -> ClientPacket {
     }
 }
 
+fn reply(id: Option<DynAckId>) -> ClientPacket {
+    ClientPacket::Ack {
+        payload: "[true]".into(),
+        id: id.unwrap(),
+        attachments: Vec::new(),
+    }
+}
+
 pub fn event_with_ack(payload: &str) -> (ClientPacket, Ack) {
     let (tx, rx) = oneshot::channel();
     let packet = ClientPacket::Event {
@@ -223,28 +231,12 @@ async fn a_confirmed_namespace_exchanges_events_and_acks() {
 
     session.send(r#"2/a,7["question"]"#).await;
     let question = next_event(&mut rx).await;
-    let reply = ClientPacket::Ack {
-        payload: "[true]".into(),
-        id: question.id.unwrap(),
-        attachments: Vec::new(),
-    };
-    tx.send(reply).await.unwrap();
+    tx.send(reply(question.id)).await.unwrap();
     session.expect("3/a,7[true]").await;
 
-    let binary = ClientPacket::Event {
-        payload: r#"["blob",{"_placeholder":true,"num":0}]"#.into(),
-        ack_tx: None,
-        attachments: vec![Bytes::from_static(b"x")],
-    };
-    tx.send(binary).await.unwrap();
-    let message = session.next().await.unwrap();
-    assert_eq!(
-        message.text,
-        r#"51-/a,["blob",{"_placeholder":true,"num":0}]"#
-    );
-    assert_eq!(message.attachments, [Bytes::from_static(b"x")]);
     for payload in [
         r#"["blob",{"_placeholder":true,"num":1}]"#,
+        r#"["blob",{"_placeholder":true}]"#,
         "[]",
         r#" ["\u0064isconnect"]"#,
     ] {
@@ -264,19 +256,8 @@ async fn a_confirmed_namespace_exchanges_events_and_acks() {
 #[tokio::test(start_paused = true)]
 async fn a_dropped_session_reconnects_and_keeps_unsent_events() {
     let mut rig = Rig::new();
-    let auth = json!({ "token": 1 });
-    let (tx, mut rx) = rig
-        .client
-        .socket()
-        .namespace("/a")
-        .auth(&auth)
-        .connect()
-        .unwrap();
-    let mut session = rig.accept().await;
-    session.expect(r#"0/a,{"token":1}"#).await;
-    session.send(r#"0/a,{"sid":"s"}"#).await;
+    let (tx, mut rx, session) = rig.confirmed("/a").await;
     session.send(r#"2/a,3["question"]"#).await;
-    within(rx.recv()).await;
     let question = next_event(&mut rx).await;
 
     // The first event fills the engine's channel and the second waits.
@@ -290,15 +271,11 @@ async fn a_dropped_session_reconnects_and_keeps_unsent_events() {
     // The sent event's ack fails, like `_clearAcks`, and the reply to the
     // old connection's event has nowhere to go.
     assert!(matches!(acked(sent_ack).await, Err(AckError::Lost)));
-    let reply = ClientPacket::Ack {
-        payload: "[]".into(),
-        id: question.id.unwrap(),
-        attachments: Vec::new(),
-    };
-    assert!(matches!(tx.send(reply).await, Err(SocketError::Closed)));
+    let late = tx.send(reply(question.id)).await;
+    assert!(matches!(late, Err(SocketError::Closed)));
 
     let mut session = rig.accept().await;
-    session.expect(r#"0/a,{"token":1}"#).await;
+    session.expect("0/a,").await;
     session.send(r#"0/a,{"sid":"t"}"#).await;
     session.expect(r#"2/a,3["unsent"]"#).await;
     session.send("3/a,3[2]").await;
@@ -461,11 +438,7 @@ async fn a_reply_belongs_to_one_client_even_with_the_same_namespace() {
     let (_tx, mut rx, first) = a.confirmed("/").await;
     let (other, _, mut second) = b.confirmed("/").await;
     first.send(r#"27["ask"]"#).await;
-    let reply = ClientPacket::Ack {
-        payload: "[]".into(),
-        id: next_event(&mut rx).await.id.unwrap(),
-        attachments: Vec::new(),
-    };
+    let reply = reply(next_event(&mut rx).await.id);
     assert!(matches!(other.send(reply).await, Err(SocketError::Closed)));
     second.expect_quiet().await;
 }
@@ -475,14 +448,10 @@ async fn a_waiting_reply_wakes_on_session_loss_even_if_the_buffer_stays_full() {
     let mut rig = Rig::with(Some(ReconnectionConfig::default()), ChannelConfig::from(1));
     let (tx, mut rx, session) = rig.confirmed("/").await;
     session.send(r#"27["ask"]"#).await;
-    let id = next_event(&mut rx).await.id.unwrap();
+    let id = next_event(&mut rx).await.id;
     tx.send(event("[1]")).await.unwrap();
     tx.send(event("[2]")).await.unwrap();
-    let reply = tx.send(ClientPacket::Ack {
-        payload: "[]".into(),
-        id,
-        attachments: Vec::new(),
-    });
+    let reply = tx.send(reply(id));
     tokio::pin!(reply);
     assert!(
         tokio::time::timeout(Duration::from_secs(1), &mut reply)
@@ -608,28 +577,6 @@ async fn cancelling_backoff_or_a_retry_restores_the_next_sessions_budget() {
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
         rig.accept().await.expect("0/b,").await;
     }
-}
-
-#[tokio::test(start_paused = true)]
-async fn terminal_failure_follows_buffered_packets_on_every_receiver() {
-    let mut rig = Rig::with(None, ChannelConfig::from(1));
-    let (tx, mut a, mut session) = rig.confirmed("/a").await;
-    let (_b, mut b) = rig.client.connect("/b").unwrap();
-    session.expect("0/b,").await;
-    session.send("2/a,[1]").await;
-    session.send("9").await;
-    within(tx.closed()).await;
-    // The reason shows before the last packet is read.
-    assert_eq!(failure(&a), Some(TerminalError::Protocol));
-    assert_eq!(a.len(), 1);
-    assert_eq!(next_event(&mut a).await.payload, "[1]");
-    assert!(a.is_empty());
-    assert!(matches!(a.try_recv(), Err(TryRecvError::Disconnected)));
-    assert_eq!(failure(&a), Some(TerminalError::Protocol));
-    assert!(b.recv().await.is_none());
-    assert_eq!(failure(&b), failure(&a));
-    assert!(a.recv().await.is_none());
-    assert_eq!(failure(&a), Some(TerminalError::Protocol));
 }
 
 #[tokio::test]

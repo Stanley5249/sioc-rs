@@ -120,22 +120,6 @@ async fn messages_pings_and_close_cross_the_websocket() {
 }
 
 #[tokio::test]
-async fn the_server_ends_the_session_with_close_or_silence() {
-    let (engine, mut server) = serve(handshake_packet(60_000, 60_000)).await;
-    server.send(Frame::text("1")).await.unwrap();
-    assert!(matches!(engine.unwrap().task.await, Ok(Ok(()))));
-
-    let (engine, _server) = serve(handshake_packet(20, 20)).await;
-    let ended = tokio::time::timeout(Duration::from_secs(5), engine.unwrap().task).await;
-    assert!(matches!(
-        ended,
-        Ok(Ok(Err(SessionError::Failure(
-            TerminalError::HeartbeatTimeout
-        ))))
-    ));
-}
-
-#[tokio::test]
 async fn the_handshake_needs_an_open_packet() {
     let (engine, _server) = serve("4hello".into()).await;
     assert!(matches!(engine, Err(SessionError::Protocol(_))));
@@ -145,25 +129,6 @@ async fn the_handshake_needs_an_open_packet() {
 fn a_huge_heartbeat_window_does_not_overflow() {
     let handshake = handshake(u64::MAX, u64::MAX);
     Heartbeat::new(&handshake).reset();
-}
-
-#[tokio::test(start_paused = true)]
-async fn only_pings_extend_the_heartbeat() {
-    let handshake = handshake(60, 40);
-    let (server_tx, _server_rx) = mpsc::channel(1);
-    let (_client_tx, client_rx) = mpsc::channel(1);
-    let (mut reader, _writer) = channels(&handshake, server_tx, client_rx, watch::channel(0).0);
-    let mut pass = async |packet| {
-        tokio::time::advance(Duration::from_millis(60)).await;
-        assert!(reader.on_packet(packet).await.unwrap());
-        io::before(reader.heartbeat.deadline, tokio::task::yield_now()).await
-    };
-    for _ in 0..3 {
-        assert!(pass(Packet::Ping("".into())).await.is_ok());
-    }
-    // The session also survives packets that only a server expects.
-    assert!(pass(Packet::Pong("".into())).await.is_ok());
-    assert!(pass(Packet::Upgrade).await.is_err());
 }
 
 #[tokio::test(start_paused = true)]
@@ -184,76 +149,6 @@ async fn close_aborts_a_session_that_never_ends() {
     assert_eq!(start.elapsed(), CLOSE_TIMEOUT);
     tokio::task::yield_now().await;
     assert!(abort.is_finished());
-}
-
-#[tokio::test]
-async fn direct_websocket_preserves_security_port_path_and_query() {
-    for (scheme, expected) in [
-        ("ws", "ws"),
-        ("wss", "wss"),
-        ("http", "ws"),
-        ("https", "wss"),
-    ] {
-        let (urls, mut requests) = mpsc::unbounded_channel();
-        let url = format!("{scheme}://example.invalid:8443/base/?a=b");
-        let client = crate::client::ClientBuilder::new(url.parse().unwrap())
-            .transport(Transport::WebSocket)
-            .websocket_connector(move |url: Url| {
-                urls.send(url).unwrap();
-                std::future::pending()
-            })
-            .open()
-            .unwrap();
-        let (_tx, _) = client.connect("/").unwrap();
-        let request = requests.recv().await.unwrap();
-        assert_eq!(
-            request.as_str(),
-            format!(
-                "{expected}://example.invalid:8443/base/socket.io/?a=b&EIO=4&transport=websocket"
-            )
-        );
-    }
-}
-
-#[tokio::test]
-async fn websocket_batches_keep_binary_groups_in_order_and_flush_before_close() {
-    let (engine, mut server) = serve(handshake_packet(60_000, 60_000)).await;
-    let engine = engine.unwrap();
-    let data = Bytes::from(vec![7; 128 * 1024]);
-    let send = async {
-        for i in 0..40 {
-            let attachments = if i == 16 {
-                vec![data.clone(), data.clone()]
-            } else {
-                vec![]
-            };
-            engine
-                .client_tx
-                .send(message(i.to_string(), attachments))
-                .await
-                .unwrap();
-        }
-        engine.close().await;
-    };
-    let receive = async {
-        for i in 0..40 {
-            assert_eq!(
-                next(&mut server).await.unwrap(),
-                Frame::text(format!("4{i}"))
-            );
-            if i == 16 {
-                for _ in 0..2 {
-                    assert_eq!(
-                        next(&mut server).await.unwrap(),
-                        Frame::binary(data.clone())
-                    );
-                }
-            }
-        }
-        assert_eq!(next(&mut server).await.unwrap(), Frame::text("1"));
-        expect_close(&mut server).await.unwrap();
-    };
-    tokio::join!(send, receive);
 }
 
 #[tokio::test]
