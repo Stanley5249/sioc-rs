@@ -13,6 +13,7 @@ use {
     super::proof::*,
     crate::spec::client::{self as spec, Client},
     crate::spec::outside::*,
+    crate::spec::wire,
     vstd::prelude::*,
     vstd::std_specs::btree::btree_map_wf,
 };
@@ -38,12 +39,14 @@ pub(crate) trait Handle: Sized {
         out is Err ==> out->Err_0 == packet && inbox(*final(self)) == inbox(*old(self)),
     ))]
     fn offer(&mut self, packet: ServerPacket) -> Result<(), ServerPacket>;
-    /// Tells waiting replies which connection they can still reach.
-    #[cfg_attr(verus_only, verus_spec(ensures
+    /// Tells waiting replies which connection they can still reach. No
+    /// connection has the number 0.
+    #[cfg_attr(verus_only, verus_spec(requires connection != Some(0u64), ensures
         reach(*final(self)) == connection,
         inbox(*final(self)) == inbox(*old(self)),
     ))]
     fn connection(&mut self, connection: Option<u64>);
+    #[cfg_attr(verus_only, verus_spec(ensures ended(self)))]
     fn end(self, reason: CloseReason);
 }
 
@@ -255,7 +258,7 @@ impl<H: Handle, M, W: Waiter> Name<H, M, W> {
 impl<H: Handle, M, W: Waiter> Name<H, M, W> {
     /// Returns a packet for the receiver. Anything out of place is ignored,
     /// because it can cross what this client sent.
-    #[cfg_attr(verus_only, verus_spec(out => requires old(self).wf(),
+    #[cfg_attr(verus_only, verus_spec(out => requires old(self).wf(), connection > 0,
         ensures
             final(self).step(*old(self), old(self)@.receive(kind_of(packet), connection)),
             final(self).acks() == match packet {
@@ -477,13 +480,19 @@ impl<H: Handle, M, W: Waiter> Core<H, M, W> {
     }
 
     /// Returns the id of the new socket.
-    #[cfg_attr(verus_only, verus_spec(out => requires old(self).wf(), reach(handle) is None, inbox(handle).len() == 0, ensures
-        final(self).wf(),
-        final(self).same_but(*old(self), ns_text(ns)),
-        final(self).held == old(self).held,
-        out is Ok <==> !old(self).shut_down && old(self).at(ns_text(ns)).socket is None,
-        out is Ok ==> out->Ok_0 > old(self).next_id,
-        final(self).at(ns_text(ns)) == if out is Ok { old(self).at(ns_text(ns)).connect(out->Ok_0) } else { old(self).at(ns_text(ns)) },
+    #[cfg_attr(verus_only, verus_spec(out =>
+        requires
+            old(self).wf(),
+            wire::is_namespace(ns_text(ns)),
+            reach(handle) is None,
+            inbox(handle).len() == 0,
+        ensures
+            final(self).wf(),
+            final(self).same_but(*old(self), ns_text(ns)),
+            final(self).held == old(self).held,
+            out is Ok <==> !old(self).shut_down && old(self).at(ns_text(ns)).socket is None,
+            out is Ok ==> old(self).next_id < out->Ok_0 <= final(self).next_id,
+            final(self).at(ns_text(ns)) == if out is Ok { old(self).at(ns_text(ns)).connect(out->Ok_0) } else { old(self).at(ns_text(ns)) },
     ))]
     pub(crate) fn connect(&mut self, ns: ByteString, handle: H) -> Result<u64, SocketError> {
         if self.shut_down {
@@ -611,12 +620,17 @@ impl<H: Handle, M, W: Waiter> Core<H, M, W> {
         final(self).wf(),
         forall|ns| final(self).at(ns) == Client::<M>::new(),
         *final(self) == (Self { names: final(self).names, held: None, engine: Engine::Idle, ..*old(self) }),
+        all_ended(old(self).names@, 0),
     ))]
     fn end_all(&mut self, reason: &CloseReason) {
         self.engine = Engine::Idle;
         self.held = None;
         #[cfg_attr(verus_only, verus_spec(
-            invariant *self == (Self { names: self.names, held: None, engine: Engine::Idle, ..*old(self) }),
+            invariant
+                *self == (Self { names: self.names, held: None, engine: Engine::Idle, ..*old(self) }),
+                self.names@ == old(self).names@.take(self.names@.len() as int),
+                self.names@.len() <= old(self).names@.len(),
+                all_ended(old(self).names@, self.names@.len() as int),
             ensures self.names@.len() == 0,
             decreases self.names@.len(),
         ))]
@@ -628,6 +642,7 @@ impl<H: Handle, M, W: Waiter> Core<H, M, W> {
     /// The driver stops, so no handle may wait for it.
     #[cfg_attr(verus_only, verus_spec(ensures
         final(self).wf(), final(self).shut_down, forall|ns| final(self).at(ns) == Client::<M>::new(),
+        all_ended(old(self).names@, 0),
     ))]
     pub(crate) fn shut_down(&mut self) {
         self.shut_down = true;
@@ -679,6 +694,7 @@ impl<H: Handle, M, W: Waiter> Core<H, M, W> {
         final(self).held is None,
         final(self).engine == if retry { Engine::Opening } else { Engine::Idle },
         forall|ns| final(self).at(ns) == if retry { old(self).at(ns).lose() } else { Client::<M>::new() },
+        !retry ==> all_ended(old(self).names@, 0),
     ))]
     pub(crate) fn failed(&mut self, error: TerminalError, retry: bool) {
         if retry {
@@ -787,7 +803,7 @@ impl<H: Handle, M, W: Waiter> Core<H, M, W> {
     }
 
     /// Routes a packet from the server. The caller waits while one is held.
-    #[cfg_attr(verus_only, verus_spec(requires old(self).wf(), old(self).held is None, ensures
+    #[cfg_attr(verus_only, verus_spec(requires old(self).wf(), old(self).held is None, connection > 0, ensures
         final(self).wf(),
         final(self).same_but(*old(self), ns@),
         final(self).at(ns@) == old(self).at(ns@).receive(kind_of(packet), connection),

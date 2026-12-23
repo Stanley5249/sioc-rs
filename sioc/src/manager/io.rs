@@ -149,6 +149,7 @@ pub(crate) fn ignored() {
 
 /// Unique in the process, so a reply cannot pass for one of another client.
 #[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(out => ensures out > 0))]
 pub(crate) fn new_connection() -> u64 {
     static CONNECTIONS: AtomicU64 = AtomicU64::new(1);
     CONNECTIONS.fetch_add(1, Ordering::Relaxed)

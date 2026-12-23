@@ -11,6 +11,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, SetOnce, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite;
 use url::Url;
+#[cfg(verus_only)]
+use {crate::spec::driver::*, crate::spec::engine::max_capacity, vstd::prelude::*};
 
 use crate::ack::{AckSender, Acknowledge};
 use crate::engine::Connector;
@@ -23,9 +25,35 @@ use crate::packet::{ClientPacket, DynAckId, DynEvent, ServerPacket};
 use crate::parser::Payload;
 use crate::{engine, parser};
 
+#[cfg(verus_only)]
+verus! {
+
+broadcast use {core_sound, core_changes, handle_inbox, handle_reach};
+
+impl SocketBuilder<'_> {
+    /// `ClientBuilder::open` checks it.
+    pub closed spec fn fits(self) -> bool {
+        &&& 0 < self.client.channels.sender <= max_capacity()
+        &&& 0 < self.client.channels.receiver <= max_capacity()
+    }
+}
+
+} // verus!
+
+/// What a handle does to the core, which never touches the driver's part.
+macro_rules! change {
+    (|$core:ident| -> $out:ty $body:block) => {
+        contract!(
+            [requires old($core).wf(), ensures final($core).wf(), asked(*final($core), *old($core))]
+            |$core: &mut Core| -> $out $body
+        )
+    };
+}
+
 /// Queue capacities in items. A single `usize` sets all three. These limits
 /// do not bound bytes or the number of submitted requests awaiting an ack.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(verus_only, verus_verify)]
 #[non_exhaustive]
 pub struct ChannelConfig {
     /// Each queue between the engine and manager. A client packet occupies
@@ -244,6 +272,7 @@ impl ClientBuilder {
 /// socket.io-client's `Manager`. Open a separate client for a namespace that
 /// must not share the connection.
 #[derive(Debug)]
+#[cfg_attr(verus_only, verus_verify)]
 pub struct Client {
     pub(crate) shared: ClientHandle,
     task: JoinHandle<()>,
@@ -252,11 +281,20 @@ pub struct Client {
 
 /// Lets the task end with the last namespace once the client drops.
 #[derive(Debug)]
+#[cfg_attr(verus_only, verus_verify)]
 pub(crate) struct ClientHandle(pub Arc<Shared>);
+
+#[cfg_attr(verus_only, verus_verify)]
+impl ClientHandle {
+    #[cfg_attr(verus_only, verus_verify)]
+    fn release(&self) {
+        self.0.with(change!(|core| -> () { core.drop_client() }));
+    }
+}
 
 impl Drop for ClientHandle {
     fn drop(&mut self) {
-        self.0.with(|core| core.drop_client());
+        self.release();
     }
 }
 
@@ -329,6 +367,7 @@ impl Client {
 /// # }
 /// ```
 #[must_use = "call connect() to connect to the namespace"]
+#[cfg_attr(verus_only, verus_verify)]
 pub struct SocketBuilder<'a> {
     client: &'a Client,
     ns: ByteString,
@@ -345,12 +384,14 @@ impl std::fmt::Debug for SocketBuilder<'_> {
     }
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl SocketBuilder<'_> {
     /// Selects the namespace. Names start with `/` and cannot contain a comma
     /// or U+001E.
     ///
     /// Passing a `&str` copies the name. [`ByteString::from_static`] avoids
     /// the copy for string literals.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn namespace(mut self, ns: impl Into<ByteString>) -> Self {
         self.ns = ns.into();
         self
@@ -358,6 +399,7 @@ impl SocketBuilder<'_> {
 
     /// Sets the CONNECT payload, like the `auth` option, which the client
     /// sends again on every reconnection. It must serialize to a JSON object.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn auth<T: serde::Serialize>(mut self, auth: &T) -> Self {
         self.auth = crate::payload::to_json(auth)
             .map_err(SocketError::from)
@@ -381,9 +423,10 @@ impl SocketBuilder<'_> {
     ///
     /// Returns an error if the namespace or auth payload is invalid, the
     /// namespace is already open, or the client's task has ended.
+    #[cfg_attr(verus_only, verus_spec(requires self.fits()))]
     pub fn connect(self) -> Result<(SocketSender, SocketReceiver), SocketError> {
         let ns = self.ns;
-        if !parser::is_namespace(&ns) {
+        if !parser::is_namespace(ns.as_str()) {
             return Err(SocketError::InvalidNamespace);
         }
         let ChannelConfig {
@@ -401,7 +444,9 @@ impl SocketBuilder<'_> {
             packet_tx,
         };
         let shared = &self.client.shared.0;
-        let id = shared.with(|core| core.connect(ns.clone(), handle))?;
+        let id = shared.with(change!(|core| -> Result<u64, SocketError> {
+            core.connect(ns.clone(), handle)
+        }))?;
         let sender = SocketSender {
             inner: Arc::new(Inner {
                 shared: Arc::clone(shared),
@@ -422,11 +467,17 @@ impl SocketBuilder<'_> {
 ///
 /// See [Typed events and acks](../index.html#typed-events-and-acks).
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    verus_only,
+    verus_verify,
+    verifier::allow(autoderive_clone_without_spec)
+)]
 pub struct SocketSender {
     inner: Arc<Inner>,
 }
 
 #[derive(Debug)]
+#[cfg_attr(verus_only, verus_verify)]
 struct Inner {
     shared: Arc<Shared>,
     ns: ByteString,
@@ -438,11 +489,16 @@ struct Inner {
     reason: Arc<SetOnce<CloseReason>>,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl Inner {
+    #[cfg_attr(verus_only, verus_verify)]
     fn disconnect(&self) {
-        self.shared.with(|core| core.disconnect(&self.ns, self.id));
+        self.shared.with(change!(|core| -> () {
+            core.disconnect(self.ns.as_str(), self.id)
+        }));
     }
 
+    #[cfg_attr(verus_only, verus_verify)]
     fn message(
         &self,
         id: Option<u64>,
@@ -450,11 +506,12 @@ impl Inner {
         slot: OwnedSemaphorePermit,
     ) -> Message {
         Message {
-            packet: payload.into_message(&self.ns, id),
+            packet: payload.into_message(self.ns.as_str(), id),
             _slot: slot,
         }
     }
 
+    #[cfg_attr(verus_only, verus_verify)]
     async fn event(
         &self,
         payload: &str,
@@ -462,14 +519,15 @@ impl Inner {
         ack_tx: Option<AckSender>,
     ) -> Result<(), SocketError> {
         let payload = Payload::new(payload, attachments, true)?;
-        let slot = Arc::clone(&self.capacity).acquire_owned().await;
-        let slot = slot.map_err(|_| SocketError::Closed)?;
+        let slot = acquire(&self.capacity).await?;
         let encode = |id| self.message(id, payload, slot);
         let waiter = ack_tx.map(Waiter::new);
-        self.shared
-            .with(|core| core.emit(&self.ns, self.id, waiter, encode))
+        self.shared.with(change!(|core| -> Result<(), SocketError> {
+            core.emit(self.ns.as_str(), self.id, waiter, encode)
+        }))
     }
 
+    #[cfg_attr(verus_only, verus_verify)]
     async fn reply(
         &self,
         payload: &str,
@@ -478,19 +536,33 @@ impl Inner {
     ) -> Result<(), SocketError> {
         let (id, connection) = id.into_parts();
         let payload = Payload::new(payload, attachments, false)?;
-        // The buffer may stay full across a reconnection, which leaves the
-        // reply without a recipient.
-        let mut current = self.connection.clone();
-        let slot = tokio::select! {
-            _ = current.wait_for(|current| *current != connection) => {
-                return Err(SocketError::Closed);
-            }
-            slot = Arc::clone(&self.capacity).acquire_owned() => slot,
-        };
-        let slot = slot.map_err(|_| SocketError::Closed)?;
+        let slot = acquire_while(&self.capacity, &self.connection, connection).await?;
         let message = self.message(Some(id), payload, slot);
-        self.shared
-            .with(|core| core.reply(&self.ns, self.id, connection, message))
+        self.shared.with(change!(|core| -> Result<(), SocketError> {
+            core.reply(self.ns.as_str(), self.id, connection, message)
+        }))
+    }
+}
+
+/// Waits for room in the send buffer, or fails once the socket ended.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+async fn acquire(capacity: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, SocketError> {
+    let slot = Arc::clone(capacity).acquire_owned().await;
+    slot.map_err(|_| SocketError::Closed)
+}
+
+/// Like [`acquire`] for a reply. The buffer may stay full across a
+/// reconnection, which leaves the reply without a recipient.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+async fn acquire_while(
+    capacity: &Arc<Semaphore>,
+    current: &watch::Receiver<u64>,
+    connection: u64,
+) -> Result<OwnedSemaphorePermit, SocketError> {
+    let mut current = current.clone();
+    tokio::select! {
+        _ = current.wait_for(|current| *current != connection) => Err(SocketError::Closed),
+        slot = acquire(capacity) => slot,
     }
 }
 
@@ -613,6 +685,7 @@ impl SocketSender {
 ///
 /// See [Typed events and acks](../index.html#typed-events-and-acks).
 #[derive(Debug)]
+#[cfg_attr(verus_only, verus_verify)]
 pub struct SocketReceiver {
     packet_rx: mpsc::Receiver<ServerPacket>,
     reason: Arc<SetOnce<CloseReason>>,

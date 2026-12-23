@@ -3,7 +3,7 @@
 use std::sync::PoisonError;
 
 #[cfg(verus_only)]
-use vstd::prelude::*;
+use {crate::spec::driver::*, vstd::prelude::*};
 
 use super::sync::{Mutex, MutexGuard, Notify};
 
@@ -30,8 +30,13 @@ impl<C> Shared<C> {
         }
     }
 
-    #[cfg_attr(verus_only, verifier::external)]
-    /// Runs `f` on the core and wakes the driver.
+    /// Runs `f` for a handle and wakes the driver.
+    #[cfg_attr(verus_only, verus_verify(external_body))]
+    #[cfg_attr(verus_only, verus_spec(requires
+        forall|core: &mut C| sound(*core) ==> #[trigger] f.requires((core,)),
+        forall|core: &mut C, out: R| sound(*core) && #[trigger] f.ensures((core,), out)
+            ==> sound(*final(core)) && changes(*final(core), *core),
+    ))]
     pub fn with<R>(&self, f: impl FnOnce(&mut C) -> R) -> R {
         let result = f(&mut self.lock());
         self.wake.notify_one();

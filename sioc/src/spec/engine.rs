@@ -57,7 +57,13 @@ pub assume_specification<T>[ mpsc::channel::<T> ](capacity: usize) -> (out: (mps
         sent(out.0) == Seq::<T>::empty(),
 ;
 
-pub assume_specification<T>[ watch::channel::<T> ](init: T) -> (watch::Sender<T>, watch::Receiver<T>);
+pub assume_specification<T>[ watch::channel::<T> ](init: T) -> (out: (watch::Sender<T>, watch::Receiver<T>))
+    ensures
+        shared_value(out.0) == init,
+;
+
+/// What the receivers see.
+pub uninterp spec fn shared_value<T>(tx: watch::Sender<T>) -> T;
 
 #[verifier::external_type_specification]
 #[verifier::external_body]
