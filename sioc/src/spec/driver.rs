@@ -68,9 +68,14 @@ pub assume_specification<T>[ SetOnce::<T>::set ](cell: &SetOnce<T>, value: T) ->
 pub struct ExOneshot<T>(oneshot::Sender<T>);
 
 pub assume_specification<T>[ oneshot::Sender::<T>::send ](tx: oneshot::Sender<T>, value: T) -> Result<(), T>
+    ensures
+        delivered(tx) == value,
     opens_invariants none
     no_unwind
 ;
+
+/// What the other end got.
+pub uninterp spec fn delivered<T>(tx: oneshot::Sender<T>) -> T;
 
 /// Whether the other end is gone.
 pub uninterp spec fn closed<T>(tx: oneshot::Sender<T>) -> bool;
@@ -102,6 +107,11 @@ pub(crate) broadcast axiom fn waiter_request(waiter: Waiter)
 pub(crate) broadcast axiom fn waiter_gave_up(waiter: Waiter)
     ensures
         #[trigger] gave_up(waiter) == (waiter.tx is None || closed(waiter.tx->0)),
+;
+
+pub(crate) broadcast axiom fn waiter_answer(waiter: Waiter)
+    ensures
+        #[trigger] answer(waiter) == delivered(waiter.tx->0)->Ok_0,
 ;
 
 pub assume_specification[ tokio::time::sleep ](delay: ::core::time::Duration) -> Sleep;
@@ -220,6 +230,7 @@ pub(crate) open spec fn learned(new: Core, old: Core, event: Event, retry: bool)
         Event::Opened => new == (core::Core { engine: core::Engine::Open, ..old }),
         Event::Packet(ns, packet) => {
             &&& new.same_but(old, ns_text(ns))
+            &&& old.resolves(ns_text(ns), packet)
             &&& exists|connection: u64| new.at(ns_text(ns)) == #[trigger] old.at(ns_text(ns)).receive(kind_of(packet), connection)
         },
         Event::Receipt(receipt) => {

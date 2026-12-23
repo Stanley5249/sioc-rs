@@ -53,7 +53,7 @@ pub(crate) trait Waiter: Sized {
     /// From now on the server may see the request, whatever happens next.
     #[cfg_attr(verus_only, verus_spec(ensures left(*final(self)), request(*final(self)) == request(*old(self))))]
     fn submitted(&mut self);
-    #[cfg_attr(verus_only, verus_spec(requires left(self)))]
+    #[cfg_attr(verus_only, verus_spec(requires left(self), ensures gave_up(self) || answer(self) == ack))]
     fn resolve(self, ack: DynAck);
     /// Whether nobody waits for the ack anymore.
     #[cfg_attr(verus_only, verus_spec(out => ensures out ==> gave_up(*self)))]
@@ -263,6 +263,7 @@ impl<H: Handle, M, W: Waiter> Name<H, M, W> {
                 _ if final(self)@.wire is Connected => old(self).acks(),
                 _ => Map::empty(),
             },
+            old(self).resolves(packet),
             out is Some <==> old(self)@.passes(kind_of(packet)),
             out is Some ==> shown(packet, final(self)@.wire->Connected_0, out->0),
     ))]
@@ -790,6 +791,7 @@ impl<H: Handle, M, W: Waiter> Core<H, M, W> {
         final(self).wf(),
         final(self).same_but(*old(self), ns@),
         final(self).at(ns@) == old(self).at(ns@).receive(kind_of(packet), connection),
+        old(self).resolves(ns@, packet),
         old(self).at(ns@).passes(kind_of(packet)) ==> exists|shows: ServerPacket| {
             &&& #[trigger] shown(packet, final(self).at(ns@).wire->Connected_0, shows)
             &&& final(self).arrivals(ns@) == old(self).arrivals(ns@).push(shows)
