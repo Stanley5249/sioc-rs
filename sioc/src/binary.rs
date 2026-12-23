@@ -5,23 +5,29 @@
 use bytes::Bytes;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+#[cfg(verus_only)]
+use vstd::prelude::*;
 
 use crate::error::AttachmentsError;
 
 /// The most attachments in one packet. The protocol sets no limit, but
 /// socket.io-parser's `maxAttachments` defaults to 10, so a JavaScript server
 /// refuses a larger packet. The limit also bounds reassembly.
+#[cfg_attr(verus_only, verus_verify)]
 pub const MAX_ATTACHMENTS: usize = 10;
 
 /// A field that stands for an attachment, from [`AttachmentsBuilder::attach`]
 /// or a received payload.
 #[derive(Debug)]
+#[cfg_attr(verus_only, verus_verify)]
 pub struct Placeholder {
     slot: usize,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl Placeholder {
     /// Returns the zero-based attachment index.
+    #[cfg_attr(verus_only, verus_spec(out => ensures out == self.index()))]
     #[must_use]
     pub fn slot(self) -> usize {
         self.slot
@@ -32,13 +38,17 @@ impl Placeholder {
     /// # Errors
     ///
     /// Returns an error if the slot is outside `attachments`.
+    #[cfg_attr(verus_only, verus_spec(out => ensures
+        out is Ok <==> self.index() < attachments@.len(),
+        out is Ok ==> *out->Ok_0 == attachments@[self.index()],
+    ))]
     pub fn get(self, attachments: &[Bytes]) -> Result<&Bytes, AttachmentsError> {
-        attachments
-            .get(self.slot)
-            .ok_or(AttachmentsError::InvalidSlot {
-                slot: self.slot,
-                count: attachments.len(),
-            })
+        let (slot, count) = (self.slot, attachments.len());
+        if slot < count {
+            Ok(&attachments[slot])
+        } else {
+            Err(AttachmentsError::InvalidSlot { slot, count })
+        }
     }
 }
 
@@ -69,20 +79,48 @@ impl<'de> Deserialize<'de> for Placeholder {
     }
 }
 
+#[cfg(verus_only)]
+verus! {
+
+impl Placeholder {
+    pub closed spec fn index(self) -> int {
+        self.slot as int
+    }
+}
+
+impl View for AttachmentsBuilder {
+    type V = Seq<Bytes>;
+
+    closed spec fn view(&self) -> Seq<Bytes> {
+        self.attachments@
+    }
+}
+
+} // verus!
+
 /// Collects attachments in an emit or ack closure.
 #[derive(Debug, Default)]
+#[cfg_attr(verus_only, verus_verify)]
 pub struct AttachmentsBuilder {
     attachments: Vec<Bytes>,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl AttachmentsBuilder {
     /// Creates an empty builder.
     #[must_use]
+    #[cfg_attr(verus_only, verus_spec(out => ensures out@.len() == 0))]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            attachments: Vec::new(),
+        }
     }
 
     /// Adds `data` as the next attachment and returns its placeholder.
+    #[cfg_attr(verus_only, verus_spec(out => ensures
+        final(self)@ == old(self)@.push(data),
+        final(self)@[out.index()] == data,
+    ))]
     pub fn attach(&mut self, data: Bytes) -> Placeholder {
         self.attachments.push(data);
         Placeholder {
@@ -91,6 +129,7 @@ impl AttachmentsBuilder {
     }
 
     /// Returns the attachments in the order they were added.
+    #[cfg_attr(verus_only, verus_spec(out => ensures out@ == self@))]
     #[must_use]
     pub fn finish(self) -> Vec<Bytes> {
         self.attachments

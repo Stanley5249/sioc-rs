@@ -2,23 +2,47 @@
 
 use std::time::Duration;
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+
 use crate::client::ReconnectionConfig;
 
 /// Attempt `n` waits `delay * 2^n`, moved up or down by a random share of up
 /// to `randomization_factor` of itself, and capped at `delay_max`.
 #[derive(Debug)]
+#[cfg_attr(verus_only, verus_verify)]
 pub(crate) struct Backoff {
     config: ReconnectionConfig,
     attempts: u32,
     rng: fastrand::Rng,
 }
 
+#[cfg(verus_only)]
+verus! {
+
 impl Backoff {
-    pub fn new(mut config: ReconnectionConfig, rng: fastrand::Rng) -> Self {
-        // As in JS, a factor outside 0 to 1 means no jitter.
-        if !(config.randomization_factor > 0.0 && config.randomization_factor <= 1.0) {
-            config.randomization_factor = 0.0;
+    /// How many attempts are left, if there is a limit.
+    pub(crate) closed spec fn left(self) -> Option<int> {
+        match self.config.attempts {
+            Some(max) => Some(if self.attempts < max { max - self.attempts } else { 0 }),
+            None => None,
         }
+    }
+
+    pub(crate) closed spec fn limit(self) -> Option<int> {
+        match self.config.attempts {
+            Some(max) => Some(max as int),
+            None => None,
+        }
+    }
+}
+
+} // verus!
+
+#[cfg_attr(verus_only, verus_verify)]
+impl Backoff {
+    #[cfg_attr(verus_only, verus_spec(out => ensures out.left() == out.limit()))]
+    pub(crate) fn new(config: ReconnectionConfig, rng: fastrand::Rng) -> Self {
         Self {
             config,
             attempts: 0,
@@ -28,43 +52,54 @@ impl Backoff {
 
     /// Counts an attempt and returns its delay, or `None` once the attempts
     /// ran out.
-    pub fn next_delay(&mut self) -> Option<Duration> {
-        let ReconnectionConfig {
-            attempts,
-            delay,
-            delay_max,
-            randomization_factor,
-        } = self.config;
-        if attempts.is_some_and(|max| self.attempts >= max) {
-            return None;
+    #[cfg_attr(verus_only, verus_spec(out => ensures
+        final(self).limit() == old(self).limit(),
+        out is None <==> old(self).left() == Some(0int),
+        out is Some && old(self).left() is Some ==> final(self).left() == Some(old(self).left()->0 - 1),
+    ))]
+    pub(crate) fn next_delay(&mut self) -> Option<Duration> {
+        match self.config.attempts {
+            Some(max) if self.attempts >= max => return None,
+            _ => {}
         }
-        // Both operands stay finite, so a zero delay stays zero and jitter
-        // never subtracts infinity from infinity.
-        let exponent = i32::try_from(self.attempts).unwrap_or(i32::MAX);
-        let millis =
-            (delay.as_secs_f64() * 1000.0 * 2_f64.powi(exponent).min(f64::MAX)).min(f64::MAX);
+        let delay = delay(&self.config, self.attempts, self.rng.f64());
         self.attempts = self.attempts.saturating_add(1);
-
-        let random = self.rng.f64();
-        let deviation = (random * randomization_factor * millis).floor();
-        // One random number picks both the deviation and its sign, as in JS.
-        let millis = if (random * 10.0).floor() % 2.0 == 0.0 {
-            millis - deviation
-        } else {
-            millis + deviation
-        };
-        let seconds = millis.clamp(0.0, delay_max.as_secs_f64() * 1000.0).floor() / 1000.0;
-        // The cap may round past `Duration::MAX` as a float, so it is kept
-        // exact.
-        Some(if seconds >= delay_max.as_secs_f64() {
-            delay_max
-        } else {
-            Duration::from_secs_f64(seconds)
-        })
+        Some(delay)
     }
 
-    pub fn reset(&mut self) {
+    #[cfg_attr(verus_only, verus_spec(ensures
+        final(self).limit() == old(self).limit(),
+        final(self).left() == old(self).limit(),
+    ))]
+    pub(crate) fn reset(&mut self) {
         self.attempts = 0;
+    }
+}
+
+/// `random` is at least 0 and less than 1.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn delay(config: &ReconnectionConfig, attempts: u32, random: f64) -> Duration {
+    // As in JS, a factor outside 0 to 1 means no jitter.
+    let factor = Some(config.randomization_factor).filter(|factor| (0.0..=1.0).contains(factor));
+    // Both operands stay finite, so a zero delay stays zero and jitter never
+    // subtracts infinity from infinity.
+    let exponent = i32::try_from(attempts).unwrap_or(i32::MAX);
+    let millis = config.delay.as_secs_f64() * 1000.0 * 2_f64.powi(exponent).min(f64::MAX);
+    let millis = millis.min(f64::MAX);
+    let deviation = (random * factor.unwrap_or(0.0) * millis).floor();
+    // One random number picks both the deviation and its sign, as in JS.
+    let sign = if (random * 10.0).floor() % 2.0 == 0.0 {
+        -1.0
+    } else {
+        1.0
+    };
+    let cap = config.delay_max.as_secs_f64();
+    let seconds = (millis + sign * deviation).clamp(0.0, cap * 1000.0).floor() / 1000.0;
+    // The cap may round past `Duration::MAX` as a float, so it is kept exact.
+    if seconds >= cap {
+        config.delay_max
+    } else {
+        Duration::from_secs_f64(seconds)
     }
 }
 

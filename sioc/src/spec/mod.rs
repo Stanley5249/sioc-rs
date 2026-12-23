@@ -12,3 +12,4 @@ pub mod liveness;
 pub mod outside;
 pub mod rules;
 pub mod session;
+pub mod wire;
