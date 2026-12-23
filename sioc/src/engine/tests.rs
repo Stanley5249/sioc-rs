@@ -4,6 +4,7 @@
 use futures_util::{FutureExt, SinkExt, Stream, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::{self, Message as Frame};
+use tokio_util::task::AbortOnDropHandle;
 
 use super::*;
 use crate::error::TerminalError;
@@ -38,7 +39,7 @@ pub(super) fn config(url: &str) -> Arc<Config> {
     Arc::new(Config {
         url: Url::parse(url).unwrap(),
         http: reqwest::Client::builder().no_proxy().build().unwrap(),
-        connector: Box::new(|url| connect(url).boxed()),
+        connector: Connector(Box::new(|url| connect(url).boxed())),
         transport: Transport::WebSocket,
         capacity: 4,
     })

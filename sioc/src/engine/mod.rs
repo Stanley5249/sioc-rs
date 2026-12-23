@@ -22,13 +22,11 @@ use bytes::Bytes;
 use bytestring::ByteString;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
-use tokio_util::task::AbortOnDropHandle;
-use tracing::Instrument;
 use url::Url;
 #[cfg(verus_only)]
 use {crate::spec::engine::*, vstd::prelude::*};
 
-use self::io::Queue;
+use self::io::{Queue, Task};
 use self::packet::{Handshake, Packet};
 pub use self::websocket::WebSocketStream;
 pub(crate) use self::websocket::{Connector, connect};
@@ -37,6 +35,7 @@ use crate::error::SessionError;
 /// How long a closing session may take to send Close before it is aborted,
 /// like the `closeTimeout` of `ws`. A socket that accepts no writes, or a
 /// polling server that never answers, would otherwise hold the close open.
+#[cfg_attr(verus_only, verus_verify(external_body))]
 pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The transport a session starts with, like the `transports` option.
@@ -51,34 +50,26 @@ pub enum Transport {
 }
 
 impl Transport {
-    /// Like `createTransport`, the transport chooses the scheme and owns
-    /// the protocol query parameters. Only an upgrade starts with a sid.
+    /// Like `createTransport`, the transport chooses the scheme and owns the
+    /// protocol query parameters. Only a new session has no `sid`.
     fn url(self, base: &Url, sid: Option<&str>) -> Result<Url, SessionError> {
-        let secure = match base.scheme() {
-            "http" | "ws" => false,
-            "https" | "wss" => true,
+        let (scheme, transport) = match (self, base.scheme()) {
+            (Self::Polling, "http" | "ws") => ("http", "polling"),
+            (Self::Polling, "https" | "wss") => ("https", "polling"),
+            (Self::WebSocket, "http" | "ws") => ("ws", "websocket"),
+            (Self::WebSocket, "https" | "wss") => ("wss", "websocket"),
             _ => return Err(SessionError::Protocol("unsupported server URL scheme")),
         };
-        let (scheme, transport) = match self {
-            Self::Polling => (if secure { "https" } else { "http" }, "polling"),
-            Self::WebSocket => (if secure { "wss" } else { "ws" }, "websocket"),
-        };
+        let own = |key: &str| matches!(key, "EIO" | "transport" | "sid");
         let mut url = base.clone();
-        url.set_scheme(scheme)
-            .map_err(|()| SessionError::Protocol("invalid server URL"))?;
         url.set_fragment(None);
-        let reserved = |key: &str| matches!(key, "EIO" | "transport" | "sid");
-        if base.query_pairs().any(|(key, _)| reserved(&key)) {
-            url.query_pairs_mut()
-                .clear()
-                .extend_pairs(base.query_pairs().filter(|(key, _)| !reserved(key)));
-        }
         url.query_pairs_mut()
-            .append_pair("EIO", "4")
-            .append_pair("transport", transport);
-        if let Some(sid) = sid {
-            url.query_pairs_mut().append_pair("sid", sid);
-        }
+            .clear()
+            .extend_pairs(base.query_pairs().filter(|(key, _)| !own(key)))
+            .extend_pairs([("EIO", "4"), ("transport", transport)])
+            .extend_pairs(sid.map(|sid| ("sid", sid)));
+        let set = url.set_scheme(scheme);
+        set.map_err(|()| SessionError::Protocol("invalid server URL"))?;
         Ok(url)
     }
 }
@@ -111,59 +102,65 @@ pub(crate) struct Config {
 }
 
 /// One open session.
+#[cfg_attr(verus_only, verus_verify)]
 pub(crate) struct Engine {
     pub client_tx: mpsc::Sender<ClientMessage>,
     pub server_rx: mpsc::Receiver<ServerMessage>,
     /// The latest receipt, which also covers every earlier one.
     pub receipts: watch::Receiver<u64>,
-    pub task: AbortOnDropHandle<Result<(), SessionError>>,
+    pub task: Task,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl Engine {
-    /// Drops the channels, so the writer sends Close, and aborts the session
-    /// if it has not ended after [`CLOSE_TIMEOUT`].
-    pub fn close(self) -> impl Future<Output = ()> + Send + 'static {
-        let Self { mut task, .. } = self;
-        async move {
-            if tokio::time::timeout(CLOSE_TIMEOUT, &mut task)
-                .await
-                .is_err()
-            {
-                tracing::warn!("engine close timed out");
-            }
+    /// Drops the channels, so the writer sends Close.
+    #[cfg_attr(verus_only, verus_spec(task => ensures task == self.task))]
+    fn hang_up(self) -> Task {
+        self.task
+    }
+
+    /// Hangs up, and aborts the session if it has not ended after
+    /// [`CLOSE_TIMEOUT`].
+    #[cfg_attr(verus_only, verus_verify)]
+    pub async fn close(self) {
+        let mut task = self.hang_up();
+        if let Err(error) = io::before(io::after(CLOSE_TIMEOUT), &mut task).await {
+            io::warn("engine close timed out", &error);
         }
     }
 }
 
 /// Opens a session, like the `Socket` constructor up to the `"open"` event.
+#[cfg_attr(verus_only, verus_spec(requires 0 < config.capacity <= max_capacity()))]
 pub(crate) async fn open(config: Arc<Config>) -> Result<Engine, SessionError> {
     let (client_tx, client_rx) = mpsc::channel(config.capacity);
     let (server_tx, server_rx) = mpsc::channel(config.capacity);
     let (receipts_tx, receipts) = watch::channel(0);
-    let span = tracing::debug_span!("engine", transport = ?config.transport);
-    let task = match config.transport {
+    let transport = config.transport;
+    let task = match transport {
         Transport::Polling => {
             let (gets, posts, handshake, rest) = polling::handshake(&config).await?;
             let (reader, writer) = channels(&handshake, server_tx, client_rx, receipts_tx);
             let session = polling::run(config, gets, posts, handshake, rest, reader, writer);
-            tokio::spawn(session.instrument(span))
+            io::spawn(transport, session)
         }
         Transport::WebSocket => {
             let (sink, source, handshake) = websocket::handshake(&config).await?;
             let (reader, writer) = channels(&handshake, server_tx, client_rx, receipts_tx);
             let session = websocket::run(sink, source, false, reader, writer);
-            tokio::spawn(session.instrument(span))
+            io::spawn(transport, session)
         }
     };
     Ok(Engine {
         client_tx,
         server_rx,
         receipts,
-        task: AbortOnDropHandle::new(task),
+        task,
     })
 }
 
 /// Both transports use the same channels and heartbeat across an upgrade.
+#[cfg_attr(verus_only, verus_verify)]
 fn channels(
     handshake: &Handshake,
     server_tx: mpsc::Sender<ServerMessage>,
@@ -198,8 +195,8 @@ impl Reader {
     /// the manager, each ping asked for its pong, and nothing else moved the
     /// deadline.
     spec fn handled(self, old: Self, packets: Seq<Packet>) -> bool {
-        &&& delivered(self.server_tx) == delivered(old.server_tx) + given(packets)
-        &&& offered(self.pong_tx) == offered(old.pong_tx) + pongs(packets)
+        &&& sent(self.server_tx) == sent(old.server_tx) + given(packets)
+        &&& sent(self.pong_tx) == sent(old.pong_tx) + pongs(packets)
         &&& self.heartbeat.window == old.heartbeat.window
         &&& if pongs(packets).len() == 0 {
             self.heartbeat.deadline == old.heartbeat.deadline
@@ -213,8 +210,8 @@ impl Reader {
         ensures
             self.handled(self, seq![]),
     {
-        assert(delivered(self.server_tx) + given(seq![]) =~= delivered(self.server_tx));
-        assert(offered(self.pong_tx) + pongs(seq![]) =~= offered(self.pong_tx));
+        assert(sent(self.server_tx) + given(seq![]) =~= sent(self.server_tx));
+        assert(sent(self.pong_tx) + pongs(seq![]) =~= sent(self.pong_tx));
     }
 
     proof fn handled_more(self, mid: Self, old: Self, packets: Seq<Packet>, packet: Packet)
@@ -230,8 +227,8 @@ impl Reader {
         assert(seq![packet].drop_last() =~= Seq::empty());
         assert(given(packets.push(packet)) =~= given(packets) + given(seq![packet]));
         assert(pongs(packets.push(packet)) =~= pongs(packets) + pongs(seq![packet]));
-        assert(delivered(self.server_tx) =~= delivered(old.server_tx) + given(packets.push(packet)));
-        assert(offered(self.pong_tx) =~= offered(old.pong_tx) + pongs(packets.push(packet)));
+        assert(sent(self.server_tx) =~= sent(old.server_tx) + given(packets.push(packet)));
+        assert(sent(self.pong_tx) =~= sent(old.pong_tx) + pongs(packets.push(packet)));
     }
 }
 
@@ -246,7 +243,7 @@ impl Reader {
     ))]
     async fn on_packet(&mut self, packet: Packet) -> Result<bool, SessionError> {
         proof! {
-            let (messages, asked) = (delivered(self.server_tx), offered(self.pong_tx));
+            let (messages, asked) = (sent(self.server_tx), sent(self.pong_tx));
             reveal_with_fuel(given, 2);
             reveal_with_fuel(pongs, 2);
             assert(seq![packet].drop_last() =~= Seq::empty());
@@ -274,7 +271,7 @@ impl Reader {
         };
         let delivery = io::deliver(&mut self.server_tx, message);
         if !io::before(self.heartbeat.deadline, delivery).await? {
-            io::never().await;
+            std::future::pending::<()>().await;
         }
         Ok(true)
     }

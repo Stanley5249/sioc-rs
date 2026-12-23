@@ -5,17 +5,19 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use bytestring::ByteString;
+use futures_util::future::{Either, select};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 #[cfg(verus_only)]
 use {
     super::packet::{all_sent, batch},
     crate::spec::engine::*,
+    vstd::future::*,
     vstd::prelude::*,
 };
 
-use super::io::{self, Flow, Gets, Outgoing, Posts};
-use super::packet::{Handshake, MAX_BATCH, Packet, decode_payload, encode_payload};
+use super::io::{self, Gets, Outgoing, Posts};
+use super::packet::{Handshake, MAX_BATCH, Packet, encode_payload, unpack};
 use super::{Config, Reader, Writer, websocket};
 use crate::error::SessionError;
 
@@ -24,7 +26,7 @@ verus! {
 
 /// Some body held Open and then exactly `rest`.
 pub(super) open spec fn opens(handshake: Handshake, rest: Seq<Packet>) -> bool {
-    exists|body: ByteString| #[trigger] holds(body, seq![Packet::Open(handshake)] + rest)
+    exists|body: bytes::Bytes| #[trigger] holds(body, seq![Packet::Open(handshake)] + rest)
 }
 
 } // verus!
@@ -37,9 +39,9 @@ pub(super) open spec fn opens(handshake: Handshake, rest: Seq<Packet>) -> bool {
 pub(super) async fn handshake(
     config: &Config,
 ) -> Result<(Gets, Posts, Handshake, VecDeque<Packet>), SessionError> {
-    let mut gets = Gets::new(config)?;
+    let (mut gets, _) = io::http(config, None)?;
     let body = gets.get().await?;
-    let mut packets = decode_payload(&body)?;
+    let mut packets = unpack(body)?;
     proof_decl! { let ghost all = packets@; }
     let Some(Packet::Open(handshake)) = packets.pop_front() else {
         return Err(SessionError::Protocol("expected an Open packet"));
@@ -49,7 +51,7 @@ pub(super) async fn handshake(
         assert(holds(body, seq![Packet::Open(handshake)] + packets@));
         assert(opens(handshake, packets@));
     }
-    let (gets, posts) = gets.join(&handshake.sid);
+    let (gets, posts) = io::http(config, Some(&handshake.sid))?;
     Ok((gets, posts, handshake, packets))
 }
 
@@ -83,7 +85,7 @@ pub(super) async fn run(
         return Ok(());
     }
     let probe = websocket::probe(&config, &handshake.sid);
-    let Some((sink, source)) = io::upgrade(polls, probe, &pause).await? else {
+    let Some((sink, source)) = upgrade(polls, probe, &pause).await? else {
         return Ok(());
     };
     // The WebSocket takes over with nothing left behind on either side.
@@ -155,7 +157,99 @@ async fn poll(
     let reader_paused = CancellationToken::new();
     let read = read(gets, rest, reader, pause);
     let write = write(posts, max_payload, writer, &reader_paused);
-    io::both(read, write, &reader_paused).await
+    both(read, write, &reader_paused).await
+}
+
+/// Why a loop stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(verus_only, verus_verify)]
+enum Flow {
+    /// An upgrade paused it between requests.
+    Paused,
+    /// The session ended.
+    Ended,
+}
+
+/// Runs both loops until both pause, or either ends the session. The writer
+/// pauses last, because the reader first hands over the packets it has, and a
+/// full channel must not hold up writes, pongs or Close.
+#[cfg_attr(verus_only, verus_spec(out =>
+    requires read.obeys_future_laws(), write.obeys_future_laws(),
+    ensures out == Ok::<_, SessionError>(Flow::Paused) ==> {
+        &&& read.awaited() && read@ is Ok && read@->Ok_0 is Some
+        &&& write.awaited() && write@ == out
+    },
+))]
+async fn both<R, W>(
+    read: R,
+    write: W,
+    reader_paused: &CancellationToken,
+) -> Result<Flow, SessionError>
+where
+    R: Future<Output = Result<Option<Instant>, SessionError>>,
+    W: Future<Output = Result<Flow, SessionError>>,
+{
+    proof! { broadcast use boxed_future; }
+    let (deadline, write) = match select(Box::pin(read), Box::pin(write)).await {
+        Either::Left((deadline, write)) => (deadline?, write),
+        Either::Right((flow, _)) => {
+            flow?;
+            return Ok(Flow::Ended);
+        }
+    };
+    let Some(deadline) = deadline else {
+        return Ok(Flow::Ended);
+    };
+    reader_paused.cancel();
+    // No more GETs will enforce the deadline while the last POST drains.
+    io::before(deadline, write).await?
+}
+
+/// Polls while the probe runs. Once the probe answers, pauses the loops and
+/// returns its result. A failed probe keeps polling.
+#[cfg_attr(verus_only, verus_spec(out =>
+    requires polls.obeys_future_laws(), probe.obeys_future_laws(),
+    ensures out is Ok && out->Ok_0 is Some ==> {
+        &&& polls.awaited() && polls@ == Ok::<_, SessionError>(Flow::Paused)
+        &&& probe.awaited() && probe@ == Ok::<_, SessionError>(out->Ok_0->0)
+    },
+))]
+async fn upgrade<T, L, P>(
+    polls: L,
+    probe: P,
+    pause: &CancellationToken,
+) -> Result<Option<T>, SessionError>
+where
+    L: Future<Output = Result<Flow, SessionError>>,
+    P: Future<Output = Result<T, SessionError>>,
+{
+    proof! { broadcast use boxed_future; }
+    let (probed, polls) = match select(Box::pin(polls), Box::pin(probe)).await {
+        Either::Left((flow, _)) => {
+            flow?;
+            return Ok(None);
+        }
+        Either::Right(out) => out,
+    };
+    match &probed {
+        Ok(_) => pause.cancel(),
+        Err(error) => io::warn("failed to upgrade, continuing to poll", error),
+    }
+    match (polls.await?, probed) {
+        (Flow::Paused, Ok(out)) => Ok(Some(out)),
+        _ => Ok(None),
+    }
+}
+
+#[cfg_attr(verus_only, verus_spec(out => ensures
+    out is Ok ==> posted(*final(posts)) == posted(*old(posts)).push(Post::Body(body@)),
+))]
+async fn post(posts: &mut Posts, body: String) -> Result<(), SessionError> {
+    if posts.post(body).await? {
+        Ok(())
+    } else {
+        Err(SessionError::Protocol("unexpected polling response"))
+    }
 }
 
 /// Hands over every packet it reads. Pauses only between requests, because the
@@ -224,7 +318,7 @@ async fn read(
             return Ok(Some(reader.heartbeat.deadline));
         }
         let body = io::before(reader.heartbeat.deadline, gets.get()).await??;
-        packets = decode_payload(&body)?;
+        packets = unpack(body)?;
         proof! {
             pushed(asked, got(*old(gets)), body);
             arrive_body(seen, first, since(asked, got(*old(gets))), body, packets@);
@@ -279,7 +373,7 @@ async fn write(
                 assert(batch(seq![Packet::Close]) == body@);
                 carry_body(posted(*posts), posted(*old(posts)), sent, seq![Packet::Close]);
             }
-            posts.post(body).await?;
+            post(posts, body).await?;
             return Ok(Flow::Ended);
         };
         let mut receipt = outgoing.append_to(&mut packets);
@@ -305,8 +399,8 @@ async fn write(
                 extends(had, taken(old(writer).queue)),
                 sent + outs(packets@) + asked(receipt) == wire(since(had, taken(old(writer).queue))),
             ))]
-            while packets.len() < MAX_BATCH && receipt.is_none() && !pause.is_cancelled() {
-                let Some(outgoing) = writer.queue.try_next() else {
+            while packets.len() < MAX_BATCH && receipt.is_none() {
+                let Some(outgoing) = writer.queue.try_next(pause) else {
                     break;
                 };
                 proof_decl! { let ghost before = packets@; }
@@ -324,7 +418,7 @@ async fn write(
                 assert(sent + outs(now) + outs(packets@) =~= sent + outs(before));
                 sent = sent + outs(now);
             }
-            posts.post(body).await?;
+            post(posts, body).await?;
         }
         if let Some(receipt) = receipt {
             proof! {
@@ -404,7 +498,7 @@ mod tests {
         let (reader, writer) = channels(&handshake, server_tx, client_rx, receipts_tx);
         Rig {
             listener,
-            http: Gets::new(&config(&url)).unwrap().join("1"),
+            http: io::http(&config(&url), Some("1")).unwrap(),
             reader,
             writer,
             client_tx,

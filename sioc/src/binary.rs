@@ -83,6 +83,7 @@ impl<'de> Deserialize<'de> for Placeholder {
 verus! {
 
 impl Placeholder {
+    /// The slot.
     pub closed spec fn index(self) -> int {
         self.slot as int
     }

@@ -7,6 +7,7 @@ use bytestring::ByteString;
 use serde::Deserialize;
 #[cfg(verus_only)]
 use {
+    crate::spec::engine::holds,
     crate::spec::outside::{base64, ns_text},
     crate::spec::wire,
     vstd::prelude::*,
@@ -194,7 +195,7 @@ impl Packet {
     &&& packets.len() == parts.len()
     &&& forall|i| 0 <= i < packets.len() ==> (#[trigger] packets[i]).is_read(parts[i])
 }))]
-pub(crate) fn decode_payload(body: &ByteString) -> Result<VecDeque<Packet>, SessionError> {
+fn decode_payload(body: &ByteString) -> Result<VecDeque<Packet>, SessionError> {
     let mut packets = VecDeque::new();
     let mut rest = Some(body.as_str());
     #[cfg_attr(verus_only, verus_spec(
@@ -225,6 +226,15 @@ pub(crate) fn decode_payload(body: &ByteString) -> Result<VecDeque<Packet>, Sess
         }
     }
     Ok(packets)
+}
+
+/// Decodes the body of a polling response.
+#[cfg_attr(verus_only, verus_spec(out => ensures out is Ok ==> holds(body, out->Ok_0@)))]
+pub(crate) fn unpack(body: Bytes) -> Result<VecDeque<Packet>, SessionError> {
+    let Ok(text) = ByteString::try_from(body) else {
+        return Err(SessionError::Protocol("invalid UTF-8 in a polling payload"));
+    };
+    decode_payload(&text)
 }
 
 /// Takes packets from the front of `queue` into one POST body that fits
