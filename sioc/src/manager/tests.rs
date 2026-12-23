@@ -70,7 +70,6 @@ impl Rig {
             client_tx: tx,
             server_rx: rx,
             receipts,
-            patience: Duration::from_secs(10),
             task: AbortOnDropHandle::new(task),
         };
         assert!(self.attempt().await.send(Ok(engine)).is_ok());
@@ -332,32 +331,33 @@ async fn an_ended_session_delivers_everything_it_read_first() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_receiver_that_takes_nothing_for_too_long_ends_alone() {
+async fn a_full_receiver_holds_back_every_namespace_and_loses_nothing() {
     let mut rig = Rig::with(Some(ReconnectionConfig::default()), ChannelConfig::from(1));
-    let (a_tx, mut a_rx, mut session) = rig.confirmed("/a").await;
-    let (_b_tx, mut b_rx) = rig.client.connect("/b").unwrap();
+    let (_a_tx, mut a_rx, mut session) = rig.confirmed("/a").await;
+    let (b_tx, mut b_rx) = rig.client.connect("/b").unwrap();
     session.expect("0/b,").await;
     session.send(r#"0/b,{"sid":"s"}"#).await;
     within(b_rx.recv()).await;
 
-    // A slow receiver may take as long as it needs, one packet at a time.
-    for text in ["2/a,[1]", "2/a,[2]", "2/a,[3]", "2/a,[4]", "2/b,[5]"] {
+    for text in ["2/a,[1]", "2/a,[2]", "2/a,[3]", "2/b,[4]", "2/a,[5]"] {
         session.send(text).await;
     }
-    let slow = Duration::from_secs(8);
-    tokio::time::sleep(slow).await;
-    assert_eq!(next_event(&mut a_rx).await.payload, "[1]");
-    tokio::time::sleep(slow).await;
-    assert_eq!(next_event(&mut a_rx).await.payload, "[2]");
-    tokio::time::sleep(slow).await;
+    tokio::time::sleep(Duration::from_secs(3600)).await;
     assert!(a_rx.close_reason().is_none() && b_rx.is_empty());
+    b_tx.send(event("[0]")).await.unwrap();
+    session.expect("2/b,[0]").await;
 
-    assert_eq!(next_event(&mut b_rx).await.payload, "[5]");
-    assert!(matches!(a_tx.closed().await, CloseReason::Lagged));
-    session.expect("1/a,").await;
-    assert_eq!(next_event(&mut a_rx).await.payload, "[3]");
-    assert!(a_rx.recv().await.is_none());
-    session.expect_quiet().await;
+    for payload in ["[1]", "[2]", "[3]"] {
+        assert_eq!(next_event(&mut a_rx).await.payload, payload);
+    }
+    assert_eq!(next_event(&mut b_rx).await.payload, "[4]");
+    // A dropped receiver holds back nothing.
+    session.send("2/a,[6]").await;
+    session.send("2/b,[7]").await;
+    settle().await;
+    assert!(b_rx.is_empty());
+    drop(a_rx);
+    assert_eq!(next_event(&mut b_rx).await.payload, "[7]");
 }
 
 #[tokio::test(start_paused = true)]

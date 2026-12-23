@@ -14,7 +14,7 @@ use bytestring::ByteString;
 use tokio::sync::mpsc::OwnedPermit;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, SetOnce, mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinSet};
-use tokio::time::{Instant, Sleep};
+use tokio::time::Sleep;
 
 pub(crate) use self::backoff::Backoff;
 use self::core::{Step, Write};
@@ -166,8 +166,6 @@ enum Io<F> {
 struct Session {
     engine: Engine,
     decoder: Decoder,
-    /// When a receiver that takes nothing holds back the others too long.
-    deadline: Instant,
 }
 
 enum Event {
@@ -178,7 +176,6 @@ enum Event {
     Writable(OwnedPermit<ClientMessage>),
     /// The receiver of the held packet took another one.
     Room,
-    Expired,
     /// The attempt or the session ended.
     Failed(SessionError),
 }
@@ -199,22 +196,23 @@ impl<F: Future<Output = Result<Engine, SessionError>>> Io<F> {
             Self::Open(session) => session,
         };
         let engine = &mut session.engine;
-        let event = loop {
+        loop {
             let room = async {
                 match &held {
-                    Some(tx) => tokio::time::timeout_at(session.deadline, tx.reserve()).await,
+                    // A dropped receiver has room too, as it discards packets.
+                    Some(tx) => drop(tx.reserve().await),
                     None => std::future::pending().await,
                 }
             };
             tokio::select! {
                 message = engine.server_rx.recv(), if held.is_none() => {
                     let Some(message) = message else {
-                        break Event::Failed(ended((&mut engine.task).await));
+                        return Event::Failed(ended((&mut engine.task).await));
                     };
                     match session.decoder.add(message) {
-                        Ok(Some((ns, packet))) => break Event::Packet(ns, packet),
+                        Ok(Some((ns, packet))) => return Event::Packet(ns, packet),
                         Ok(None) => {}
-                        Err(error) => break Event::Failed(error),
+                        Err(error) => return Event::Failed(error),
                     }
                 }
                 Ok(()) = engine.receipts.changed() => {
@@ -223,14 +221,9 @@ impl<F: Future<Output = Result<Engine, SessionError>>> Io<F> {
                 Ok(permit) = engine.client_tx.clone().reserve_owned(), if writable => {
                     return Event::Writable(permit);
                 }
-                result = room => match result {
-                    Ok(_) => break Event::Room,
-                    Err(_) => return Event::Expired,
-                },
+                () = room => return Event::Room,
             }
-        };
-        session.deadline = Instant::now() + engine.patience;
-        event
+        }
     }
 }
 
@@ -285,7 +278,6 @@ where
                 io = Io::Open(Session {
                     engine,
                     decoder: Decoder::default(),
-                    deadline: Instant::now(),
                 });
             }
             Event::Packet(ns, packet) => shared.lock().receive(&ns, packet, new_connection),
@@ -296,10 +288,6 @@ where
                 }
             }
             Event::Room => shared.lock().retry_held(),
-            Event::Expired => {
-                tracing::warn!("a full receiver ended its namespace");
-                shared.lock().expire_held();
-            }
             Event::Failed(error) => {
                 tracing::warn!(%error, "connection lost");
                 let delay = backoff.as_mut().and_then(Backoff::next_delay);

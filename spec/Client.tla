@@ -4,20 +4,17 @@
 (* namespaces and a server, and what must happen in the end.  This module  *)
 (* was written from `docs/spec.md`, not from the code.  It asks what       *)
 (* `Sioc/Name.lean` cannot: whether each namespace still moves on while    *)
-(* the application keeps sending on both and one receiver is never read.   *)
+(* the application keeps sending on both and reads slowly.                 *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 CONSTANTS
   Turns,     \* Namespaces submit in turn, or else in any order.
-  Deadline,  \* A receiver may stay full only for so long.
   Losses,    \* How often the connection may fail.
   Slots      \* What fits in each direction of the connection.
 
-Slow == "slow"   \* Nobody has to read this namespace's receiver.
-Quick == "quick"
-Names == {Slow, Quick}
-Other(n) == IF n = Slow THEN Quick ELSE Slow
+Names == {"/", "/a"}
+Other(n) == IF n = "/" THEN "/a" ELSE "/"
 
 VARIABLES
   socket,    \* Whether the application has a socket, per namespace.
@@ -47,7 +44,7 @@ Init ==
   /\ wire = [n \in Names |-> "idle"]
   /\ flush = [n \in Names |-> <<>>]
   /\ inbox = [n \in Names |-> 0]
-  /\ turn = Slow
+  /\ turn = "/"
   /\ open = FALSE
   /\ up = <<>> /\ down = <<>>
   /\ member = [n \in Names |-> "absent"]
@@ -164,11 +161,6 @@ Deliver ==
           [] OTHER -> Still
   /\ UNCHANGED <<turn, open, up, member, receipts, losses>>
 
-\* The namespace of a receiver that stays full ends, so the others go on.
-Expire ==
-  /\ Deadline /\ Paused
-  /\ Leave(Head(down)[1])
-
 Receipt(n) ==
   /\ n \in receipts
   /\ receipts' = receipts \ {n}
@@ -243,16 +235,15 @@ Step ==
   \/ \E n \in Names :
        Connect(n) \/ Emit(n) \/ Leave(n) \/ Read(n) \/ Submit(n) \/ Receipt(n)
        \/ Forget(n) \/ Push(n)
-  \/ Deliver \/ Expire \/ Open \/ Close \/ Lose \/ Serve
+  \/ Deliver \/ Open \/ Close \/ Lose \/ Serve
 
 \* Only what the client, the network and the server owe.  The application owes
-\* reads on one receiver and nothing else.
+\* reads and nothing else.
 Fairness ==
   /\ WF_vars(\E n \in Names : Submit(n))
-  /\ WF_vars(Deliver) /\ WF_vars(Expire) /\ WF_vars(Open) /\ WF_vars(Close)
+  /\ WF_vars(Deliver) /\ WF_vars(Open) /\ WF_vars(Close)
   /\ SF_vars(Serve)  \* It reads on, however much it sends.
-  /\ \A n \in Names : WF_vars(Receipt(n)) /\ WF_vars(Forget(n))
-  /\ WF_vars(Read(Quick))
+  /\ \A n \in Names : WF_vars(Receipt(n)) /\ WF_vars(Forget(n)) /\ WF_vars(Read(n))
 
 Spec == Init /\ [][Step]_vars /\ Fairness
 

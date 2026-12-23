@@ -13,7 +13,7 @@ This file records the reasons behind the current design, and the [specification]
 - The crate merger removed some of the channels behind the five capacity settings in [#43]. `engine` sizes both queues between the manager and engine. Each namespace has a `receiver` queue and one `sender` budget for events and replies. Separate reply capacity compensated for the old actor's polling order.
 - A queued packet retains its permit until submission or cancellation. Releasing it during a reconnect would admit another buffer of events.
 - As discussed in [#12], queue limits count entries. A shared byte budget would couple independent queues and still leave individual transport reads unconstrained. The application must account for payload sizes and outstanding ack handles.
-- As discussed in [#37], a full receiver pauses reads across namespaces. Writes and shutdown can still proceed. Ending that namespace at once would lose data on a burst, and pausing without a limit let one idle receiver cost every namespace its connection, because no pong went out. The limit is half of `pingTimeout`, which leaves time for the pong.
+- As discussed in [#37], a full receiver pauses reads across namespaces. Writes and shutdown can still proceed. Ending that namespace, at once or after a time limit, would lose data to protect the application from its own pace. The protocol already ends a connection whose pong is late, so a limit in the client adds nothing that it asks for.
 - The end of a session waits behind the packets read before it. Draining them at the end dropped what did not fit, so a full receiver lost packets that the client had already read.
 
 ## Async and shutdown

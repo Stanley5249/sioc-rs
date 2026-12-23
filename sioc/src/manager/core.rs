@@ -140,9 +140,9 @@ impl<H: Handle, M, W: Waiter> Name<H, M, W> {
         self.socket.is_some() || matches!(self.wire, Wire::Flushing(_))
     }
 
-    /// The application or a full receiver ends the socket. What it sent on a
-    /// confirmed connection still goes out.
-    fn leave(&mut self, reason: CloseReason) {
+    /// The application ends the socket. What it sent on a confirmed connection
+    /// still goes out.
+    fn leave(&mut self) {
         let Some(socket) = self.socket.take() else {
             return;
         };
@@ -159,7 +159,7 @@ impl<H: Handle, M, W: Waiter> Name<H, M, W> {
             }
             wire => wire,
         };
-        socket.handle.end(reason);
+        socket.handle.end(CloseReason::Local);
     }
 
     /// The server ended the connection, after which it accepts only CONNECT.
@@ -365,7 +365,7 @@ impl<H: Handle, M, W: Waiter> Core<H, M, W> {
 
     pub fn disconnect(&mut self, ns: &str, socket: u64) {
         if self.socket(ns, socket).is_some() {
-            self.update(ns, |name| name.leave(CloseReason::Local));
+            self.update(ns, Name::leave);
         }
     }
 
@@ -488,14 +488,6 @@ impl<H: Handle, M, W: Waiter> Core<H, M, W> {
     pub fn retry_held(&mut self) {
         if let Some((ns, packet)) = self.held.take() {
             self.deliver(&ns, packet);
-        }
-    }
-
-    /// The receiver took nothing for too long, so its namespace ends before
-    /// the pause costs the others their connection.
-    pub fn expire_held(&mut self) {
-        if let Some((ns, _)) = self.held.take() {
-            self.update(&ns, |name| name.leave(CloseReason::Lagged));
         }
     }
 }

@@ -32,7 +32,7 @@ fn state<H: Handle, M, W: Waiter>(core: &Core<H, M, W>) -> String {
 fn scripted(action: Action) -> bool {
     match action {
         Action::Connect(_) | Action::Emit(..) | Action::Reply(_) | Action::Leave(_) => true,
-        Action::Read(_) | Action::Expire | Action::Kick(_) | Action::Push { .. } => true,
+        Action::Read(_) | Action::Kick(_) | Action::Push { .. } => true,
         Action::Lose { retry } => retry,
         _ => false,
     }
@@ -111,7 +111,6 @@ impl Real {
                     self.questions[name] = event.id;
                 }
             }
-            Action::Expire => tokio::time::sleep(std::time::Duration::from_secs(10)).await,
             Action::Lose { .. } => self.session = None,
             Action::Kick(name) => session.unwrap().send(&format!("1{}", ns(name))).await,
             Action::Push { name, question } => {

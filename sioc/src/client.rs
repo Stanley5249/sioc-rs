@@ -682,9 +682,10 @@ const fn is_reserved(name: &str) -> bool {
     )
 }
 
-/// Receives from one namespace. When it is full, the whole connection waits
-/// for it to take a packet, and after half of the server's `pingTimeout` the
-/// namespace ends with [`CloseReason::Lagged`]. Drain receivers continuously.
+/// Receives from one namespace. When it is full, every namespace of the client
+/// waits until it takes a packet. If that takes too long, no pong goes out and
+/// the server drops the connection. Drain receivers continuously, or drop the
+/// ones you do not need.
 ///
 /// It yields what the server sends, so a reconnection shows up as another
 /// [`ServerPacket::Connect`]. It ends with the namespace, after the packets it

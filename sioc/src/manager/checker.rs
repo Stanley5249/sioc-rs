@@ -21,8 +21,8 @@ use crate::packet::{DynAck, ServerPacket};
 use crate::parser::Decoder;
 
 pub const NAMES: [&str; 2] = ["/", "/a"];
-/// Name 0 has the marked events, and nobody has to read its receiver.
-const SLOW: usize = 0;
+/// The name with the marked events.
+const MARKED: usize = 0;
 /// Connection numbers start here, so that they never look like ids.
 const CONNECTIONS: u64 = 1 << 32;
 /// Names a directory for the steps that `spec/Refine.lean` reads.
@@ -51,8 +51,8 @@ pub struct Config {
 pub enum Fault {
     /// A receipt says that DISCONNECT arrived, not that the server is done.
     EarlyReceipt,
-    /// The driver waits forever for a full receiver.
-    NoDeadline,
+    /// The application never reads a receiver.
+    Unread,
 }
 
 /// An event with its place among the marked ones. A run marks at most two
@@ -214,7 +214,6 @@ pub enum Action {
     Receipt,
     Deliver,
     Room,
-    Expire,
     Lose { retry: bool },
     Stop,
     // The server.
@@ -230,13 +229,20 @@ impl Action {
     /// Steps that follow without anyone asking for more. An execution that
     /// takes no other step must settle.
     pub fn progress(self) -> bool {
-        match self {
-            Self::Read(name) => name != SLOW,
-            Self::Step | Self::Opened | Self::Submit | Self::Receipt => true,
-            Self::Deliver | Self::Room | Self::Expire => true,
-            Self::Serve | Self::Refuse | Self::Forget(_) | Self::Answer(_) => true,
-            _ => false,
-        }
+        matches!(
+            self,
+            Self::Read(_)
+                | Self::Step
+                | Self::Opened
+                | Self::Submit
+                | Self::Receipt
+                | Self::Deliver
+                | Self::Room
+                | Self::Serve
+                | Self::Refuse
+                | Self::Forget(_)
+                | Self::Answer(_)
+        )
     }
 }
 
@@ -279,10 +285,14 @@ impl World {
             let room = socket.unsent.len() < config.slots;
             offer(true, Action::Leave(name));
             offer(room, Action::Emit(name, 0));
-            let marks = name == SLOW && self.marked < config.marks;
+            let marks = name == MARKED && self.marked < config.marks;
             offer(room && marks, Action::Emit(name, self.marked + 1));
             offer(room && self.questions[name].is_some(), Action::Reply(name));
-            offer(!socket.handle.packets.is_empty(), Action::Read(name));
+            let read = config.fault != Some(Fault::Unread);
+            offer(
+                read && !socket.handle.packets.is_empty(),
+                Action::Read(name),
+            );
         }
         offer(self.core.client, Action::DropClient);
         offer(self.core.clone().step() != Step::Wait, Action::Step);
@@ -303,8 +313,6 @@ impl World {
         offer(session.receipt.is_some_and(done), Action::Receipt);
         if let Some(inbox) = self.core.held() {
             offer(inbox.packets.len() < inbox.slots, Action::Room);
-            // Room may come just as the time runs out.
-            offer(config.fault != Some(Fault::NoDeadline), Action::Expire);
         } else {
             offer(!session.down.is_empty(), Action::Deliver);
             offer(true, Action::Lose { retry: true });
@@ -346,7 +354,6 @@ impl World {
         }
         let reasons = ENDED.take();
         assert_eq!(reasons.len(), ended, "a socket ends once, with a reason");
-        assert!(action != Action::Expire || matches!(reasons[..], [CloseReason::Lagged]));
         next.check();
         next
     }
@@ -436,7 +443,6 @@ impl World {
                 self.core.retry_held();
                 assert!(self.core.held.is_none(), "room was not enough");
             }
-            Action::Expire => self.core.expire_held(),
             Action::Serve => self.serve(config, false),
             Action::Refuse => self.serve(config, true),
             Action::Forget(name) => {
@@ -995,7 +1001,7 @@ fn check(config: Config) -> Graph {
 fn one_namespace() {
     let graph = check(ONE);
     assert_eq!(graph.situations, [true; 7]);
-    assert_eq!(graph.actions.len(), 22, "an action never happens");
+    assert_eq!(graph.actions.len(), 21, "an action never happens");
 }
 
 #[test]
@@ -1033,7 +1039,7 @@ fn a_receipt_needs_a_server_that_is_done() {
 
 #[test]
 #[should_panic(expected = "reads stay paused")]
-fn a_full_receiver_needs_a_deadline() {
-    let fault = Some(Fault::NoDeadline);
+fn a_full_receiver_needs_a_reader() {
+    let fault = Some(Fault::Unread);
     check(Config { fault, ..ONE });
 }

@@ -26,13 +26,13 @@ What `sioc` promises about connections and namespaces, and how each promise is c
 | A4 | `disconnect` on a confirmed namespace first sends what was accepted. Without confirmation the buffer is dropped. | Lean, checker |
 | A5 | An ack that will not come fails. `NotSent` means that the event never left, and `Lost` that the server may have handled it. | Checker, tests |
 | A6 | A socket ends once and for one reason. No handle waits for a client that is gone. | Checker, tests |
-| A7 | A full receiver pauses reads instead of losing packets. If it takes no packet for half of `pingTimeout`, its namespace alone ends with `Lagged`. | Checker, TLC, tests |
+| A7 | A full receiver pauses reads for every namespace instead of losing packets. They go on once it takes a packet or is dropped. | Checker, TLC, tests |
 | A8 | A name can connect again right after it disconnected. A name and a connection that nobody uses are released. | Lean, checker, TLC |
 | A9 | Every queue is bounded. Only requests that wait for an ack are not, because the application holds their handles. | Checker, tests |
 
 C3 cannot cover packets that crossed the server's notice on their way. A Node server may close the connection over them, and then the client reconnects.
 
-A7 bounds each wait and not their sum. A receiver that takes one packet now and then can still delay a pong for so long that the server gives up on the connection.
+A7 leaves the pace to the application. Behind a full receiver the queues fill up until no pong goes out, and then the server may close the connection. The client notices the end only after the packets before it, so a receiver that is never read holds up every namespace for good.
 
 ## What each check covers
 
@@ -40,7 +40,7 @@ A7 bounds each wait and not their sum. A receiver that takes one packet now and 
 
 1. **Lean proves** the rules of one namespace in [`spec/Sioc`](../spec/Sioc/Name.lean), for queues of any length, any payload and runs of any length. The server may refuse, end or defer at any time, and the connection may fail at any time. `Many.each` extends the proof to any number of namespaces, because each step changes one of them or loses the session of all. `turn_comes` shows that fewer than `N` of `N` namespaces go first.
 2. **The checker exhausts** the real `Core` in [`checker.rs`](../sioc/src/manager/checker.rs), with one namespace and up to two slots per queue, and with two namespaces and one slot. Runs have any length, because states that differ only in how far they counted are the same. It also shows that every run without new input ends in a settled state. `Refine.lean` then confirms that every step the core took is a step that the Lean proof covers.
-3. **TLC exhausts** [`Client.tla`](../spec/Client.tla), which was written from these rules and not from the code. It checks what must happen in the end while the application never stops sending and never reads one receiver. If `Turns` or `Deadline` is `FALSE`, it finds a run that breaks A1 or A7, so both rules are needed.
+3. **TLC exhausts** [`Client.tla`](../spec/Client.tla), which was written from these rules and not from the code. It checks what must happen in the end while the application never stops sending and reads every receiver at its own pace. If `Turns` is `FALSE`, it finds a run that breaks A1, so the rule is needed.
 4. **Loom exhausts** the interleavings of the real core, its lock and its wakeups for up to two threads in [`wake.rs`](../sioc/src/manager/wake.rs).
 5. **Tests compare** the real driver and handles with the checker's states, for every script of five actions, in [`conformance.rs`](../sioc/src/manager/conformance.rs). The other tests cover the engine, time and real servers.
 
@@ -49,6 +49,7 @@ The checker is itself under test. It must reach a list of named situations and t
 ## Assumptions
 
 - A receipt means that the server has processed every message up to that one. The answer to a POST and the Pong after a WebSocket Ping mean this on servers that handle packets in order.
+- The application goes on reading each receiver, or drops it.
 - The server keeps reading, however much it sends, and in the end answers CONNECT.
 - Tokio runs the driver again after a wakeup. Its channels, `Notify`, semaphores and `select!` do what they document.
 - No two of the checker's states share a 128-bit hash.
