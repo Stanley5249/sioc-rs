@@ -17,7 +17,8 @@ pub(crate) struct Handshake {
     pub upgrades: Vec<ByteString>,
     pub ping_interval: u64,
     pub ping_timeout: u64,
-    pub max_payload: u64,
+    /// Socket.IO servers before 4.5 announce no limit.
+    pub max_payload: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,15 +169,19 @@ mod tests {
     }
 
     #[test]
-    fn handshake_needs_every_field() {
-        let open = r#"0{"sid":"s","upgrades":["websocket"],"pingInterval":1,"pingTimeout":2,"maxPayload":3}"#;
-        assert!(matches!(
-            Packet::decode(&open.into()),
-            Ok(Packet::Open(Handshake {
-                ping_timeout: 2,
-                ..
-            }))
-        ));
+    fn handshake_needs_every_field_but_the_payload_limit() {
+        for (limit, expected) in [(r#","maxPayload":3"#, Some(3)), ("", None)] {
+            let open = format!(
+                r#"0{{"sid":"s","upgrades":["websocket"],"pingInterval":1,"pingTimeout":2{limit}}}"#
+            );
+            let Ok(Packet::Open(handshake)) = Packet::decode(&open.into()) else {
+                panic!("expected an Open packet");
+            };
+            assert_eq!(
+                (handshake.ping_timeout, handshake.max_payload),
+                (2, expected)
+            );
+        }
         assert!(Packet::decode(&r#"0{"sid":"s"}"#.into()).is_err());
     }
 }

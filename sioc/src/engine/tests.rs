@@ -118,7 +118,7 @@ fn a_huge_heartbeat_window_does_not_overflow() {
         upgrades: Vec::new(),
         ping_interval: u64::MAX,
         ping_timeout: u64::MAX,
-        max_payload: 0,
+        max_payload: None,
     };
     Heartbeat::new(&handshake).reset();
 }

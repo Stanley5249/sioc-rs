@@ -53,7 +53,7 @@ pub(super) async fn run<C: WebSocketConnector>(
         let mut polls = pin!(poll(
             &config.http,
             &url,
-            handshake.max_payload,
+            handshake.max_payload.unwrap_or(u64::MAX),
             rest,
             &mut reader,
             &mut writer,
@@ -204,7 +204,7 @@ async fn a_stalled_post_cannot_suspend_the_heartbeat_during_upgrade() {
         upgrades: vec![],
         ping_interval: 500,
         ping_timeout: 500,
-        max_payload: 1000,
+        max_payload: None,
     };
     let (mut reader, mut writer) = super::channels(&handshake, server_tx, client_rx);
     tx.send(super::ClientMessage {
@@ -267,7 +267,7 @@ async fn a_full_handshake_batch_does_not_block_close() {
         upgrades: vec![],
         ping_interval: 60_000,
         ping_timeout: 10_000,
-        max_payload: 1000,
+        max_payload: None,
     };
     let (server_tx, mut rx) = mpsc::channel(1);
     let (tx, client_rx) = mpsc::channel(1);
