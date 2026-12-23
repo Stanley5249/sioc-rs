@@ -78,10 +78,16 @@ async fn messages_pings_and_close_cross_the_websocket() {
     let message = ClientMessage {
         text: "x".into(),
         attachments: vec![Bytes::from_static(b"a")],
+        receipt: Some(7),
     };
     engine.client_tx.send(message).await.unwrap();
     assert_eq!(next(&mut server).await.unwrap(), Frame::text("4x"));
     assert_eq!(next(&mut server).await.unwrap(), Frame::binary(&b"a"[..]));
+    // The receipt is the Pong, which the server sends on its next read.
+    assert!(matches!(next(&mut server).await.unwrap(), Frame::Ping(_)));
+    assert_eq!(*engine.receipts.borrow(), 0);
+    let (receipt, _) = tokio::join!(engine.receipts.wait_for(|id| *id > 0), server.flush());
+    assert_eq!(*receipt.unwrap(), 7);
 
     let close = tokio::spawn(engine.close());
     assert_eq!(next(&mut server).await.unwrap(), Frame::text("1"));
@@ -127,11 +133,13 @@ fn a_huge_heartbeat_window_does_not_overflow() {
 async fn close_aborts_a_session_that_never_ends() {
     let (tx, _) = mpsc::channel(1);
     let (_, rx) = mpsc::channel(1);
+    let (_, receipts) = watch::channel(0);
     let task = tokio::spawn(std::future::pending());
     let abort = task.abort_handle();
     let engine = Engine {
         client_tx: tx,
         server_rx: rx,
+        receipts,
         task: AbortOnDropHandle::new(task),
     };
     let start = Instant::now();
@@ -187,6 +195,7 @@ async fn websocket_batches_keep_binary_groups_in_order_and_flush_before_close() 
                 .send(ClientMessage {
                     text: i.to_string(),
                     attachments,
+                    receipt: None,
                 })
                 .await
                 .unwrap();
@@ -225,6 +234,7 @@ async fn heartbeat_expires_even_if_the_peer_stops_reading_a_batch() {
             .send(ClientMessage {
                 text: "x".into(),
                 attachments: vec![data.clone()],
+                receipt: None,
             })
             .await
             .is_ok()
@@ -281,6 +291,7 @@ async fn close_drains_unread_frames_so_the_server_gets_every_packet() {
     let message = ClientMessage {
         text: "x".into(),
         attachments: Vec::new(),
+        receipt: None,
     };
     engine.client_tx.send(message).await.unwrap();
     let close = tokio::spawn(engine.close());

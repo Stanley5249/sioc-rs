@@ -207,20 +207,26 @@ async fn binary_roundtrip() {
     .await;
 }
 
-/// Leaving one namespace keeps the session, and the server sees the leave.
+/// Leaving a namespace and connecting to it again at once keeps the session,
+/// and the server sees every leave.
 #[tokio::test]
 #[ignore = "requires bun; run just test-e2e"]
-async fn client_disconnect_notifies_observer() {
+async fn reused_namespace_keeps_the_session() {
     run(&ORDINARY, async |server: &Server, transport, capacity| {
         let client = server.client(transport, capacity);
         let (observer_tx, mut observer_rx) = fixtures::connected(&client, "/observe").await;
-        let (tx, mut rx) = fixtures::connected(&client, "/").await;
-        tx.disconnect();
-        assert!(rx.recv().await.is_none());
-        assert!(matches!(
-            observer_rx.recv().await,
-            Some(ServerPacket::Event(_))
-        ));
+        for _ in 0..4 {
+            let (tx, mut rx) = fixtures::connected(&client, "/").await;
+            tx.disconnect();
+            assert!(rx.recv().await.is_none());
+        }
+        for _ in 0..4 {
+            // A lost session would show up as another CONNECT.
+            assert!(matches!(
+                observer_rx.recv().await,
+                Some(ServerPacket::Event(_))
+            ));
+        }
         fixtures::finish(client, observer_tx, observer_rx).await;
     })
     .await;

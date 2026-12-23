@@ -198,6 +198,11 @@ where
                         Err(error) => (core, error),
                     }
                 }
+                Ok(()) = engine.receipts.changed() => {
+                    let receipt = *engine.receipts.borrow_and_update();
+                    shared.lock().processed(receipt);
+                    continue;
+                }
                 Ok(permit) = engine.client_tx.reserve(), if writable => {
                     if let Some(message) = shared.lock().next_message() {
                         permit.send(message);
