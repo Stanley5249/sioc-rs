@@ -33,6 +33,7 @@ Not implemented: `volatile`, `compress`, the `retries` and `ackTimeout` options,
 | Ack timeout | Removes the buffered event | Stops waiting for the reply. The event may still be delivered | The sender already accepted the event, so retrying can duplicate it |
 | Binary placeholders | Builds placeholders from the actual binary values | Checks indices before sending or collecting attachments | Rust callers can construct raw packets or reuse a placeholder |
 | Event and ack JSON | Checks array shape during framing | Defers plain payload validation to typed conversion | Raw consumers can inspect the payload without parsing it twice |
+| Reserved event names | `emit` throws | A typed `emit` does not compile. Raw packets are not checked | The name is a constant, and the server closes the connection on one |
 | DISCONNECT before confirmation | Ends the socket | Ignored until CONNECT | A late DISCONNECT may belong to the previous socket. Servers refuse CONNECT with CONNECT_ERROR |
 | Local disconnect during CONNECT | Leaves without waiting | A replacement waits for the outstanding response or session loss. Late success triggers DISCONNECT | A confirmation carries no request id |
 | CONNECT after a local disconnect | Sent as soon as the transport is writable | Waits until the server has processed DISCONNECT | The server closes the connection if it reads both at once |
