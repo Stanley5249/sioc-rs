@@ -66,7 +66,10 @@ pub assume_specification[ core::time::Duration::saturating_mul ](duration: core:
 
 pub assume_specification[ core::time::Duration::checked_div ](duration: core::time::Duration, by: u32) -> Option<core::time::Duration>;
 
-pub assume_specification[ core::time::Duration::from_millis ](millis: u64) -> core::time::Duration;
+pub assume_specification[ core::time::Duration::from_millis ](millis: u64) -> (out: core::time::Duration)
+    ensures
+        nanos(out) == millis * 1_000_000,
+;
 
 #[verifier::external_type_specification]
 #[verifier::external_body]
