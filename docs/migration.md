@@ -9,7 +9,7 @@ Follow the [installation instructions](../README.md#installation) for 0.6. Remov
 - Namespace names must start with `/` and cannot contain a comma or U+001E. Trying to open a namespace twice returns `SocketError::NamespaceConflict`.
 - Each handshake has a 20-second timeout. The client retries connection failures indefinitely with backoff. Use `.timeout(None)` to disable the deadline or `.reconnection(None)` to disable retries. A new `ServerPacket::Connect` confirms each reconnection.
 - In 0.5, a lost connection ended the receiver. Now the receiver stays open while the client reconnects, and the server sees a new session. If your state belongs to one server session, such as a joined room, set `.reconnection(None)` or treat each later `Connect` as a fresh start.
-- If the server disconnects or refuses a namespace, the receiver ends. Call `connect` again for new handles. `server_rx.close_reason()` then tells whether the server refused or disconnected the namespace, or which failure ended the connection. `ServerPacket` only has `Connect` and `Event`.
+- If the server disconnects or refuses a namespace, the receiver ends. Call `connect` again for new handles. `server_rx.close_reason()` then tells whether the server refused or disconnected the namespace, or which failure ended the connection. It can be set while packets still wait in the receiver, so read until `recv` returns `None`. `ServerPacket` only has `Connect` and `Event`.
 - Read every receiver or drop it. A full one pauses reads for every namespace, and the server closes the connection when that takes too long.
 - Keep a sender alive while receiving. Drop all senders or disconnect before calling `client.join().await`. Remove the trailing `?` because `join` returns `()`. The connection failure that `join` used to return is now in `CloseReason::Connection`.
 - `SocketReceiver` no longer exposes Tokio's receiver. `len` and `is_empty` remain, and `capacity` and `close` are gone. Read the capacity from `ChannelConfig::receiver`. `try_recv` still returns Tokio's `TryRecvError`.
@@ -35,6 +35,6 @@ Follow the [installation instructions](../README.md#installation) for 0.6. Remov
 
 A typed `emit` of an event named `connect`, `connect_error`, `disconnect`, `disconnecting`, `newListener` or `removeListener` no longer compiles, because the JavaScript server closes the connection on one. Rename the event.
 
-Traces no longer include packet contents or session ids. `sioc=trace` logs each packet with its type and length, so capture payloads in your application if you need them.
+Traces no longer include packet contents or session ids. `sioc=trace` logs each packet with its type, length, namespace and ack id, so capture payloads in your application if you need them.
 
 Binary packets must carry 1 to `MAX_ATTACHMENTS` attachments with valid placeholder indices. After a connection loss, the client retries only events that still have live handles and never reached the engine. Retrying a submitted event yourself can duplicate it.
