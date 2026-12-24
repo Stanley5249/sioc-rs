@@ -6,6 +6,11 @@
 //! session by dropping it. The clock is paused, so backoff and timeouts pass
 //! at once when nothing else can run.
 
+use std::pin::pin;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering::Relaxed;
+use std::task::{Context, Wake, Waker};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -413,6 +418,31 @@ async fn a_socket_tells_what_ended_it() {
         assert!(rx.recv().await.is_none());
         assert!(rx.close_reason().is_some_and(expected));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_closed_send_finds_the_reason() {
+    /// Looks for the reason at the moment that the send wakes up.
+    struct Look(SocketReceiver, AtomicBool);
+
+    impl Wake for Look {
+        fn wake(self: Arc<Self>) {
+            self.1.store(self.0.close_reason().is_some(), Relaxed);
+        }
+    }
+
+    let rig = Rig::new();
+    let (tx, rx) = rig.client.connect("/").unwrap();
+    let look = Arc::new(Look(rx, AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&look));
+    let mut cx = Context::from_waker(&waker);
+    for _ in 0..4 {
+        tx.send(event("[\"x\"]")).await.unwrap();
+    }
+    let mut blocked = pin!(tx.send(event("[\"x\"]")));
+    assert!(blocked.as_mut().poll(&mut cx).is_pending());
+    tx.disconnect();
+    assert!(look.1.load(Relaxed), "the send woke up without a reason");
 }
 
 #[tokio::test(start_paused = true)]
