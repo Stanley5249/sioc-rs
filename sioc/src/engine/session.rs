@@ -224,6 +224,38 @@ impl Session {
         ports.deliver(&mut self.inbox);
     }
 
+    /// Hands over what was read before the connection ended (A7), unless the
+    /// manager hung up. The `rest` follows what the session has.
+    #[cfg_attr(verus_only, verus_spec(
+        requires old(self).wf(), linked(*old(self), *old(ports)),
+        ensures old(self).is_open() ==> gone(final(ports).server_tx)
+            || sent(final(ports).server_tx) == given(old(self).log().read + rest@),
+    ))]
+    pub(super) async fn finish(&mut self, rest: VecDeque<Packet>, ports: &mut Ports) {
+        if !matches!(self.phase, Phase::Open) {
+            return;
+        }
+        let mut unread = rest;
+        #[cfg_attr(verus_only, verus_spec(
+            invariant self.wf(), linked(*self, *ports), self.log@.read + unread@ =~= old(self).log@.read + rest@,
+            decreases unread@.len(),
+        ))]
+        loop {
+            if let Some(message) = self.inbox.take() {
+                ports.finish(message).await;
+            }
+            proof! {
+                assert(sent(ports.server_tx) + waiting(self.inbox) =~= sent(ports.server_tx));
+                assert(unread@.len() == 0 ==> self.log@.read + unread@ =~= self.log@.read);
+            }
+            let Some(packet) = unread.pop_front() else {
+                return;
+            };
+            // Even Close changes nothing now.
+            let _ = self.on_packet(packet);
+        }
+    }
+
     #[cfg_attr(verus_only, verus_spec(out => ensures out == self.closed()))]
     pub(crate) fn is_closed(&self) -> bool {
         matches!(self.phase, Phase::Closed)

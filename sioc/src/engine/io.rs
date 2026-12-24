@@ -114,6 +114,20 @@ impl Ports {
         self.receipts_tx.send_replace(receipt);
     }
 
+    /// Hands over a message once there is room, after the connection ended.
+    /// Takes no more from the manager, which keeps it for the next one (A3).
+    #[cfg_attr(verus_only, verus_verify(external_body))]
+    #[cfg_attr(verus_only, verus_spec(ensures
+        gone(old(self).server_tx) ==> gone(final(self).server_tx),
+        gone(final(self).server_tx) || sent(final(self).server_tx) == sent(old(self).server_tx) + seq![message],
+        taken(final(self).client_rx) == taken(old(self).client_rx),
+    ))]
+    pub(super) async fn finish(&mut self, message: ServerMessage) {
+        self.client_rx.close();
+        // Fails only once the manager is gone.
+        let _ = self.server_tx.send(message).await;
+    }
+
     /// A message that is there already, so a batch fills before it goes out.
     #[cfg_attr(verus_only, verifier::external)]
     fn ready(&mut self, wants: &Wants) -> Option<Signal> {

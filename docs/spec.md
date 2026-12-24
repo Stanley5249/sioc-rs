@@ -28,9 +28,9 @@ The last column names the theorem in [`rules.rs`](../sioc/src/spec/rules.rs) or 
 | A4 | `disconnect` on a confirmed namespace first sends what was accepted. Without confirmation the buffer is dropped. | `nothing_lost`, `all_come` |
 | A5 | An ack that will not come fails. `NotSent` means that the event never left, and `Lost` that the server may have handled it. | `Core::next_message`, `fate`, tests |
 | A6 | A socket ends once and for one reason. No handle waits for a client that is gone. | `socket_gets_its_own`, `Handle::end`, `Core::shut_down`, tests |
-| A7 | A full receiver pauses reads for every namespace instead of losing packets. They go on once it takes a packet or is dropped. | `Core::receive`, `Core::retry_held`, the arguments of `room`, `all_come`, tests |
+| A7 | A full receiver pauses reads for every namespace instead of losing packets. They go on once it takes a packet or is dropped. | `Core::receive`, `Core::retry_held`, the arguments of `room`, `Session::finish`, `all_come`, tests |
 | A8 | A name can connect again right after it disconnected. A name and a connection that nobody uses are released. | `settled`, `all_come`, `Core::step` |
-| A9 | Every queue is bounded. Only requests that wait for an ack are not, because the application holds their handles. | `Session::has_room`, tests |
+| A9 | Every queue is bounded. Only requests that wait for an ack are not, because the application holds their handles. | `Session::has_room`, `websocket::run`, tests |
 
 C4 leaves out the size, because the server announces `maxPayload` after the client may already hold packets, and servers before 4.5 announce none. The server closes the connection over a larger packet.
 
@@ -38,7 +38,7 @@ C3 cannot cover packets that crossed the server's notice on their way. A Node se
 
 A2 speaks of each connection, because a packet that was on its way when the connection got lost may still arrive. The server gives it to its old socket, maybe after the new socket got newer events. No client can call such a packet back. Its ack fails with `Lost`.
 
-A7 has one exception. When the connection ends because no ping came in time, the engine drops the one packet that it was handing over.
+A7 also holds when the connection ends, for whatever reason. The engine hands over every packet that it read before the client notices the end. Packets that it had not read are lost, as Socket.IO delivers them at most once.
 
 A7 leaves the pace to the application. Behind a full receiver the queues fill up until no pong goes out, and then the server may close the connection. The client notices the end only after the packets before it, so a receiver that is never read holds up every namespace for good.
 
@@ -70,7 +70,7 @@ A7 leaves the pace to the application. Behind a full receiver the queues fill up
 - The server keeps reading, however much it sends. In the end it answers CONNECT and is done with DISCONNECT.
 - Tokio runs the driver again after a wakeup. Its channels, `Notify`, semaphores and `select!` do what they document.
 - The lock lets in one change at a time, and each finds the core as the last one left it.
-- The functions marked `external_body` do what their contracts say. Most sit in [`engine/io.rs`](../sioc/src/engine/io.rs), [`manager/io.rs`](../sioc/src/manager/io.rs) and [`text.rs`](../sioc/src/text.rs), are a few lines long and only call another crate. The few that also decide something, such as which direction of a WebSocket goes first, have a test that fails with a wrong decision. Tests compare those in `text.rs` with the definitions in `wire.rs`, and the tests of the engine, the driver and real servers run the others.
+- The functions marked `external_body` do what their contracts say, together with the helpers marked `external` that they call. Most sit in [`engine/io.rs`](../sioc/src/engine/io.rs), [`manager/io.rs`](../sioc/src/manager/io.rs) and [`text.rs`](../sioc/src/text.rs), are a few lines long and only call another crate. The few that also decide something, such as which direction of a WebSocket goes first, have a test that fails with a wrong decision. Tests compare those in `text.rs` with the definitions in `wire.rs`, and the tests of the engine, the driver and real servers run the others.
 - Verus, its standard library and the compiler are sound, and [`outside.rs`](../sioc/src/spec/outside.rs) describes the types of other crates correctly. Its contracts repeat what the documentation of those crates says, or promise nothing about the result. The axioms in `sioc/src/spec` give a meaning to a name that only the proofs use, or say how Rust reads a `u64` and that a text takes at most `isize::MAX` bytes.
 
 ## What is not proved
