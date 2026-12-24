@@ -523,6 +523,23 @@ mod tests {
         assert_eq!(encode(ACK, "/", 1, Some(3), "[]"), "61-3[]");
     }
 
+    /// The Node server closes the whole connection over a reserved name (C4).
+    #[test]
+    fn an_event_must_not_have_a_reserved_name() {
+        for (json, is_reserved) in [
+            (r#"["connect"]"#, true),
+            (r#"["disconnect","x"]"#, true),
+            (r#" [ "\u0063onnect_error" ]"#, true),
+            (r#"["newListener"]"#, true),
+            (r#"["connected"]"#, false),
+            (r#"["message","connect"]"#, false),
+        ] {
+            let new = |event| Payload::new(json, Vec::new(), event);
+            assert_eq!(new(true).is_err(), is_reserved, "{json}");
+            assert!(new(false).is_ok(), "an ack has no name: {json}");
+        }
+    }
+
     /// Every request pays for each allocation here.
     #[test]
     fn a_request_allocates_only_its_text() {
@@ -550,6 +567,17 @@ mod tests {
     }
 
     #[test]
+    fn a_packet_has_at_most_the_allowed_attachments() {
+        for (count, fits) in [(MAX_ATTACHMENTS, true), (MAX_ATTACHMENTS + 1, false)] {
+            let packet = format!(r#"5{count}-["e"]"#);
+            let received = Decoder::new().add(ServerMessage::Text(packet.into()));
+            assert_eq!(received.is_ok(), fits, "{count}");
+            let sent = Payload::new(r#"["e"]"#, vec![Bytes::new(); count], true);
+            assert_eq!(sent.is_ok(), fits, "{count}");
+        }
+    }
+
+    #[test]
     fn rejects_broken_packets() {
         for packet in [
             "🦀[]",
@@ -571,6 +599,7 @@ mod tests {
             "61-7null",
             r#"51-["e",{"_placeholder":true,"num":1}]"#,
             r#"51-["e",{"_placeholder":true}]"#,
+            r#"51-["e",{"a":1,"b":{"_placeholder":true,"num":1}}]"#,
         ] {
             assert!(Decoder::new().add(text(packet)).is_err(), "{packet:?}");
         }

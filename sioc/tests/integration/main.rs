@@ -2,3 +2,4 @@
 
 mod derive;
 mod e2e;
+mod trusted;
