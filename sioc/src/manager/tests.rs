@@ -350,6 +350,8 @@ async fn a_full_receiver_holds_back_every_namespace_and_loses_nothing() {
     for payload in ["[1]", "[2]", "[3]"] {
         assert_eq!(next_event(&mut a_rx).await.payload, payload);
     }
+    settle().await;
+    assert!(!b_rx.is_empty());
     assert_eq!(next_event(&mut b_rx).await.payload, "[4]");
     // A dropped receiver holds back nothing.
     session.send("2/a,[6]").await;
@@ -518,6 +520,19 @@ fn dropping_an_unpolled_driver_closes_its_handles() {
     drop(runtime);
     assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
     assert!(matches!(rig.client.connect("/"), Err(SocketError::Closed)));
+}
+
+/// A panic poisons the lock, and the handles must still find out what ended.
+#[tokio::test(start_paused = true)]
+async fn a_panic_under_the_lock_does_not_reach_the_handles() {
+    let rig = Rig::new();
+    let (tx, mut rx) = rig.client.connect("/").unwrap();
+    let shared = &rig.client.shared.0;
+    let bug = std::panic::AssertUnwindSafe(|| shared.with(|_| panic!("a bug in the core")));
+    assert!(std::panic::catch_unwind(bug).is_err());
+    tx.disconnect();
+    assert!(within(rx.recv()).await.is_none());
+    assert!(rx.close_reason().is_some());
 }
 
 #[tokio::test]
@@ -749,11 +764,12 @@ async fn what_a_server_would_close_over_never_reaches_the_shared_engine() {
 async fn open_rejects_capacities_that_no_queue_can_hold() {
     use crate::client::ClientBuilder;
 
-    for capacity in [0, tokio::sync::Semaphore::MAX_PERMITS + 1] {
+    let most = tokio::sync::Semaphore::MAX_PERMITS;
+    for (capacity, fits) in [(0, false), (1, true), (most, true), (most + 1, false)] {
         let open = || {
             let url = "http://localhost".parse().unwrap();
             ClientBuilder::new(url).channels(capacity).open()
         };
-        assert!(std::panic::catch_unwind(open).is_err());
+        assert_eq!(std::panic::catch_unwind(open).is_ok(), fits, "{capacity}");
     }
 }

@@ -6,7 +6,9 @@ use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::{self, Message as Frame};
 use tokio_util::task::AbortOnDropHandle;
 
+use super::io::Streamed;
 use super::packet::Handshake;
+use super::session::Wants;
 use super::*;
 use crate::error::TerminalError;
 
@@ -317,6 +319,59 @@ async fn a_session_that_ends_otherwise_still_sends_a_close_frame() {
         Ok(Err(SessionError::Failure(TerminalError::HeartbeatTimeout)))
     ));
     assert!(matches!(next(&mut server).await.unwrap(), Frame::Close(_)));
+}
+
+/// A direction that is always ready must not hold up the other one.
+#[tokio::test]
+async fn the_directions_of_a_websocket_take_turns() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let config = config(&url, 1);
+    let server = async {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut server = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        for _ in 0..8 {
+            server.feed(Frame::text("4x")).await.unwrap();
+        }
+        server.flush().await.unwrap();
+        server
+    };
+    let (socket, _server) = tokio::join!(io::open(&config.connector, config.url.clone()), server);
+    let mut socket = socket.unwrap();
+    // The other frames arrive with the first one, and a flush is always done.
+    socket.ask().await.unwrap().unwrap();
+
+    let (server_tx, _server_rx) = mpsc::channel(1);
+    let (_client_tx, client_rx) = mpsc::channel(1);
+    let mut ports = Ports {
+        server_tx,
+        client_rx,
+        receipts_tx: watch::channel(0).0,
+        timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
+    };
+    let wants = Wants {
+        room: false,
+        take: false,
+        send: false,
+        until: None,
+    };
+    let mut reads = Vec::new();
+    for _ in 0..6 {
+        let streamed = socket.next(&mut ports, &wants, true).await;
+        reads.push(matches!(streamed, Streamed::Frame(_)));
+    }
+    assert!(reads.windows(2).all(|two| two[0] != two[1]), "{reads:?}");
+
+    // Reads pause while a packet waits for room (A7).
+    let wants = Wants {
+        room: true,
+        ..wants
+    };
+    let _full = ports.server_tx.clone().try_reserve_owned().unwrap();
+    for _ in 0..4 {
+        let streamed = socket.next(&mut ports, &wants, true).await;
+        assert!(matches!(streamed, Streamed::Ready(Ok(()))));
+    }
 }
 
 /// Reads that never wait use up Tokio's budget for the task each time, and the

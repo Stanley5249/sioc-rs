@@ -442,6 +442,27 @@ mod tests {
         }
     }
 
+    /// A POST takes a round trip, so one takes everything that waits.
+    #[tokio::test]
+    async fn a_post_carries_all_that_waits() {
+        for _ in 0..8 {
+            let (rig, session) = rig(70_000, false, &["first", "second"]).await;
+            for text in ["a", "b", "c", "d"] {
+                rig.client_tx.send(message(text, vec![])).await.unwrap();
+            }
+            let server = async {
+                let mut socket = accept(&rig.listener, "POST").await;
+                expect_post(&mut socket, "4a\x1e4b\x1e4c\x1e4d").await;
+            };
+            let both = async {
+                tokio::select! { _ = session => panic!("it ended"), () = server => {} }
+            };
+            tokio::time::timeout(Duration::from_secs(5), both)
+                .await
+                .expect("the POST left without a message that waited");
+        }
+    }
+
     #[tokio::test]
     async fn a_full_channel_does_not_block_writes_or_close() {
         // The upgrade must not stop the POSTs while packets wait for room.
