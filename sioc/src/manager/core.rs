@@ -1,486 +1,885 @@
-//! Namespace handles and the driver share this state under one lock.
-//! Each socket buffers events until CONNECT, like socket.io-client's
-//! `sendBuffer`. The driver submits confirmed sockets' packets in queue order.
-//! Submission transfers ownership to the engine. Only then can a request
-//! receive an ack, and it can never return to the send buffer.
+//! Every decision of the manager, as state without I/O. `docs/spec.md` lists
+//! the rules. Verus proves that each function here changes a name exactly as
+//! `spec/client.rs` says.
+//!
+//! Each [`Name`] decides from its own fields alone, so namespaces only meet
+//! in the order of submission, the held packet and the engine they share.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::Arc;
+use std::collections::{BTreeMap, VecDeque};
 
-use bytes::Bytes;
 use bytestring::ByteString;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
-use tokio_util::sync::CancellationToken;
+#[cfg(verus_only)]
+use {
+    super::proof::*,
+    crate::spec::client::{self as spec, Client},
+    crate::spec::outside::*,
+    crate::spec::wire,
+    vstd::prelude::*,
+    vstd::std_specs::btree::btree_map_wf,
+};
 
-use crate::engine::{ClientMessage, ServerMessage};
-use crate::error::{SessionError, SocketError, TerminalError};
-use crate::packet::{ClientPacket, DynAck, DynAckId, ServerPacket};
-use crate::parser::{self, Decoded, Decoder};
+use crate::error::{CloseReason, SocketError, TerminalError};
+use crate::packet::{DynAck, ServerPacket};
+use crate::parser::Decoded;
 
-/// What a namespace's handles share with the manager.
-#[derive(Debug)]
-pub(crate) struct Handles {
-    /// The encoded CONNECT payload, empty for none.
-    pub auth: ByteString,
-    /// Slots for accepted packets that have not reached the engine.
-    pub capacity: Arc<Semaphore>,
-    pub closed: CancellationToken,
-    pub packet_tx: mpsc::Sender<ServerPacket>,
-    /// The final server packet or connection failure bypasses the data queue.
-    pub end_tx: oneshot::Sender<Result<ServerPacket, TerminalError>>,
+#[cfg(verus_only)]
+verus! { broadcast use group_core; }
+
+/// The manager's end of a `SocketSender` and `SocketReceiver` pair. The core
+/// never looks inside, so tests can use plain values.
+#[cfg_attr(verus_only, verus_verify)]
+pub(crate) trait Handle: Sized {
+    /// The payload of each CONNECT, empty for none.
+    #[cfg_attr(verus_only, verus_spec(auth => ensures auth == auth_of(*self)))]
+    fn auth(&self) -> ByteString;
+    /// Returns the packet if the receiver is full.
+    #[cfg_attr(verus_only, verus_spec(out => ensures
+        reach(*final(self)) == reach(*old(self)),
+        out is Ok ==> inbox(*final(self)) == inbox(*old(self)).push(packet),
+        out is Err ==> out->Err_0 == packet && inbox(*final(self)) == inbox(*old(self)),
+    ))]
+    fn offer(&mut self, packet: ServerPacket) -> Result<(), ServerPacket>;
+    /// Tells waiting replies which connection they can still reach. No
+    /// connection has the number 0.
+    #[cfg_attr(verus_only, verus_spec(requires connection != Some(0u64), ensures
+        reach(*final(self)) == connection,
+        inbox(*final(self)) == inbox(*old(self)),
+    ))]
+    fn connection(&mut self, connection: Option<u64>);
+    #[cfg_attr(verus_only, verus_spec(ensures ended(self)))]
+    fn end(self, reason: CloseReason);
 }
 
-impl Handles {
-    fn end(self, result: Option<Result<ServerPacket, TerminalError>>) {
-        self.capacity.close();
-        self.closed.cancel();
-        if let Some(result) = result {
-            let _ = self.end_tx.send(result);
+/// Resolves one request.
+#[cfg_attr(verus_only, verus_verify)]
+pub(crate) trait Waiter: Sized {
+    /// From now on the server may see the request, whatever happens next.
+    #[cfg_attr(verus_only, verus_spec(ensures left(*final(self)), request(*final(self)) == request(*old(self))))]
+    fn submitted(&mut self);
+    #[cfg_attr(verus_only, verus_spec(requires left(self), ensures gave_up(self) || answer(self) == ack))]
+    fn resolve(self, ack: DynAck);
+    /// Whether nobody waits for the ack anymore.
+    #[cfg_attr(verus_only, verus_spec(out => ensures out ==> gave_up(*self)))]
+    fn abandoned(&self) -> bool;
+}
+
+/// `M` is an encoded packet that keeps its send slot until it is dropped.
+#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq))]
+#[cfg_attr(verus_only, verus_verify)]
+pub(crate) struct Core<H, M, W> {
+    /// The names in use. A name moves to the end when it submits, so the
+    /// others get their turn first.
+    pub(crate) names: Vec<Name<H, M, W>>,
+    /// A packet for a full receiver, which holds back every later one.
+    pub(crate) held: Option<(ByteString, ServerPacket)>,
+    /// Numbers sockets, requests and receipts, and never repeats.
+    pub(crate) next_id: u64,
+    pub(crate) engine: Engine,
+    /// A `Client` can still connect to another namespace.
+    pub(crate) client: bool,
+    /// The driver ended, so nothing opens anymore.
+    pub(crate) shut_down: bool,
+}
+
+/// What one namespace has with the application and with the server.
+#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq))]
+#[cfg_attr(verus_only, verus_verify)]
+pub(crate) struct Name<H, M, W> {
+    pub(crate) ns: ByteString,
+    pub(crate) socket: Option<Socket<H, M, W>>,
+    pub(crate) wire: Wire<M, W>,
+}
+
+#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq))]
+#[cfg_attr(verus_only, verus_verify)]
+pub(crate) struct Socket<H, M, W> {
+    pub(crate) id: u64,
+    pub(crate) handle: H,
+    /// Accepted packets that the engine does not have yet.
+    pub(crate) unsent: VecDeque<(M, Kind<W>)>,
+}
+
+#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq))]
+#[cfg_attr(verus_only, verus_verify)]
+pub(crate) enum Kind<W> {
+    Event,
+    Request(u64, W),
+    /// Belongs to the current connection, unlike events.
+    Reply,
+}
+
+/// What the server was told about the name in this session. `Connecting` and
+/// `Connected` belong to the socket. The later states belong to a socket that
+/// left, and its successor waits until they return to `Idle`.
+#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq))]
+#[cfg_attr(verus_only, verus_verify)]
+pub(crate) enum Wire<M, W> {
+    Idle,
+    /// CONNECT is out and the server has not answered.
+    Connecting,
+    Connected {
+        connection: u64,
+        acks: BTreeMap<u64, W>,
+        /// How many waiters make the next look for abandoned ones due.
+        crowd: usize,
+    },
+    /// The socket left while `Connecting`. A confirmation needs DISCONNECT.
+    Abandoned,
+    /// The rest of what the socket sent, and then DISCONNECT.
+    Flushing(VecDeque<M>),
+    /// DISCONNECT is out and the engine will report this receipt.
+    Disconnecting(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(verus_only, verus_verify)]
+pub(crate) enum Engine {
+    Idle,
+    /// An attempt is running, or the delay before it.
+    Opening,
+    Open,
+}
+
+/// What the driver does before it waits again.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(verus_only, verus_verify)]
+pub(crate) enum Step {
+    /// Opens an engine with a fresh retry budget.
+    Open,
+    /// Drops the attempt or the delay.
+    Cancel,
+    Close,
+    /// Ends after the engines that are still closing.
+    Finish,
+    Wait,
+}
+
+#[cfg_attr(verus_only, verus_verify)]
+pub(crate) enum Write<M> {
+    /// The namespace and its auth payload, empty for none.
+    Connect(ByteString, ByteString),
+    Message(M),
+    Disconnect(ByteString, u64),
+}
+
+#[cfg_attr(verus_only, verus_verify)]
+impl<H: Handle, M, W: Waiter> Name<H, M, W> {
+    #[cfg_attr(verus_only, verus_spec(ready => ensures ready == self@.ready()))]
+    pub(crate) fn ready(&self) -> bool {
+        match (&self.wire, &self.socket) {
+            (Wire::Idle, socket) => socket.is_some(),
+            (Wire::Connected { .. }, Some(socket)) => !socket.unsent.is_empty(),
+            (Wire::Flushing(_), _) => true,
+            _ => false,
+        }
+    }
+
+    #[cfg_attr(verus_only, verus_spec(over => ensures over == self@.is_over()))]
+    fn is_over(&self) -> bool {
+        self.socket.is_none() && matches!(self.wire, Wire::Idle)
+    }
+
+    #[cfg_attr(verus_only, verus_spec(needed => ensures needed == self@.needs_engine()))]
+    fn needs_engine(&self) -> bool {
+        self.socket.is_some() || matches!(self.wire, Wire::Flushing(_))
+    }
+
+    /// The application ends the socket. What it sent on a confirmed connection
+    /// still goes out.
+    #[cfg_attr(verus_only, verus_spec(requires old(self).wf(), ensures final(self).step(*old(self), old(self)@.leave())))]
+    fn leave(&mut self) {
+        proof! { lemma_valid(old(self)@); }
+        let Some(socket) = self.socket.take() else {
+            return;
+        };
+        self.wire = match std::mem::replace(&mut self.wire, Wire::Idle) {
+            Wire::Connecting => Wire::Abandoned,
+            Wire::Connected { .. } => Wire::Flushing(flush(socket.unsent)),
+            wire => wire,
+        };
+        socket.handle.end(CloseReason::Local);
+    }
+
+    /// The server ended the connection, after which it accepts only CONNECT.
+    #[cfg_attr(verus_only, verus_spec(ensures final(self).step(*old(self), old(self)@.end())))]
+    fn end(&mut self, reason: CloseReason) {
+        self.wire = Wire::Idle;
+        if let Some(socket) = self.socket.take() {
+            socket.handle.end(reason);
+        }
+    }
+
+    /// The session ended. Events that never left go out on the next one.
+    #[cfg_attr(verus_only, verus_spec(requires old(self).wf(), ensures final(self).step(*old(self), old(self)@.lose())))]
+    fn lose(&mut self) {
+        proof! { lemma_valid(old(self)@); }
+        self.wire = Wire::Idle;
+        if let Some(socket) = &mut self.socket {
+            drop_replies(&mut socket.unsent);
+            socket.handle.connection(None);
+        }
+    }
+
+    #[cfg_attr(verus_only, verus_spec(out => requires old(self).wf(), old(self)@.ready(),
+        ensures ({
+            let (after, message) = old(self)@.write(*final(next_id));
+            &&& final(self).step(*old(self), after)
+            &&& final(self).waits(*old(self))
+            &&& out is Some && out->0.shows(message, *old(self))
+            &&& *final(next_id) >= *old(next_id)
+        })))]
+    fn write(&mut self, next_id: &mut u64) -> Option<Write<M>> {
+        proof! { lemma_valid(old(self)@); }
+        match (&mut self.wire, &mut self.socket) {
+            (wire @ Wire::Idle, Some(socket)) => {
+                *wire = Wire::Connecting;
+                Some(Write::Connect(self.ns.clone(), socket.handle.auth()))
+            }
+            (Wire::Connected { acks, crowd, .. }, Some(socket)) => {
+                let (message, kind) = socket.unsent.pop_front()?;
+                if let Kind::Request(id, waiter) = kind {
+                    register(acks, crowd, id, waiter);
+                }
+                Some(Write::Message(message))
+            }
+            (Wire::Flushing(messages), _) => {
+                if let Some(message) = messages.pop_front() {
+                    return Some(Write::Message(message));
+                }
+                let receipt = fresh(next_id);
+                self.wire = Wire::Disconnecting(receipt);
+                Some(Write::Disconnect(self.ns.clone(), receipt))
+            }
+            _ => None,
+        }
+    }
+}
+#[cfg_attr(verus_only, verus_verify)]
+impl<H: Handle, M, W: Waiter> Name<H, M, W> {
+    /// Returns a packet for the receiver. Anything out of place is ignored,
+    /// because it can cross what this client sent.
+    #[cfg_attr(verus_only, verus_spec(out => requires old(self).wf(), connection > 0,
+        ensures
+            final(self).step(*old(self), old(self)@.receive(kind_of(packet), connection)),
+            final(self).acks() == match packet {
+                Decoded::Ack(id, _) => old(self).acks().remove(id),
+                _ if final(self)@.wire is Connected => old(self).acks(),
+                _ => Map::empty(),
+            },
+            old(self).resolves(packet),
+            out is Some <==> old(self)@.passes(kind_of(packet)),
+            out is Some ==> shown(packet, final(self)@.wire->Connected_0, out->0),
+    ))]
+    fn receive(&mut self, packet: Decoded, connection: u64) -> Option<ServerPacket> {
+        proof! { lemma_valid(old(self)@); }
+        match (packet, &mut self.wire) {
+            (Decoded::Connect(connect), wire @ Wire::Connecting) => {
+                if let Some(socket) = &mut self.socket {
+                    socket.handle.connection(Some(connection));
+                }
+                *wire = Wire::Connected {
+                    connection,
+                    acks: BTreeMap::new(),
+                    crowd: CROWD,
+                };
+                Some(ServerPacket::Connect(connect))
+            }
+            (Decoded::Connect(_), wire @ Wire::Abandoned) => {
+                *wire = Wire::Flushing(VecDeque::new());
+                None
+            }
+            (Decoded::ConnectError(error), Wire::Connecting | Wire::Connected { .. }) => {
+                self.end(CloseReason::Refused(error));
+                None
+            }
+            (Decoded::ConnectError(_), wire @ Wire::Abandoned)
+            | (Decoded::Disconnect, wire @ Wire::Flushing(_)) => {
+                *wire = Wire::Idle;
+                None
+            }
+            // Before confirmation, DISCONNECT belongs to an earlier socket.
+            (Decoded::Disconnect, Wire::Connected { .. }) => {
+                self.end(CloseReason::Server);
+                None
+            }
+            (Decoded::Event(mut event), Wire::Connected { connection, .. }) => {
+                if let Some(id) = &mut event.id {
+                    id.received_on(*connection);
+                }
+                Some(ServerPacket::Event(event))
+            }
+            (Decoded::Ack(id, ack), Wire::Connected { acks, .. }) => {
+                if let Some(waiter) = acks.remove(&id) {
+                    waiter.resolve(ack);
+                }
+                None
+            }
+            _ => {
+                super::io::ignored();
+                None
+            }
         }
     }
 }
 
-#[derive(Debug)]
-struct Socket {
-    handles: Handles,
-    state: State,
-}
-
-#[derive(Debug)]
-struct Connection {
-    token: Arc<CancellationToken>,
-    acks: HashMap<u64, oneshot::Sender<DynAck>>,
-}
-
-impl Drop for Connection {
-    fn drop(&mut self) {
-        self.token.cancel();
+/// Takes the messages of a socket that leaves. The server may see its
+/// requests from now on.
+#[cfg_attr(verus_only, verus_spec(out => ensures out@ == view(unsent@).map_values(|item: (M, spec::Kind)| item.0)))]
+fn flush<M, W: Waiter>(mut unsent: VecDeque<(M, Kind<W>)>) -> VecDeque<M> {
+    let mut messages = VecDeque::new();
+    proof_decl! { let ghost all = unsent@; }
+    #[cfg_attr(verus_only, verus_spec(
+        invariant
+            messages@.len() + unsent@.len() == all.len(),
+            unsent@ == all.skip(messages@.len() as int),
+            forall|i| 0 <= i < messages@.len() ==> messages@[i] == all[i].0,
+        ensures unsent@.len() == 0,
+        decreases unsent@.len(),
+    ))]
+    while let Some((message, kind)) = unsent.pop_front() {
+        if let Kind::Request(_, mut waiter) = kind {
+            waiter.submitted();
+        }
+        messages.push_back(message);
     }
+    proof! { assert(messages@ =~= view(all).map_values(|item: (M, spec::Kind)| item.0)); }
+    messages
 }
 
-impl Socket {
-    fn owns(&self, id: &DynAckId) -> bool {
-        matches!((&self.state, &id.connection),
-            (State::Connected(connection), Some(source)) if Arc::ptr_eq(source, &connection.token))
+/// Replies end with their connection, and events stay.
+#[cfg_attr(verus_only, verus_spec(ensures view(final(unsent)@) == view(old(unsent)@).filter(spec::stays())))]
+fn drop_replies<M, W>(unsent: &mut VecDeque<(M, Kind<W>)>) {
+    let mut kept = VecDeque::new();
+    proof_decl! { let ghost all = unsent@; }
+    #[cfg_attr(verus_only, verus_spec(
+        invariant
+            unsent@.len() <= all.len(),
+            unsent@ == all.skip(all.len() - unsent@.len()),
+            view(kept@) == view(all.take(all.len() - unsent@.len())).filter(spec::stays()),
+        ensures unsent@.len() == 0,
+        decreases unsent@.len(),
+    ))]
+    while let Some(item) = unsent.pop_front() {
+        proof! { lemma_filter_next(all, all.len() - unsent@.len() - 1); }
+        if !matches!(item.1, Kind::Reply) {
+            kept.push_back(item);
+        }
     }
+    proof! { assert(all.take(all.len() as int) =~= all); }
+    *unsent = kept;
 }
 
-#[derive(Debug)]
-enum State {
-    /// `sent` records whether the engine has accepted CONNECT.
-    Connecting {
-        buffer: VecDeque<Queued>,
-        sent: bool,
-    },
-    Connected(Connection),
+/// Lets `waiter` wait for the ack with `id`, unless nobody asks for it
+/// anymore.
+#[cfg_attr(verus_only, verus_spec(
+    requires all_left(*old(acks)),
+    ensures all_left(*final(acks)), registered(old(acks)@, id, waiter, final(acks)@),
+))]
+fn register<W: Waiter>(acks: &mut BTreeMap<u64, W>, crowd: &mut usize, id: u64, mut waiter: W) {
+    if waiter.abandoned() {
+        return;
+    }
+    waiter.submitted();
+    // Scanning on every request makes a burst quadratic.
+    if acks.len() >= *crowd {
+        prune(acks);
+        *crowd = CROWD.max(acks.len().saturating_mul(2));
+    }
+    acks.insert(id, waiter);
 }
 
-#[derive(Debug)]
-enum Closing {
-    AwaitingConnect,
-    Flushing,
+/// Forgets the waiters that gave up.
+#[cfg_attr(verus_only, verus_verify(external_body), verus_spec(ensures pruned(old(acks)@, final(acks)@), btree_map_wf(final(acks))))]
+fn prune<W: Waiter>(acks: &mut BTreeMap<u64, W>) {
+    acks.retain(|_, waiter| !waiter.abandoned());
 }
 
-#[derive(Debug)]
-struct Queued {
-    message: ClientMessage,
-    delivery: Delivery,
-    permit: OwnedSemaphorePermit,
+/// The fewest waiters worth a look for abandoned ones.
+#[cfg_attr(verus_only, verus_verify)]
+const CROWD: usize = 32;
+
+/// Nobody counts to 2^64, so the numbers never run out.
+#[cfg_attr(verus_only, verus_spec(id => ensures id == *final(next_id), id > *old(next_id)))]
+fn fresh(next_id: &mut u64) -> u64 {
+    let Some(id) = next_id.checked_add(1) else {
+        std::process::abort();
+    };
+    *next_id = id;
+    id
 }
 
-#[derive(Debug)]
-enum Delivery {
-    Event,
-    Request(u64, oneshot::Sender<DynAck>),
-    /// A reply or a packet flushing after a local disconnect.
-    ThisSession,
-}
-
-#[derive(Debug)]
-enum Write {
-    Connect(ByteString),
-    Disconnect(ByteString),
-    Packet(ByteString, Queued),
-}
-
-/// A packet for a full receiver, which holds back every later message until
-/// the receiver takes it or its namespace ends.
-#[derive(Debug)]
-pub(crate) struct Blocked {
-    pub tx: mpsc::Sender<ServerPacket>,
-    pub closed: CancellationToken,
-    pub packet: ServerPacket,
-}
-
-/// A name in `sockets` has live handles. A name in `closing` has a predecessor
-/// that still owns the wire. Both entries can coexist while a replacement
-/// buffers events. Neither exists once the namespace is free.
-///
-/// Ownership passes when the driver submits DISCONNECT or receives server
-/// termination. Only that owner can have packets in the engine queue.
-/// The sender semaphore identifies the handles across reconnects. The
-/// connection token identifies one session for replies.
-#[derive(Debug)]
-pub(crate) struct Core {
-    sockets: BTreeMap<ByteString, Socket>,
-    closing: BTreeMap<ByteString, Closing>,
-    next_ack_id: u64,
-    queue: VecDeque<Write>,
-    decoder: Decoder,
-    /// Whether an engine is open.
-    open: bool,
-    /// A live `Client` can still connect to another namespace.
-    client: bool,
-    /// Set when the driver ends, after which nothing opens.
-    shut_down: bool,
-}
-
-impl Core {
-    pub fn new() -> Self {
+#[cfg_attr(verus_only, verus_verify)]
+impl<H: Handle, M, W: Waiter> Core<H, M, W> {
+    #[cfg_attr(verus_only, verus_spec(core => ensures core.wf(), core.client, !core.shut_down, forall|ns| core.at(ns) == Client::<M>::new()))]
+    pub(crate) fn new() -> Self {
         Self {
-            sockets: BTreeMap::new(),
-            closing: BTreeMap::new(),
-            next_ack_id: 0,
-            queue: VecDeque::new(),
-            decoder: Decoder::default(),
-            open: false,
+            names: Vec::new(),
+            held: None,
+            next_id: 0,
+            engine: Engine::Idle,
             client: true,
             shut_down: false,
         }
     }
 
-    pub fn connect(&mut self, ns: ByteString, handles: Handles) -> Result<(), SocketError> {
+    #[cfg_attr(verus_only, verus_spec(out => ensures
+        out is Some ==> is_at(self.names@, ns@, out->0 as int),
+        out is None ==> forall|i| !is_at(self.names@, ns@, i),
+    ))]
+    fn find(&self, ns: &str) -> Option<usize> {
+        let mut at = 0;
+        #[cfg_attr(verus_only, verus_spec(
+            invariant at <= self.names@.len(), forall|i| 0 <= i < at ==> !is_at(self.names@, ns@, i),
+            decreases self.names@.len() - at,
+        ))]
+        while at < self.names.len() {
+            if self.names[at].ns.as_str() == ns {
+                return Some(at);
+            }
+            at += 1;
+        }
+        None
+    }
+
+    /// Finds a name that still belongs to the socket `id`.
+    #[cfg_attr(verus_only, verus_spec(out => requires self.wf(), ensures
+        out is Some ==> is_at(self.names@, ns@, out->0 as int),
+        out is Some <==> self.at(ns@).socket == Some(id),
+    ))]
+    fn owned(&self, ns: &str, id: u64) -> Option<usize> {
+        let at = self.find(ns)?;
+        match &self.names[at].socket {
+            Some(socket) if socket.id == id => Some(at),
+            _ => None,
+        }
+    }
+
+    /// Drops a packet held for a socket that ended, and forgets a name once
+    /// nothing is left of it.
+    #[cfg_attr(verus_only, verus_spec(forgotten => requires old(self).changed(at as int), ensures
+        final(self).wf(),
+        final(self).same_but_names(*old(self)),
+        final(self).held == old(self).held_after(at as int),
+        forgotten == old(self).names@[at as int]@.is_over(),
+        final(self).names@ == if forgotten { old(self).names@.remove(at as int) } else { old(self).names@ },
+        in_order(final(self).names@, old(self).names@),
+        forall|ns| final(self).at(ns) == old(self).at(ns),
+        forall|ns| final(self).arrivals(ns) == old(self).arrivals(ns),
+    ))]
+    fn tidy(&mut self, at: usize) -> bool {
+        let name = &self.names[at];
+        match (&name.socket, &self.held) {
+            (None, Some((ns, _))) if ns.as_str() == name.ns.as_str() => self.held = None,
+            _ => {}
+        }
+        let over = self.names[at].is_over();
+        if over {
+            self.names.remove(at);
+        }
+        proof! { tidied(*self, *old(self), at as int); }
+        over
+    }
+
+    /// Returns the id of the new socket.
+    #[cfg_attr(verus_only, verus_spec(out =>
+        requires
+            old(self).wf(),
+            wire::is_namespace(ns_text(ns)),
+            reach(handle) is None,
+            inbox(handle).len() == 0,
+        ensures
+            final(self).wf(),
+            final(self).same_but(*old(self), ns_text(ns)),
+            final(self).held == old(self).held,
+            out is Ok <==> !old(self).shut_down && old(self).at(ns_text(ns)).socket is None,
+            out is Ok ==> old(self).next_id < out->Ok_0 <= final(self).next_id,
+            final(self).at(ns_text(ns)) == if out is Ok { old(self).at(ns_text(ns)).connect(out->Ok_0) } else { old(self).at(ns_text(ns)) },
+    ))]
+    pub(crate) fn connect(&mut self, ns: ByteString, handle: H) -> Result<u64, SocketError> {
         if self.shut_down {
             return Err(SocketError::Closed);
         }
-        if self.sockets.contains_key(&ns) {
-            return Err(SocketError::NamespaceConflict { ns });
+        let at = match self.find(ns.as_str()) {
+            Some(at) if self.names[at].socket.is_some() => {
+                return Err(SocketError::NamespaceConflict { ns });
+            }
+            Some(at) => at,
+            None => {
+                let wire = Wire::Idle;
+                let socket = None;
+                self.names.push(Name { ns, socket, wire });
+                proof! { pushed(self.names@, old(self).names@, self.names@.last()); }
+                self.names.len() - 1
+            }
+        };
+        proof_decl! { let ghost before = *self; }
+        proof! { assert(before.changed(at as int)) by { if holds(old(self).names@, self.held) && self.held is Some {
+            let ns = ns_text((self.held->0).0);
+            let i = choose|i| #[trigger] is_at(old(self).names@, ns, i) && old(self).names@[i].socket is Some;
+            assert(is_at(self.names@, ns, i));
+        } } }
+        let id = fresh(&mut self.next_id);
+        let unsent = VecDeque::new();
+        self.names[at].socket = Some(Socket { id, handle, unsent });
+        proof! {
+            assert(self.names@[at as int]@.unsent =~= Seq::empty());
+            changed_one(*self, before, at as int);
         }
-        if self.open && !self.closing.contains_key(&ns) {
-            self.queue.push_back(Write::Connect(ns.clone()));
-        }
-        let socket = Socket {
-            handles,
-            state: State::Connecting {
-                buffer: VecDeque::new(),
-                sent: false,
+        Ok(id)
+    }
+
+    /// Accepts an event. `encode` gets the ack id of a request, assigned now
+    /// like `Socket.emit` does.
+    #[cfg_attr(verus_only, verus_spec(out => requires
+            old(self).wf(),
+            forall|id| call_requires(encode, (id,)),
+            waiter is Some ==> !left(waiter->0),
+        ensures
+            final(self).wf(),
+            final(self).same_but(*old(self), ns@),
+            final(self).held == old(self).held,
+            out is Ok <==> old(self).at(ns@).socket == Some(socket),
+            out is Err ==> final(self).at(ns@) == old(self).at(ns@),
+            out is Ok ==> exists|id: Option<u64>, message: M| {
+                &&& #[trigger] call_ensures(encode, (id,), message)
+                &&& id is Some <==> waiter is Some
+                &&& id is Some ==> id->0 > old(self).next_id
+                &&& final(self).at(ns@) == old(self).at(ns@).accept(message, asks(id))
             },
-        };
-        self.sockets.insert(ns, socket);
-        Ok(())
-    }
-
-    /// Whether a reply to `id` can go out, which [`send`](Self::send) checks
-    /// again once the reply holds a slot.
-    pub fn can_reply(&self, ns: &str, id: &DynAckId) -> bool {
-        self.sockets.get(ns).is_some_and(|socket| socket.owns(id))
-    }
-
-    /// Accepts a packet. Ack ids are assigned now, like `Socket.emit` does.
-    pub fn send(
+    ))]
+    pub(crate) fn emit(
         &mut self,
-        ns: &ByteString,
-        packet: ClientPacket,
-        permit: OwnedSemaphorePermit,
+        ns: &str,
+        socket: u64,
+        waiter: Option<W>,
+        encode: impl FnOnce(Option<u64>) -> M,
     ) -> Result<(), SocketError> {
-        let socket = self
-            .sockets
-            .get_mut(ns)
-            .filter(|socket| Arc::ptr_eq(&socket.handles.capacity, permit.semaphore()))
-            .ok_or(SocketError::Closed)?;
-        let encode = |kind, id, payload: &str, attachments: Option<Vec<Bytes>>| {
-            let attachments = attachments.unwrap_or_default();
-            ClientMessage {
-                text: parser::encode(kind, ns, attachments.len(), id, payload),
-                attachments,
+        let at = self.owned(ns, socket).ok_or(SocketError::Closed)?;
+        let accepted = match waiter {
+            Some(waiter) => {
+                let id = fresh(&mut self.next_id);
+                (encode(Some(id)), Kind::Request(id, waiter))
             }
+            None => (encode(None), Kind::Event),
         };
-        let (message, delivery) = match packet {
-            ClientPacket::Event {
-                payload,
-                ack_tx,
-                attachments,
-            } => {
-                let (id, delivery) = match ack_tx {
-                    Some(tx) => {
-                        let id = self.next_ack_id;
-                        self.next_ack_id += 1;
-                        (Some(id), Delivery::Request(id, tx))
-                    }
-                    None => (None, Delivery::Event),
-                };
-                (encode(parser::EVENT, id, &payload, attachments), delivery)
-            }
-            ClientPacket::Ack {
-                payload,
-                id,
-                attachments,
-            } => {
-                if !socket.owns(&id) {
-                    return Err(SocketError::Closed);
-                }
-                let message = encode(parser::ACK, Some(id.id), &payload, attachments);
-                (message, Delivery::ThisSession)
-            }
-        };
-        let queued = Queued {
-            message,
-            delivery,
-            permit,
-        };
-        match &mut socket.state {
-            State::Connecting { buffer, .. } => buffer.push_back(queued),
-            State::Connected(_) => self.queue.push_back(Write::Packet(ns.clone(), queued)),
+        if let Some(socket) = &mut self.names[at].socket {
+            socket.unsent.push_back(accepted);
         }
+        proof! { changed_one(*self, *old(self), at as int); }
         Ok(())
     }
 
-    /// Closes `ns` for its handles, like `Socket.disconnect`. A confirmed
-    /// namespace sends DISCONNECT after the packets accepted before it. An
-    /// unconfirmed one drops its buffer. If CONNECT already left, only a
-    /// late success permits DISCONNECT on the shared engine.
-    pub fn disconnect(&mut self, ns: &str, capacity: &Arc<Semaphore>) {
-        if self
-            .sockets
-            .get(ns)
-            .is_none_or(|socket| !Arc::ptr_eq(&socket.handles.capacity, capacity))
-        {
-            return;
+    /// Accepts a reply to an event of the current connection.
+    #[cfg_attr(verus_only, verus_spec(out => requires old(self).wf(), ensures
+        final(self).wf(),
+        final(self).same_but(*old(self), ns@),
+        final(self).held == old(self).held,
+        out is Ok <==> old(self).at(ns@).socket == Some(socket) && old(self).at(ns@).wire == spec::Wire::<M>::Connected(to),
+        final(self).at(ns@) == if out is Ok { old(self).at(ns@).accept(message, spec::Kind::Reply) } else { old(self).at(ns@) },
+    ))]
+    pub(crate) fn reply(
+        &mut self,
+        ns: &str,
+        socket: u64,
+        to: u64,
+        message: M,
+    ) -> Result<(), SocketError> {
+        let at = self.owned(ns, socket).ok_or(SocketError::Closed)?;
+        if !matches!(self.names[at].wire, Wire::Connected { connection, .. } if connection == to) {
+            return Err(SocketError::Closed);
         }
-        let (ns, socket) = self.sockets.remove_entry(ns).expect("found above");
-        self.decoder.discard(&ns);
-        match socket.state {
-            State::Connected(_) => {
-                for write in &mut self.queue {
-                    if let Write::Packet(_, queued) = write
-                        && Arc::ptr_eq(queued.permit.semaphore(), capacity)
-                    {
-                        queued.delivery = Delivery::ThisSession;
-                    }
-                }
-                self.flush(ns);
-            }
-            State::Connecting { sent: true, .. } => {
-                self.closing.insert(ns, Closing::AwaitingConnect);
-            }
-            State::Connecting { sent: false, .. } => self
-                .queue
-                .retain(|write| !matches!(write, Write::Connect(name) if *name == ns)),
+        if let Some(socket) = &mut self.names[at].socket {
+            socket.unsent.push_back((message, Kind::Reply));
         }
-        socket.handles.end(None);
+        proof! { changed_one(*self, *old(self), at as int); }
+        Ok(())
     }
 
-    fn discard_writes(&mut self, ns: &str) {
-        self.queue.retain(|write| match write {
-            Write::Connect(name) | Write::Disconnect(name) | Write::Packet(name, _) => name != ns,
-        });
-    }
-
-    fn flush(&mut self, ns: ByteString) {
-        self.closing.insert(ns.clone(), Closing::Flushing);
-        self.queue.push_back(Write::Disconnect(ns));
-    }
-
-    fn release(&mut self, ns: ByteString) {
-        self.closing.remove(&ns);
-        if self.sockets.contains_key(&ns) {
-            self.queue.push_back(Write::Connect(ns));
+    #[cfg_attr(verus_only, verus_spec(requires old(self).wf(), ensures
+        final(self).wf(),
+        final(self).same_but(*old(self), ns@),
+        old(self).held is None ==> final(self).held is None,
+        final(self).at(ns@) == if old(self).at(ns@).socket == Some(socket) { old(self).at(ns@).leave() } else { old(self).at(ns@) },
+    ))]
+    pub(crate) fn disconnect(&mut self, ns: &str, socket: u64) {
+        if let Some(at) = self.owned(ns, socket) {
+            self.names[at].leave();
+            proof! { lemma_valid(old(self).names@[at as int]@); changed_one(*self, *old(self), at as int); }
+            self.tidy(at);
         }
     }
 
-    pub fn drop_client(&mut self) {
+    #[cfg_attr(verus_only, verus_spec(requires old(self).wf(), ensures
+        final(self).wf(), *final(self) == (Self { client: false, ..*old(self) }),
+    ))]
+    pub(crate) fn drop_client(&mut self) {
         self.client = false;
     }
 
-    /// Keep the engine until the last namespace finishes flushing.
-    pub fn wants_engine(&self) -> bool {
-        !self.sockets.is_empty() || !self.queue.is_empty()
-    }
-
-    /// Whether nothing can need an engine again.
-    pub fn finished(&self) -> bool {
-        !self.client && self.sockets.is_empty()
-    }
-
-    pub fn has_message(&self) -> bool {
-        !self.queue.is_empty()
-    }
-
-    /// Sends CONNECT for every namespace on a new engine.
-    pub fn opened(&mut self) {
-        self.open = true;
-        let connects = self.sockets.keys().cloned().map(Write::Connect);
-        self.queue.extend(connects);
-    }
-
-    /// Returns the next message for the engine.
-    pub fn next_message(&mut self) -> Option<ClientMessage> {
-        let text = match self.queue.pop_front()? {
-            Write::Connect(ns) => {
-                let socket = self
-                    .sockets
-                    .get_mut(&ns)
-                    .expect("disconnect removes pending CONNECT");
-                let State::Connecting { sent, .. } = &mut socket.state else {
-                    unreachable!("only unconfirmed namespaces queue CONNECT");
-                };
-                *sent = true;
-                parser::encode(parser::CONNECT, &ns, 0, None, &socket.handles.auth)
-            }
-            Write::Disconnect(ns) => {
-                let text = parser::encode(parser::DISCONNECT, &ns, 0, None, "");
-                self.release(ns);
-                text
-            }
-            Write::Packet(ns, queued) => {
-                if let Delivery::Request(id, tx) = queued.delivery
-                    && !tx.is_closed()
-                {
-                    let Some(Socket {
-                        state: State::Connected(connection),
-                        ..
-                    }) = self.sockets.get_mut(&ns)
-                    else {
-                        unreachable!("disconnect drops request waiters");
-                    };
-                    let acks = &mut connection.acks;
-                    // Scanning on every request makes a burst quadratic.
-                    if acks.len() == acks.capacity() {
-                        acks.retain(|_, tx| !tx.is_closed());
-                    }
-                    acks.insert(id, tx);
-                }
-                return Some(queued.message);
-            }
-        };
-        Some(ClientMessage {
-            text,
-            attachments: Vec::new(),
-        })
-    }
-
-    /// Like `Socket.onclose`, fail submitted requests and keep unsent events.
-    pub fn closed(&mut self) {
-        self.open = false;
-        self.closing.clear();
-        self.decoder.reset();
-        for socket in self.sockets.values_mut() {
-            match &mut socket.state {
-                State::Connecting { sent, .. } => *sent = false,
-                State::Connected(_) => {
-                    socket.state = State::Connecting {
-                        buffer: VecDeque::new(),
-                        sent: false,
-                    };
-                }
-            }
-        }
-        for write in self.queue.drain(..) {
-            if let Write::Packet(ns, queued) = write
-                && !matches!(queued.delivery, Delivery::ThisSession)
-                && let Some(Socket {
-                    state: State::Connecting { buffer, .. },
-                    ..
-                }) = self.sockets.get_mut(&ns)
-            {
-                buffer.push_back(queued);
-            }
+    /// Ends every namespace at once.
+    #[cfg_attr(verus_only, verus_spec(ensures
+        final(self).wf(),
+        final(self).names@.len() == 0,
+        forall|ns| final(self).at(ns) == Client::<M>::new(),
+        *final(self) == (Self { names: final(self).names, held: None, engine: Engine::Idle, ..*old(self) }),
+        all_ended(old(self).names@, 0),
+    ))]
+    fn end_all(&mut self, reason: &CloseReason) {
+        self.engine = Engine::Idle;
+        self.held = None;
+        #[cfg_attr(verus_only, verus_spec(
+            invariant
+                *self == (Self { names: self.names, held: None, engine: Engine::Idle, ..*old(self) }),
+                self.names@ == old(self).names@.take(self.names@.len() as int),
+                self.names@.len() <= old(self).names@.len(),
+                all_ended(old(self).names@, self.names@.len() as int),
+            ensures self.names@.len() == 0,
+            decreases self.names@.len(),
+        ))]
+        while let Some(mut name) = self.names.pop() {
+            name.end(reason.clone());
         }
     }
 
-    /// Decodes and routes a message from the engine, like `Socket.onpacket`.
-    pub fn receive(&mut self, message: ServerMessage) -> Result<Option<Blocked>, SessionError> {
-        let Some((ns, decoded)) = self.decoder.add(message)? else {
-            return Ok(None);
-        };
-        if let Some(closing) = self.closing.get(&ns) {
-            match (closing, decoded) {
-                (Closing::AwaitingConnect, Decoded::Packet(ServerPacket::Connect(_))) => {
-                    self.flush(ns)
-                }
-                (Closing::Flushing, Decoded::Packet(ServerPacket::Disconnect))
-                | (_, Decoded::Packet(ServerPacket::ConnectError(_))) => {
-                    self.discard_writes(&ns);
-                    self.release(ns);
-                }
-                _ => {}
-            }
-            return Ok(None);
-        }
-        let Some(socket) = self.sockets.get_mut(&ns) else {
-            tracing::debug!("ignored packet for a closed namespace");
-            return Ok(None);
-        };
-        let packet = match decoded {
-            Decoded::Ack(id, ack) => {
-                if let State::Connected(connection) = &mut socket.state
-                    && let Some(tx) = connection.acks.remove(&id)
-                {
-                    let _ = tx.send(ack);
-                }
-                return Ok(None);
-            }
-            Decoded::Packet(packet) => packet,
-        };
-        let packet = match (packet, &mut socket.state) {
-            (ServerPacket::Connect(connect), State::Connecting { buffer, sent: true }) => {
-                self.queue.extend(
-                    buffer
-                        .drain(..)
-                        .map(|queued| Write::Packet(ns.clone(), queued)),
-                );
-                socket.state = State::Connected(Connection {
-                    token: Arc::new(CancellationToken::new()),
-                    acks: HashMap::new(),
-                });
-                ServerPacket::Connect(connect)
-            }
-            (ServerPacket::Event(mut event), State::Connected(connection)) => {
-                if let Some(id) = &mut event.id {
-                    id.connection = Some(Arc::clone(&connection.token));
-                }
-                ServerPacket::Event(event)
-            }
-            // A DISCONNECT crossing a replacement CONNECT belongs to the
-            // old socket. Refusal of a pending CONNECT uses CONNECT_ERROR.
-            (packet @ ServerPacket::Disconnect, State::Connected(_))
-            | (
-                packet @ ServerPacket::ConnectError(_),
-                State::Connected(_) | State::Connecting { sent: true, .. },
-            ) => {
-                let socket = self.sockets.remove(&ns).expect("found above");
-                self.discard_writes(&ns);
-                socket.handles.end(Some(Ok(packet)));
-                return Ok(None);
-            }
-            _ => {
-                tracing::debug!("ignored packet out of place");
-                return Ok(None);
-            }
-        };
-        let handles = &socket.handles;
-        Ok(match handles.packet_tx.try_send(packet) {
-            Err(mpsc::error::TrySendError::Full(packet)) => Some(Blocked {
-                tx: handles.packet_tx.clone(),
-                closed: handles.closed.clone(),
-                packet,
-            }),
-            // A dropped receiver discards packets.
-            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => None,
-        })
-    }
-
-    /// Ends every namespace, when reconnection gives up or is off.
-    pub fn end_all(&mut self, failure: Option<TerminalError>) {
-        for socket in std::mem::take(&mut self.sockets).into_values() {
-            socket.handles.end(failure.map(Err));
-        }
-        self.queue.clear();
-    }
-
-    /// Ends everything when the driver stops, so no handle waits for it.
-    pub fn shut_down(&mut self) {
+    /// The driver stops, so no handle may wait for it.
+    #[cfg_attr(verus_only, verus_spec(ensures
+        final(self).wf(), final(self).ended(*old(self)), all_ended(old(self).names@, 0),
+    ))]
+    pub(crate) fn shut_down(&mut self) {
         self.shut_down = true;
-        self.end_all(None);
+        self.end_all(&CloseReason::Local);
+    }
+
+    /// Decides whether an engine is due. The driver asks before each wait.
+    #[cfg_attr(verus_only, verus_spec(step => requires old(self).wf(), ensures
+        final(self).wf(),
+        final(self).stepped(*old(self), step),
+    ))]
+    pub(crate) fn step(&mut self) -> Step {
+        let wanted = self.wanted();
+        match self.engine {
+            Engine::Idle if wanted => {
+                self.engine = Engine::Opening;
+                Step::Open
+            }
+            Engine::Idle if !self.client => Step::Finish,
+            Engine::Opening if !wanted => {
+                self.engine = Engine::Idle;
+                Step::Cancel
+            }
+            Engine::Open if !wanted => {
+                self.lost();
+                self.engine = Engine::Idle;
+                Step::Close
+            }
+            _ => Step::Wait,
+        }
+    }
+
+    #[cfg_attr(verus_only, verus_spec(wanted => ensures wanted == self.needs_engine()))]
+    fn wanted(&self) -> bool {
+        self.names.iter().any(Name::needs_engine)
+    }
+
+    #[cfg_attr(verus_only, verus_spec(requires old(self).wf(), ensures
+        final(self).wf(), *final(self) == (Self { engine: Engine::Open, ..*old(self) }),
+    ))]
+    pub(crate) fn opened(&mut self) {
+        self.engine = Engine::Open;
+    }
+
+    /// The session or the attempt failed. Without another attempt, every
+    /// namespace ends. A held packet comes first, so there is none.
+    #[cfg_attr(verus_only, verus_spec(requires old(self).wf(), old(self).held is None, ensures
+        final(self).wf(),
+        final(self).held is None,
+        final(self).next_id >= old(self).next_id,
+        final(self).engine == if retry { Engine::Opening } else { Engine::Idle },
+        in_order(final(self).names@, old(self).names@),
+        forall|ns| final(self).at(ns) == if retry { old(self).at(ns).lose() } else { Client::<M>::new() },
+        !retry ==> final(self).names@.len() == 0 && all_ended(old(self).names@, 0),
+    ))]
+    pub(crate) fn failed(&mut self, error: TerminalError, retry: bool) {
+        if retry {
+            self.lost();
+            self.engine = Engine::Opening;
+        } else {
+            self.end_all(&CloseReason::Connection(error));
+        }
+    }
+
+    #[cfg_attr(verus_only, verus_spec(requires old(self).wf(), ensures
+        final(self).wf(),
+        final(self).names@.len() == 0 || old(self).needs_engine(),
+        at_rest(final(self).names@),
+        old(self).held is None ==> final(self).held is None,
+        final(self).same_but_names(*old(self)),
+        in_order(final(self).names@, old(self).names@),
+        forall|ns| final(self).at(ns) == old(self).at(ns).lose(),
+    ))]
+    fn lost(&mut self) {
+        let mut at = 0;
+        proof! { lemma_valid(Client::<M>::new()); }
+        #[cfg_attr(verus_only, verus_spec(
+            invariant self.wf(), self.sweeps(*old(self), at as int, |name: Client<M>| name.lose()),
+            decreases self.names@.len() - at,
+        ))]
+        while at < self.names.len() {
+            proof_decl! { let ghost (head, start) = (*self, at as int); }
+            self.names[at].lose();
+            proof_decl! { let ghost mid = *self; }
+            proof! { changed_one(mid, head, at as int); }
+            if !self.tidy(at) {
+                at += 1;
+            }
+            proof! { swept(*self, mid, head, *old(self), start, |name: Client<M>| name.lose()); }
+        }
+        proof! { all_lost(*self, *old(self)); }
+    }
+
+    /// The first name with a message, if the engine is open.
+    #[cfg_attr(verus_only, verus_spec(out => ensures
+        out is Some ==> self.first_ready(out->0 as int),
+        out is None ==> !self.has_ready(),
+    ))]
+    fn next_ready(&self) -> Option<usize> {
+        match self.engine {
+            Engine::Open => self.names.iter().position(Name::ready),
+            _ => None,
+        }
+    }
+
+    #[cfg_attr(verus_only, verus_spec(ready => ensures ready == self.has_ready()))]
+    pub(crate) fn has_message(&self) -> bool {
+        self.next_ready().is_some()
+    }
+
+    /// Takes the next message from the names in turn.
+    #[cfg_attr(verus_only, verus_spec(out => requires old(self).wf(), ensures
+        final(self).wf(),
+        final(self).held == old(self).held,
+        final(self).same_but_names(*old(self)),
+        out is Some <==> old(self).has_ready(),
+        out is None ==> final(self).names == old(self).names,
+        out is Some ==> exists|at| #[trigger] old(self).first_ready(at) && final(self).took_turn(*old(self), at, out->0),
+    ))]
+    pub(crate) fn next_message(&mut self) -> Option<Write<M>> {
+        let at = self.next_ready()?;
+        let name = self.names.remove(at);
+        self.names.push(name);
+        let last = self.names.len() - 1;
+        proof_decl! { let ghost before = *self; }
+        proof! { rotated(before, *old(self), at as int); }
+        let write = self.names[last].write(&mut self.next_id);
+        proof! {
+            changed_one(*self, before, last as int);
+            assert(self.names@ =~= old(self).names@.remove(at as int).push(self.names@.last()));
+        }
+        write
+    }
+
+    /// The server has processed every message up to `receipt`.
+    #[cfg_attr(verus_only, verus_spec(requires old(self).wf(), ensures
+        final(self).wf(),
+        final(self).held == old(self).held,
+        final(self).same_but_names(*old(self)),
+        in_order(final(self).names@, old(self).names@),
+        forall|ns| final(self).at(ns) == old(self).at(ns).processed(receipt),
+    ))]
+    pub(crate) fn processed(&mut self, receipt: u64) {
+        let mut at = 0;
+        #[cfg_attr(verus_only, verus_spec(
+            invariant self.wf(), self.sweeps(*old(self), at as int, |name: Client<M>| name.processed(receipt)),
+            decreases self.names@.len() - at,
+        ))]
+        while at < self.names.len() {
+            proof_decl! { let ghost (head, start) = (*self, at as int); }
+            let name = &mut self.names[at];
+            if matches!(name.wire, Wire::Disconnecting(id) if id <= receipt) {
+                name.wire = Wire::Idle;
+            }
+            proof_decl! { let ghost mid = *self; }
+            proof! { changed_one(mid, head, at as int); }
+            if !self.tidy(at) {
+                at += 1;
+            }
+            proof! { swept(*self, mid, head, *old(self), start, |name: Client<M>| name.processed(receipt)); }
+        }
+    }
+
+    /// Routes a packet from the server. The caller waits while one is held.
+    #[cfg_attr(verus_only, verus_spec(requires old(self).wf(), old(self).held is None, connection > 0, ensures
+        final(self).wf(),
+        final(self).same_but(*old(self), ns@),
+        final(self).at(ns@) == old(self).at(ns@).receive(kind_of(packet), connection),
+        old(self).resolves(ns@, packet),
+        old(self).at(ns@).passes(kind_of(packet)) ==> exists|shows: ServerPacket| {
+            &&& #[trigger] shown(packet, final(self).at(ns@).wire->Connected_0, shows)
+            &&& final(self).arrivals(ns@) == old(self).arrivals(ns@).push(shows)
+        },
+    ))]
+    pub(crate) fn receive(&mut self, ns: &str, packet: Decoded, connection: u64) {
+        let Some(at) = self.find(ns) else {
+            super::io::ignored();
+            return;
+        };
+        match self.names[at].receive(packet, connection) {
+            Some(packet) => {
+                proof! { changed_one(*self, *old(self), at as int); }
+                self.deliver(at, packet);
+            }
+            None => {
+                proof! { changed_one(*self, *old(self), at as int); }
+                self.tidy(at);
+            }
+        }
+    }
+
+    #[cfg_attr(verus_only, verus_spec(requires old(self).wf(), old(self).held is None, at < old(self).names@.len(), ensures
+        final(self).wf(),
+        final(self).same_but_names(*old(self)),
+        in_order(final(self).names@, old(self).names@),
+        forall|ns| final(self).at(ns) == old(self).at(ns),
+        forall|ns| final(self).arrivals(ns) == if ns == ns_text(old(self).names@[at as int].ns) && old(self).at(ns).socket is Some {
+            old(self).arrivals(ns).push(packet)
+        } else {
+            old(self).arrivals(ns)
+        },
+    ))]
+    fn deliver(&mut self, at: usize, packet: ServerPacket) {
+        let name = &mut self.names[at];
+        let refused = match &mut name.socket {
+            Some(socket) => socket.handle.offer(packet).err(),
+            None => None,
+        };
+        if let Some(packet) = refused {
+            self.held = Some((name.ns.clone(), packet));
+        }
+        proof! { delivered(*self, *old(self), at as int); }
+    }
+
+    /// The handle whose receiver has no room for the held packet.
+    #[cfg_attr(verus_only, verus_spec(out => requires self.wf(), ensures out is Some <==> self.held is Some))]
+    pub(crate) fn held(&self) -> Option<&H> {
+        let (ns, _) = self.held.as_ref()?;
+        let at = self.find(ns.as_str())?;
+        Some(&self.names[at].socket.as_ref()?.handle)
+    }
+
+    /// Offers the held packet again.
+    #[cfg_attr(verus_only, verus_spec(requires old(self).wf(), ensures
+        final(self).wf(),
+        final(self).same_but_names(*old(self)),
+        in_order(final(self).names@, old(self).names@),
+        forall|ns| final(self).at(ns) == old(self).at(ns),
+        forall|ns| final(self).arrivals(ns) == old(self).arrivals(ns),
+    ))]
+    pub(crate) fn retry_held(&mut self) {
+        let Some((ns, packet)) = self.held.take() else {
+            return;
+        };
+        if let Some(at) = self.find(ns.as_str()) {
+            self.deliver(at, packet);
+        }
     }
 }

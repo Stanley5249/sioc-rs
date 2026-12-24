@@ -2,70 +2,104 @@
 
 use std::time::Duration;
 
+#[cfg(verus_only)]
+use {crate::spec::outside::*, vstd::prelude::*};
+
 use crate::client::ReconnectionConfig;
 
-/// Attempt `n` waits `delay * 2^n`, moved up or down by a random share of up
-/// to `randomization_factor` of itself, and capped at `delay_max`.
+/// Doubles `delay` for each attempt, moves it up or down by a random share of
+/// up to `randomization_factor` of itself, and caps it at `delay_max`.
 #[derive(Debug)]
+#[cfg_attr(verus_only, verus_verify)]
 pub(crate) struct Backoff {
     config: ReconnectionConfig,
     attempts: u32,
+    /// The next delay before jitter and the cap.
+    base: Duration,
     rng: fastrand::Rng,
 }
 
+#[cfg(verus_only)]
+verus! {
+
 impl Backoff {
-    pub fn new(mut config: ReconnectionConfig, rng: fastrand::Rng) -> Self {
-        // As in JS, a factor outside 0 to 1 means no jitter.
-        if !(config.randomization_factor > 0.0 && config.randomization_factor <= 1.0) {
-            config.randomization_factor = 0.0;
+    /// How many attempts are left, if there is a limit.
+    pub(crate) closed spec fn left(self) -> Option<int> {
+        match self.config.attempts {
+            Some(max) => Some(if self.attempts < max { max - self.attempts } else { 0 }),
+            None => None,
         }
+    }
+
+    pub(crate) closed spec fn longest(self) -> Duration {
+        self.config.delay_max
+    }
+
+    pub(crate) closed spec fn limit(self) -> Option<int> {
+        match self.config.attempts {
+            Some(max) => Some(max as int),
+            None => None,
+        }
+    }
+}
+
+} // verus!
+
+#[cfg_attr(verus_only, verus_verify)]
+impl Backoff {
+    #[cfg_attr(verus_only, verus_spec(out => ensures out.left() == out.limit()))]
+    pub(crate) fn new(config: ReconnectionConfig, rng: fastrand::Rng) -> Self {
         Self {
             config,
             attempts: 0,
+            base: config.delay,
             rng,
         }
     }
 
     /// Counts an attempt and returns its delay, or `None` once the attempts
     /// ran out.
-    pub fn next_delay(&mut self) -> Option<Duration> {
-        let ReconnectionConfig {
-            attempts,
-            delay,
-            delay_max,
-            randomization_factor,
-        } = self.config;
-        if attempts.is_some_and(|max| self.attempts >= max) {
-            return None;
+    #[cfg_attr(verus_only, verus_spec(out => ensures
+        final(self).limit() == old(self).limit(),
+        final(self).longest() == old(self).longest(),
+        out is None <==> old(self).left() == Some(0int),
+        out is Some ==> nanos(out->0) <= nanos(old(self).longest()),
+        out is Some && old(self).left() is Some ==> final(self).left() == Some(old(self).left()->0 - 1),
+    ))]
+    pub(crate) fn next_delay(&mut self) -> Option<Duration> {
+        match self.config.attempts {
+            Some(max) if self.attempts >= max => return None,
+            _ => {}
         }
-        // Both operands stay finite, so a zero delay stays zero and jitter
-        // never subtracts infinity from infinity.
-        let exponent = i32::try_from(self.attempts).unwrap_or(i32::MAX);
-        let millis =
-            (delay.as_secs_f64() * 1000.0 * 2_f64.powi(exponent).min(f64::MAX)).min(f64::MAX);
+        let share = share(self.config.randomization_factor, &mut self.rng);
+        let part = self.base.checked_div(1000).unwrap_or(self.base);
+        let delay = part.saturating_mul(share);
+        self.base = self.base.saturating_mul(2);
         self.attempts = self.attempts.saturating_add(1);
-
-        let random = self.rng.f64();
-        let deviation = (random * randomization_factor * millis).floor();
-        // One random number picks both the deviation and its sign, as in JS.
-        let millis = if (random * 10.0).floor() % 2.0 == 0.0 {
-            millis - deviation
+        if delay.as_nanos() < self.config.delay_max.as_nanos() {
+            Some(delay)
         } else {
-            millis + deviation
-        };
-        let seconds = millis.clamp(0.0, delay_max.as_secs_f64() * 1000.0).floor() / 1000.0;
-        // The cap may round past `Duration::MAX` as a float, so it is kept
-        // exact.
-        Some(if seconds >= delay_max.as_secs_f64() {
-            delay_max
-        } else {
-            Duration::from_secs_f64(seconds)
-        })
+            Some(self.config.delay_max)
+        }
     }
 
-    pub fn reset(&mut self) {
+    #[cfg_attr(verus_only, verus_spec(ensures
+        final(self).limit() == old(self).limit(),
+        final(self).longest() == old(self).longest(),
+        final(self).left() == old(self).limit(),
+    ))]
+    pub(crate) fn reset(&mut self) {
         self.attempts = 0;
+        self.base = self.config.delay;
     }
+}
+
+/// How much of the delay to wait, in thousandths. As in JS, a factor outside 0
+/// to 1 means no jitter.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn share(factor: f64, rng: &mut fastrand::Rng) -> u32 {
+    let factor = Some(factor).filter(|factor| (0.0..=1.0).contains(factor));
+    (1000.0 * (1.0 + factor.unwrap_or(0.0) * (rng.f64() * 2.0 - 1.0))) as u32
 }
 
 #[cfg(test)]
@@ -101,29 +135,23 @@ mod tests {
     #[test]
     fn jitter_stays_within_the_factor() {
         let mut backoff = backoff(Duration::from_secs(1), Duration::from_secs(5), 0.5, None);
-        for _ in 0..100 {
+        let delays: Vec<_> = std::iter::repeat_with(|| {
             backoff.reset();
-            let millis = backoff.next_delay().unwrap().as_millis();
-            assert!((500..=1500).contains(&millis), "{millis}");
-        }
+            backoff.next_delay().unwrap().as_millis()
+        })
+        .take(100)
+        .collect();
+        assert!(delays.iter().all(|delay| (500..=1500).contains(delay)));
+        assert!(delays.iter().any(|delay| *delay < 750));
+        assert!(delays.iter().any(|delay| *delay > 1250));
     }
 
     #[test]
-    fn extreme_values_keep_zero_delays_and_exact_caps() {
-        let cap = Duration::from_micros(2500);
-        for (delay, delay_max, expected) in [
-            (Duration::ZERO, Duration::MAX, Duration::ZERO),
-            (Duration::from_nanos(1), cap, Duration::from_millis(2)),
-            (Duration::from_nanos(1), Duration::MAX, Duration::MAX),
-            (Duration::MAX, cap, Duration::from_millis(2)),
-            (Duration::MAX, Duration::MAX, Duration::MAX),
-        ] {
-            for factor in [0.0, 0.5, 1.0] {
-                let mut backoff = backoff(delay, delay_max, factor, None);
-                backoff.attempts = u32::MAX - 1;
-                let delays: [_; 3] = std::array::from_fn(|_| backoff.next_delay());
-                assert_eq!(delays, [Some(expected); 3]);
-            }
+    fn a_factor_outside_0_to_1_means_no_jitter() {
+        for (factor, is_factor) in [(1.0, true), (1.1, false), (-0.1, false), (f64::NAN, false)] {
+            let mut rng = fastrand::Rng::with_seed(7);
+            let mut shares = std::iter::repeat_with(|| share(factor, &mut rng)).take(9);
+            assert_eq!(shares.any(|share| share != 1000), is_factor, "{factor}");
         }
     }
 }

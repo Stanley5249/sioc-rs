@@ -5,6 +5,8 @@
     "oxfmt": "^0.82.0",
     "oxlint": "^1.97.0",
     "oxlint-tsgolint": "^7.0.2009",
-    "socket.io": "^4.8.4"
+    "socket.io": "^4.8.4",
+    "socket.io-3": "npm:socket.io@3.1.2",
+    "socket.io-4.4": "npm:socket.io@4.4.1"
   }
 }

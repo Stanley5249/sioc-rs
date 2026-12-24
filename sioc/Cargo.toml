@@ -45,11 +45,21 @@ tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 url.workspace = true
 
+# Only for proofs, so no build of the published crate sees it.
+[target.'cfg(verus_only)'.dependencies]
+vstd.workspace = true
+
 [dev-dependencies]
+allocation-counter.workspace = true
 criterion.workspace = true
+loom.workspace = true
 tokio = { workspace = true, features = ["full", "test-util"] }
+tracing-subscriber = { workspace = true, features = ["fmt"] }
 trybuild.workspace = true
 
 [[bench]]
 name = "pipelined_acks"
 harness = false
+
+[package.metadata.verus]
+verify = true

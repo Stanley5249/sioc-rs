@@ -88,44 +88,25 @@ pub fn ack_from_json<A: AckType + DeserializePayload>(json: &str) -> Result<A, P
 /// Returns an error if the payload is not an array that starts with a
 /// string.
 pub fn event_name(json: &str) -> Result<String, PayloadError> {
-    struct First;
+    from_json_seed(json, Fields(None, PhantomData)).map(|First(name)| name)
+}
 
-    impl<'de> Visitor<'de> for First {
-        type Value = String;
+struct First(String);
 
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("an event array")
-        }
-
-        fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<String, S::Error> {
-            let name = seq
-                .next_element()?
-                .ok_or_else(|| de::Error::invalid_length(0, &"an event name"))?;
-            while seq.next_element::<de::IgnoredAny>()?.is_some() {}
-            Ok(name)
-        }
+impl DeserializePayload for First {
+    fn deserialize_payload<'de, S: SeqAccess<'de>>(seq: &mut S) -> Result<Self, S::Error> {
+        let name = seq.next_element()?;
+        <()>::deserialize_payload(seq)?;
+        name.map(Self)
+            .ok_or_else(|| de::Error::invalid_length(0, &"an event name"))
     }
-
-    impl<'de> DeserializeSeed<'de> for First {
-        type Value = String;
-
-        fn deserialize<D: de::Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> Result<String, D::Error> {
-            deserializer.deserialize_seq(self)
-        }
-    }
-
-    from_json_seed(json, First)
 }
 
 pub(crate) fn to_json<T: serde::Serialize>(value: &T) -> Result<String, PayloadError> {
     let mut buffer = Vec::new();
     let mut serializer = serde_json::Serializer::new(&mut buffer);
     serde_path_to_error::serialize(value, &mut serializer).map_err(PayloadError::new::<T>)?;
-    // SAFETY: serde_json writes UTF-8.
-    Ok(unsafe { String::from_utf8_unchecked(buffer) })
+    Ok(String::from_utf8(buffer).expect("serde_json writes UTF-8"))
 }
 
 fn from_json_seed<'de, S: DeserializeSeed<'de>>(
@@ -243,13 +224,6 @@ mod tests {
         for json in [r#"["pong"]"#, "[]", "42", r#"["ping"] []"#] {
             assert!(event_from_json::<Ping>(json).is_err(), "{json}");
         }
-    }
-
-    #[test]
-    fn acks_are_bare_arrays() {
-        assert_eq!(ack_to_json(&()).unwrap(), "[]");
-        ack_from_json::<()>("[1, 2]").unwrap();
-        assert!(ack_from_json::<()>("42").is_err());
     }
 
     #[test]

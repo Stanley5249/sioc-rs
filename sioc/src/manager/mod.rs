@@ -1,39 +1,157 @@
 //! The Socket.IO manager shares one engine across namespaces, like
-//! socket.io-client's `Manager`. Handles update the [`Core`] under a lock
-//! and wake the driver. The driver opens the engine on demand, retries
-//! with backoff and closes it after the last namespace finishes flushing.
-//!
-//! A full receiver pauses reads while the driver continues to write.
-//! When the engine ends, the driver drains its inbox without waiting for
-//! receivers to make room.
+//! socket.io-client's `Manager`. [`Core`] makes every decision under a lock.
+//! Handles change it and wake the driver, which performs the I/O that the
+//! core asks for and reports what happened.
 
 mod backoff;
-mod core;
+pub(crate) mod core;
+pub(crate) mod driver;
+pub(crate) mod io;
+#[cfg(verus_only)]
+pub(crate) mod proof;
+pub(crate) mod shared;
 
-use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
-use tokio::sync::Notify;
-use tokio::task::JoinSet;
-use tokio::time::Sleep;
+use bytestring::ByteString;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SetOnce, mpsc, watch};
+#[cfg(verus_only)]
+use {self::proof::*, crate::spec::driver::*, vstd::prelude::*};
 
 pub(crate) use self::backoff::Backoff;
-use self::core::Blocked;
-pub(crate) use self::core::{Core, Handles};
-use crate::engine::Engine;
-use crate::error::{SessionError, TerminalError};
+pub(crate) use self::driver::run;
+use crate::ack::AckSender;
+use crate::engine::ClientMessage;
+use crate::error::{AckError, CloseReason};
+use crate::packet::{DynAck, ServerPacket};
 
-pub(crate) struct Shared {
-    core: Mutex<Core>,
-    wake: Notify,
+/// The core with Tokio's channels.
+pub(crate) type Core = self::core::Core<Handle, Message, Waiter>;
+
+/// The manager's end of one `SocketSender` and `SocketReceiver` pair.
+#[cfg_attr(verus_only, verus_verify)]
+pub(crate) struct Handle {
+    /// The encoded CONNECT payload, empty for none.
+    pub auth: ByteString,
+    /// Slots for accepted packets that have not reached the engine.
+    pub capacity: Arc<Semaphore>,
+    /// The connection that replies can still reach, or 0.
+    pub connection: watch::Sender<u64>,
+    pub reason: Arc<SetOnce<CloseReason>>,
+    pub packet_tx: mpsc::Sender<ServerPacket>,
 }
 
-impl std::fmt::Debug for Shared {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Shared").finish_non_exhaustive()
+#[cfg_attr(verus_only, verus_verify)]
+pub(crate) struct Message {
+    pub packet: ClientMessage,
+    pub _slot: OwnedSemaphorePermit,
+}
+
+/// A5: what happened to a request whose ack will not come.
+#[cfg_attr(verus_only, verus_spec(out =>
+    ensures out == if submitted { AckError::Lost } else { AckError::NotSent }
+    opens_invariants none
+    no_unwind
+))]
+fn fate(submitted: bool) -> AckError {
+    if submitted {
+        AckError::Lost
+    } else {
+        AckError::NotSent
     }
 }
 
+/// Reports why no ack will come if it drops unanswered.
+#[cfg_attr(verus_only, verus_verify)]
+pub(crate) struct Waiter {
+    pub tx: Option<AckSender>,
+    pub submitted: bool,
+}
+
+#[cfg_attr(verus_only, verus_verify)]
+impl Waiter {
+    #[cfg_attr(verus_only, verus_spec(out => ensures !left(out)))]
+    pub(crate) fn new(tx: AckSender) -> Self {
+        proof! { broadcast use waiter_left; }
+        Self {
+            tx: Some(tx),
+            submitted: false,
+        }
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify)]
+impl Drop for Waiter {
+    #[cfg_attr(verus_only, verus_spec(opens_invariants none no_unwind))]
+    fn drop(&mut self) {
+        if let Some(tx) = std::mem::take(&mut self.tx) {
+            let _ = tx.send(Err(fate(self.submitted)));
+        }
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify)]
+impl self::core::Handle for Handle {
+    #[cfg_attr(verus_only, verus_verify)]
+    fn auth(&self) -> ByteString {
+        proof! { broadcast use handle_auth; }
+        self.auth.clone()
+    }
+
+    #[cfg_attr(verus_only, verus_verify(external_body))]
+    fn offer(&mut self, packet: ServerPacket) -> Result<(), ServerPacket> {
+        match self.packet_tx.try_send(packet) {
+            Err(mpsc::error::TrySendError::Full(packet)) => Err(packet),
+            // A dropped receiver discards packets.
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => Ok(()),
+        }
+    }
+
+    #[cfg_attr(verus_only, verus_verify(external_body))]
+    fn connection(&mut self, connection: Option<u64>) {
+        self.connection.send_replace(connection.unwrap_or(0));
+    }
+
+    #[cfg_attr(verus_only, verus_verify)]
+    fn end(self, reason: CloseReason) {
+        proof! { broadcast use handle_ended; }
+        // The core gives up each handle once. The reason comes first, because
+        // a sender that finds the buffer closed may ask for it.
+        let _ = self.reason.set(reason);
+        self.capacity.close();
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify)]
+impl self::core::Waiter for Waiter {
+    #[cfg_attr(verus_only, verus_verify)]
+    fn submitted(&mut self) {
+        proof! { broadcast use {waiter_left, waiter_request}; }
+        self.submitted = true;
+    }
+
+    #[cfg_attr(verus_only, verus_verify)]
+    fn resolve(mut self, ack: DynAck) {
+        proof! { broadcast use {waiter_gave_up, waiter_answer}; }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Ok(ack));
+        }
+    }
+
+    #[cfg_attr(verus_only, verus_verify)]
+    fn abandoned(&self) -> bool {
+        proof! { broadcast use waiter_gave_up; }
+        match &self.tx {
+            Some(tx) => tx.is_closed(),
+            None => true,
+        }
+    }
+}
+
+/// What the handles and the driver share.
+pub(crate) type Shared = self::shared::Shared<Core>;
+
+#[cfg_attr(verus_only, verus_verify)]
 pub(crate) struct ShutdownGuard(pub Arc<Shared>);
 
 impl Drop for ShutdownGuard {
@@ -42,203 +160,16 @@ impl Drop for ShutdownGuard {
     }
 }
 
-impl Shared {
-    pub fn new() -> Self {
-        Self {
-            core: Mutex::new(Core::new()),
-            wake: Notify::new(),
-        }
-    }
+/// The lock and the wakeup that Loom replaces in `wake.rs`.
+mod sync {
+    pub use std::sync::{Mutex, MutexGuard};
 
-    /// Runs `f` on the core and wakes the driver, or returns `None` if the
-    /// driver panicked.
-    pub fn with<R>(&self, f: impl FnOnce(&mut Core) -> R) -> Option<R> {
-        let result = f(&mut *self.core.lock().ok()?);
-        self.wake.notify_one();
-        Some(result)
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Core> {
-        // A panic under the lock ends the driver, which then only shuts
-        // the core down.
-        self.core
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-}
-
-enum EngineState<F> {
-    Idle,
-    Waiting(Pin<Box<Sleep>>),
-    Opening(Pin<Box<F>>),
-    Open {
-        engine: Engine,
-        blocked: Option<Blocked>,
-    },
-}
-
-/// Runs the manager until no namespace is open and the client is dropped.
-pub(crate) async fn run<C, F>(guard: ShutdownGuard, mut open: C, mut backoff: Option<Backoff>)
-where
-    C: FnMut() -> F,
-    F: Future<Output = Result<Engine, SessionError>>,
-{
-    let shared = &guard.0;
-
-    let mut state = EngineState::Idle;
-    let mut closing = JoinSet::new();
-    loop {
-        let writable = {
-            let mut core = shared.lock();
-            match (&state, core.wants_engine()) {
-                (EngineState::Idle, true) => {
-                    // Only a fresh activation starts a new retry budget.
-                    if let Some(backoff) = &mut backoff {
-                        backoff.reset();
-                    }
-                    state = EngineState::Opening(Box::pin(open()));
-                }
-                (EngineState::Waiting(_) | EngineState::Opening(_), false) => {
-                    // A custom connector's destructor may call a handle.
-                    drop(core);
-                    state = EngineState::Idle;
-                    continue;
-                }
-                (EngineState::Open { .. }, false) => {
-                    core.closed();
-                    if let EngineState::Open { engine, .. } =
-                        std::mem::replace(&mut state, EngineState::Idle)
-                    {
-                        closing.spawn(engine.close());
-                    }
-                }
-                _ => {}
-            }
-            if matches!(state, EngineState::Idle) && closing.is_empty() && core.finished() {
-                return;
-            }
-            core.has_message()
-        };
-
-        let wake = shared.wake.notified();
-        // Only failures leave the select with the lock held. Finish the
-        // transition before a handle can submit work for the next session.
-        let (mut core, error) = match &mut state {
-            EngineState::Idle => tokio::select! {
-                () = wake => continue,
-                Some(_) = closing.join_next() => continue,
-            },
-            EngineState::Waiting(sleep) => tokio::select! {
-                () = wake => continue,
-                Some(_) = closing.join_next() => continue,
-                () = sleep => {
-                    state = EngineState::Opening(Box::pin(open()));
-                    continue;
-                }
-            },
-            EngineState::Opening(future) => tokio::select! {
-                () = wake => continue,
-                Some(_) = closing.join_next() => continue,
-                result = future => match result {
-                    Ok(engine) => {
-                        tracing::debug!("engine opened");
-                        if let Some(backoff) = &mut backoff {
-                            backoff.reset();
-                        }
-                        shared.lock().opened();
-                        state = EngineState::Open { engine, blocked: None };
-                        continue;
-                    }
-                    Err(error) => (shared.lock(), error),
-                },
-            },
-            EngineState::Open { engine, blocked } => tokio::select! {
-                result = &mut engine.task => {
-                    let mut core = shared.lock();
-                    let mut failure = match result {
-                        Ok(Ok(())) => TerminalError::PeerClosed.into(),
-                        Ok(Err(error)) => error,
-                        Err(error) if error.is_panic() => {
-                            drop(core);
-                            std::panic::resume_unwind(error.into_panic())
-                        }
-                        Err(_) => TerminalError::Transport.into(),
-                    };
-                    // Retry the held packet before later messages. A receiver
-                    // may have made room as the engine ended.
-                    if let Some(held) = blocked.take()
-                        && !held.closed.is_cancelled()
-                    {
-                        let _ = held.tx.try_send(held.packet);
-                    }
-                    while let Ok(message) = engine.server_rx.try_recv() {
-                        if let Err(error) = core.receive(message) {
-                            failure = error;
-                            break;
-                        }
-                    }
-                    (core, failure)
-                }
-                () = wake => continue,
-                Some(_) = closing.join_next() => continue,
-                permit = deliver(blocked.as_ref()), if blocked.is_some() => {
-                    let blocked = blocked.take().expect("checked by the branch condition");
-                    if let Some(permit) = permit {
-                        permit.send(blocked.packet);
-                    }
-                    continue;
-                }
-                Some(message) = engine.server_rx.recv(), if blocked.is_none() => {
-                    let mut core = shared.lock();
-                    match core.receive(message) {
-                        Ok(next) => {
-                            *blocked = next;
-                            continue;
-                        }
-                        Err(error) => (core, error),
-                    }
-                }
-                Ok(permit) = engine.client_tx.reserve(), if writable => {
-                    if let Some(message) = shared.lock().next_message() {
-                        permit.send(message);
-                    }
-                    continue;
-                }
-            },
-        };
-
-        tracing::warn!(%error, "connection lost");
-        let next = if let Some(delay) = backoff.as_mut().and_then(Backoff::next_delay) {
-            EngineState::Waiting(Box::pin(tokio::time::sleep(delay)))
-        } else {
-            if backoff.is_some() {
-                tracing::warn!("reconnection gave up");
-            }
-            core.end_all(Some(error.summary()));
-            EngineState::Idle
-        };
-        if let EngineState::Open { engine, .. } = std::mem::replace(&mut state, next) {
-            core.closed();
-            // An ended engine has nothing to close.
-            if !engine.task.is_finished() {
-                closing.spawn(engine.close());
-            }
-        }
-    }
-}
-
-/// Waits for room in the receiver of a blocked packet, or `None` once its
-/// namespace ended.
-async fn deliver(
-    blocked: Option<&Blocked>,
-) -> Option<tokio::sync::mpsc::OwnedPermit<crate::packet::ServerPacket>> {
-    let blocked = blocked?;
-    tokio::select! {
-        biased;
-        () = blocked.closed.cancelled() => None,
-        permit = blocked.tx.clone().reserve_owned() => permit.ok(),
-    }
+    pub use tokio::sync::Notify;
 }
 
 #[cfg(test)]
+mod conformance;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wake;

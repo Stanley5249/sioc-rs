@@ -6,7 +6,7 @@ Install [Rust with rustup](https://rustup.rs/), [just](https://just.systems/man/
 
 Run `just install` from the repository root to install the pinned nightly formatter. The rest of the build uses stable Rust.
 
-For `just ci-all`, install [Bun](https://bun.sh/docs/installation) for the JavaScript server and [uv](https://docs.astral.sh/uv/getting-started/installation/) for the Python example. Run `just install-all` to set up the formatter and both environments.
+For `just ci-all`, install [Bun](https://bun.sh/docs/installation) for the JavaScript server and [uv](https://docs.astral.sh/uv/getting-started/installation/) for the Python code. Run `just install-all` to set up the formatter and both environments.
 
 ## Check a change
 
@@ -16,12 +16,19 @@ Run `just fmt` to format Rust and the justfiles. Use `just check` for a quick fo
 just _nextest -E 'test(ack)'
 ```
 
+Outside `just`, use `--workspace --all-targets` for builds, Clippy and tests, because the crates need unified features. Run doctests separately.
+
 - `just ci` checks Rust, runs tests and doctests, and builds the API docs.
-- `just test-e2e` tests the client against the JavaScript server. Run `bun install` first if you skipped `just install-all`.
+- `just test-e2e` tests the client against the latest JavaScript server. Run `bun install` first if you skipped `just install-all`. Set `SIOC_SERVER` to `python-socketio` to test against that server, or to `socket.io-3` or `socket.io-4.4` for an old version, which needs Node 24.2 or newer. CI tests all of them.
 - `just ci-all` also checks Python and TypeScript, checks Markdown formatting and runs the end-to-end tests. Use `just fmt-all` to format these files.
+
+### Debug a connection
+
+Set `RUST_LOG=sioc=trace` in an application whose `tracing` subscriber reads it, to follow every packet and connection. The [design](docs/design.md#logs) lists what each level shows.
 
 ### Optional checks
 
+- `just prove` proves that the code follows the [specification](docs/spec.md). Run it after a change in `sioc/src`. It needs [pixi](https://pixi.sh/latest/installation/), which installs the rest.
 - `just msrv` needs the Rust toolchain named by `msrv` in the `justfile`.
 - `just deny` needs [cargo-deny](https://embarkstudios.github.io/cargo-deny/cli/index.html).
 - `just coverage` runs the Bun tests too. Install [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov#installation) and run `rustup component add llvm-tools-preview`.
@@ -38,7 +45,7 @@ Criterion counts acknowledgements from a local Bun server with one or 64 request
 
 ## Before you submit
 
-- Follow the [project conventions](docs/conventions.md#changes-that-go-together) when updating the API and its documentation.
+- Update what [goes together](docs/conventions.md#changes-that-go-together) in the same commit.
 - Search the open and closed issues and pull requests for the same change, and link the related ones.
 - Read the issue you work on, including its comments, because later comments may replace earlier plans.
 - Write issue and pull request titles as natural sentences that say what changes, such as "Reconnect after the server restarts".

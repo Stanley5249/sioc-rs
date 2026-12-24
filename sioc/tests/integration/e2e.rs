@@ -1,5 +1,6 @@
-//! End-to-end tests against the TypeScript reference server, run through
-//! `just test-e2e`. They need Bun and the packages from `bun install`.
+//! End-to-end tests against a reference server, run through `just test-e2e`.
+//! They need Bun and the packages from `bun install`, unless `SIOC_SERVER`
+//! picks another server.
 //!
 //! Each test starts its own server and runs its scenario over every transport
 //! and channel capacity. A failing or hung case names its transport and
@@ -10,13 +11,19 @@
 //!     --no-capture -E 'test(e2e::flood_and_count)'
 //! ```
 
+mod faults;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use sioc::error::CloseReason;
 use sioc::prelude::*;
+use tracing::Level;
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::layer::SubscriberExt;
 
 use self::fixtures::{Count, Server, Total};
 
@@ -35,14 +42,14 @@ struct Echo(u32);
 struct Item(u32);
 #[derive(Debug, EventType, SerializePayload)]
 struct Kick;
-#[derive(Debug, AckType, DeserializePayload)]
+#[derive(Debug, AckType, SerializePayload, DeserializePayload)]
 #[sioc(ack(binary))]
 struct BinaryAck(Placeholder);
 #[derive(Debug, EventType, SerializePayload, DeserializePayload)]
 #[sioc(event(binary, ack = "BinaryAck"))]
 struct Blob(Placeholder);
 #[derive(Debug, EventType, DeserializePayload)]
-#[sioc(event(name = "blob", binary))]
+#[sioc(event(name = "blob", binary, ack = "BinaryAck"))]
 struct IncomingBlob(Placeholder);
 #[derive(Debug, EventType, SerializePayload)]
 struct Ask(u32);
@@ -183,7 +190,8 @@ async fn drop_sender_mid_flood() {
     .await;
 }
 
-/// A binary event comes back both as an event and as its ack.
+/// A binary event comes back both as an event and as its ack, and the event
+/// gets a binary ack in return.
 #[tokio::test]
 #[ignore = "requires bun; run just test-e2e"]
 async fn binary_roundtrip() {
@@ -200,6 +208,16 @@ async fn binary_roundtrip() {
             panic!("expected blob");
         };
         assert_eq!(event.attachments[event.payload.0.slot()], expected);
+        let answer = Bytes::from_static(b"answer");
+        tx.acknowledge(event.id, |builder: &mut AttachmentsBuilder| {
+            BinaryAck(builder.attach(answer))
+        })
+        .await
+        .unwrap();
+        let Some(Received::Item(event)) = rx.listen::<Received>().await.unwrap() else {
+            panic!("expected the size of the answer");
+        };
+        assert_eq!(event.payload.0, 6);
         let ack = handle.await.unwrap();
         assert_eq!(ack.attachments[ack.payload.0.slot()], expected);
         fixtures::finish(client, tx, rx).await;
@@ -207,20 +225,26 @@ async fn binary_roundtrip() {
     .await;
 }
 
-/// Leaving one namespace keeps the session, and the server sees the leave.
+/// Leaving a namespace and connecting to it again at once keeps the session,
+/// and the server sees every leave.
 #[tokio::test]
 #[ignore = "requires bun; run just test-e2e"]
-async fn client_disconnect_notifies_observer() {
+async fn reused_namespace_keeps_the_session() {
     run(&ORDINARY, async |server: &Server, transport, capacity| {
         let client = server.client(transport, capacity);
         let (observer_tx, mut observer_rx) = fixtures::connected(&client, "/observe").await;
-        let (tx, mut rx) = fixtures::connected(&client, "/").await;
-        tx.disconnect();
-        assert!(rx.recv().await.is_none());
-        assert!(matches!(
-            observer_rx.recv().await,
-            Some(ServerPacket::Event(_))
-        ));
+        for _ in 0..4 {
+            let (tx, mut rx) = fixtures::connected(&client, "/").await;
+            tx.disconnect();
+            assert!(rx.recv().await.is_none());
+        }
+        for _ in 0..4 {
+            // A lost session would show up as another CONNECT.
+            assert!(matches!(
+                observer_rx.recv().await,
+                Some(ServerPacket::Event(_))
+            ));
+        }
         fixtures::finish(client, observer_tx, observer_rx).await;
     })
     .await;
@@ -234,8 +258,8 @@ async fn kick_closes_namespace() {
         let client = server.client(transport, capacity);
         let (tx, mut rx) = fixtures::connected(&client, "/").await;
         tx.emit(Kick).await.unwrap();
-        assert!(matches!(rx.recv().await, Some(ServerPacket::Disconnect)));
         assert!(rx.recv().await.is_none());
+        assert!(matches!(rx.close_reason(), Some(CloseReason::Server)));
         assert!(matches!(
             tx.emit(Count).await,
             Err(sioc::error::SocketError::Closed)
@@ -253,11 +277,8 @@ async fn connect_error_closes_namespace() {
         let client = server.client(transport, capacity);
         for _ in 0..2 {
             let (tx, mut rx) = client.connect("/denied").unwrap();
-            assert!(matches!(
-                rx.recv().await,
-                Some(ServerPacket::ConnectError(_))
-            ));
             assert!(rx.recv().await.is_none());
+            assert!(matches!(tx.closed().await, CloseReason::Refused(_)));
             assert!(matches!(
                 tx.emit(Count).await,
                 Err(sioc::error::SocketError::Closed)
@@ -334,11 +355,11 @@ async fn refused_reconnection_closes_namespace() {
 
         tx.emit(CloseEngine).await.unwrap();
         next_connect(&mut rx).await;
-        assert!(matches!(
-            once_rx.recv().await,
-            Some(ServerPacket::ConnectError(error)) if error.message == "used"
-        ));
         assert!(once_rx.recv().await.is_none());
+        assert!(matches!(
+            once_rx.close_reason(),
+            Some(CloseReason::Refused(error)) if error.message == "used"
+        ));
         assert!(matches!(
             once_tx.emit(Count).await,
             Err(sioc::error::SocketError::Closed)
@@ -356,10 +377,7 @@ async fn pending_ack_fails_on_drop() {
         let client = server.client(transport, capacity);
         let (tx, mut rx) = fixtures::connected(&client, "/").await;
         let handle = tx.emit(HangUp).await.unwrap();
-        assert!(matches!(
-            handle.await,
-            Err(sioc::error::AckError::Closed(_))
-        ));
+        assert!(matches!(handle.await, Err(sioc::error::AckError::Lost)));
         next_connect(&mut rx).await;
         fixtures::finish(client, tx, rx).await;
     })
@@ -413,4 +431,66 @@ async fn failed_websocket_probe_keeps_polling() {
         fixtures::finish(client, tx, rx).await;
     }).await.unwrap();
     server.stop().await;
+}
+
+/// Collects the log of `sioc` in memory.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// At trace level, the log shows each packet in both directions, but nothing
+/// that the application or the server keeps secret.
+#[tokio::test]
+#[ignore = "requires bun; run just test-e2e"]
+async fn traces_show_every_packet_without_its_content() {
+    run(&ORDINARY, async |server: &Server, transport, capacity| {
+        let log = Log::default();
+        let writer = log.clone();
+        let layer = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(move || writer.clone());
+        let subscriber = tracing_subscriber::registry()
+            .with(Targets::new().with_target("sioc", Level::TRACE))
+            .with(layer);
+        let guard = tracing::subscriber::set_default(subscriber);
+
+        let client = server.client(transport, capacity);
+        let auth = serde_json::json!({ "token": format!("secret-{transport:?}") });
+        let socket = client.socket().namespace("/once").auth(&auth);
+        let (tx, mut rx) = socket.connect().unwrap();
+        let sid = next_connect(&mut rx).await.sid;
+        let (root_tx, root_rx) = fixtures::connected(&client, "/").await;
+        root_tx.emit(Count).await.unwrap().await.unwrap();
+        root_tx.disconnect();
+        drop(root_rx);
+        fixtures::finish(client, tx, rx).await;
+        drop(guard);
+
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        for line in [
+            r#"sent packet header="0/once,""#,
+            r#"received packet header="0/once,""#,
+            r#"sent packet header="2"#,
+            r#"received packet header="3"#,
+            r#"sent packet header="1/once,""#,
+            r#"sent packet kind="message""#,
+            r#"received packet kind="message""#,
+            r#"received packet kind="open""#,
+        ] {
+            assert!(log.contains(line), "no {line} in\n{log}");
+        }
+        for secret in ["secret", "count", sid.as_ref()] {
+            assert!(!log.contains(secret), "{secret} in\n{log}");
+        }
+    })
+    .await;
 }

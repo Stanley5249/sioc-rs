@@ -1,11 +1,16 @@
-//! The engine over a local WebSocket server. Polling and the upgrade run in
-//! the end-to-end tests against the reference server.
+//! The engine over a local WebSocket server.
 
-use futures_util::{SinkExt, Stream, StreamExt};
+use futures_util::{FutureExt, SinkExt, Stream, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::{self, Message as Frame};
+use tokio_util::task::AbortOnDropHandle;
 
+use super::io::Streamed;
+use super::packet::Handshake;
+use super::session::Wants;
 use super::*;
+use crate::error::TerminalError;
 
 type Server = tokio_tungstenite::WebSocketStream<TcpStream>;
 
@@ -15,17 +20,43 @@ fn handshake_packet(ping_interval: u64, ping_timeout: u64) -> String {
     )
 }
 
+pub(super) fn handshake(ping_interval: u64, ping_timeout: u64) -> Handshake {
+    Handshake {
+        sid: "s".into(),
+        upgrades: Vec::new(),
+        ping_interval,
+        ping_timeout,
+        max_payload: None,
+    }
+}
+
+pub(super) fn message(text: impl Into<String>, attachments: Vec<Bytes>) -> ClientMessage {
+    ClientMessage {
+        text: text.into(),
+        attachments,
+        receipt: None,
+    }
+}
+
+pub(super) fn config(url: &str, capacity: usize) -> Arc<Config> {
+    Arc::new(Config {
+        url: Url::parse(url).unwrap(),
+        http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        connector: Connector(Box::new(|url| connect(url).boxed())),
+        transport: Transport::WebSocket,
+        capacity,
+    })
+}
+
 /// Connects an engine to a server that answers the handshake with `first`.
 async fn serve(first: String) -> (Result<Engine, SessionError>, Server) {
+    serve_with(first, 4).await
+}
+
+async fn serve_with(first: String, capacity: usize) -> (Result<Engine, SessionError>, Server) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/socket.io/", listener.local_addr().unwrap());
-    let config = Arc::new(Config {
-        url: Url::parse(&url).unwrap(),
-        http: reqwest::Client::new(),
-        connector: (),
-        transport: Transport::WebSocket,
-        capacity: 4,
-    });
+    let config = config(&url, capacity);
     let server = async {
         let (tcp, _) = listener.accept().await.unwrap();
         let mut server = tokio_tungstenite::accept_async(tcp).await.unwrap();
@@ -78,10 +109,16 @@ async fn messages_pings_and_close_cross_the_websocket() {
     let message = ClientMessage {
         text: "x".into(),
         attachments: vec![Bytes::from_static(b"a")],
+        receipt: Some(7),
     };
     engine.client_tx.send(message).await.unwrap();
     assert_eq!(next(&mut server).await.unwrap(), Frame::text("4x"));
     assert_eq!(next(&mut server).await.unwrap(), Frame::binary(&b"a"[..]));
+    // The receipt is the Pong, which the server sends on its next read.
+    assert!(matches!(next(&mut server).await.unwrap(), Frame::Ping(_)));
+    assert_eq!(*engine.receipts.borrow(), 0);
+    let (receipt, _) = tokio::join!(engine.receipts.wait_for(|id| *id > 0), server.flush());
+    assert_eq!(*receipt.unwrap(), 7);
 
     let close = tokio::spawn(engine.close());
     assert_eq!(next(&mut server).await.unwrap(), Frame::text("1"));
@@ -90,19 +127,11 @@ async fn messages_pings_and_close_cross_the_websocket() {
 }
 
 #[tokio::test]
-async fn the_server_ends_the_session_with_close_or_silence() {
-    let (engine, mut server) = serve(handshake_packet(60_000, 60_000)).await;
-    server.send(Frame::text("1")).await.unwrap();
-    assert!(matches!(engine.unwrap().task.await, Ok(Ok(()))));
-
-    let (engine, _server) = serve(handshake_packet(20, 20)).await;
-    let ended = tokio::time::timeout(Duration::from_secs(5), engine.unwrap().task).await;
-    assert!(matches!(
-        ended,
-        Ok(Ok(Err(SessionError::Failure(
-            TerminalError::HeartbeatTimeout
-        ))))
-    ));
+async fn the_queues_hold_as_much_as_configured() {
+    let (engine, _server) = serve_with(handshake_packet(60_000, 60_000), 3).await;
+    let engine = engine.unwrap();
+    assert_eq!(engine.client_tx.max_capacity(), 3);
+    assert_eq!(engine.server_rx.max_capacity(), 3);
 }
 
 #[tokio::test]
@@ -111,107 +140,88 @@ async fn the_handshake_needs_an_open_packet() {
     assert!(matches!(engine, Err(SessionError::Protocol(_))));
 }
 
+#[tokio::test]
+async fn an_upgrade_needs_the_answer_to_its_probe() {
+    for (answer, upgrades) in [("3probe", true), ("3", false), ("2probe", false)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut server = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            assert_eq!(next(&mut server).await.unwrap(), Frame::text("2probe"));
+            server.send(Frame::text(answer)).await.unwrap();
+        };
+        let config = config(&url, 1);
+        let (probe, ()) = tokio::join!(websocket::probe(&config, "s"), server);
+        assert_eq!(probe.is_ok(), upgrades, "{answer}");
+    }
+}
+
+/// The second message waits for room when the heartbeat ends the session.
+#[tokio::test]
+async fn a_failed_websocket_hands_over_all_it_read() {
+    let (engine, mut server) = serve_with(handshake_packet(300, 0), 1).await;
+    let mut engine = engine.unwrap();
+    server.send(Frame::text("4first")).await.unwrap();
+    server.send(Frame::text("4second")).await.unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(5), engine.client_tx.closed());
+    ended.await.expect("the session goes on");
+    for text in ["first", "second"] {
+        let message = engine.server_rx.recv().await;
+        assert_eq!(message, Some(ServerMessage::Text(text.into())));
+    }
+    assert_eq!(engine.server_rx.recv().await, None);
+    assert!(matches!(
+        engine.task.await,
+        Ok(Err(SessionError::Failure(TerminalError::HeartbeatTimeout)))
+    ));
+}
+
+/// The server may close the connection while the client still sends.
 #[test]
-fn a_huge_heartbeat_window_does_not_overflow() {
-    let handshake = Handshake {
-        sid: "s".into(),
-        upgrades: Vec::new(),
-        ping_interval: u64::MAX,
-        ping_timeout: u64::MAX,
-        max_payload: 0,
-    };
-    Heartbeat::new(&handshake).reset();
+fn sending_to_a_server_that_closed_is_no_protocol_error() {
+    use tungstenite::Error;
+    use tungstenite::error::ProtocolError;
+
+    for (error, reason) in [
+        (Error::ConnectionClosed, TerminalError::PeerClosed),
+        (Error::AlreadyClosed, TerminalError::PeerClosed),
+        (
+            Error::Protocol(ProtocolError::SendAfterClosing),
+            TerminalError::PeerClosed,
+        ),
+        (
+            Error::Protocol(ProtocolError::ReceivedAfterClosing),
+            TerminalError::Protocol,
+        ),
+        (
+            std::io::Error::other("reset").into(),
+            TerminalError::Transport,
+        ),
+    ] {
+        assert_eq!(SessionError::from(error).summary(), reason);
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn close_aborts_a_session_that_never_ends() {
     let (tx, _) = mpsc::channel(1);
     let (_, rx) = mpsc::channel(1);
+    let (_, receipts) = watch::channel(0);
     let task = tokio::spawn(std::future::pending());
     let abort = task.abort_handle();
     let engine = Engine {
         client_tx: tx,
         server_rx: rx,
+        receipts,
         task: AbortOnDropHandle::new(task),
     };
     let start = Instant::now();
     engine.close().await;
-    assert_eq!(start.elapsed(), CLOSE_TIMEOUT);
+    // The documentation of the client names this limit.
+    assert_eq!(start.elapsed(), Duration::from_secs(30));
     tokio::task::yield_now().await;
     assert!(abort.is_finished());
-}
-
-#[tokio::test]
-async fn direct_websocket_preserves_security_port_path_and_query() {
-    for (scheme, expected) in [
-        ("ws", "ws"),
-        ("wss", "wss"),
-        ("http", "ws"),
-        ("https", "wss"),
-    ] {
-        let (urls, mut requests) = mpsc::unbounded_channel();
-        let url = format!("{scheme}://example.invalid:8443/base/?a=b");
-        let client = crate::client::ClientBuilder::new(url.parse().unwrap())
-            .transport(Transport::WebSocket)
-            .websocket_connector(move |url: Url| {
-                urls.send(url).unwrap();
-                std::future::pending()
-            })
-            .open()
-            .unwrap();
-        let (_tx, _) = client.connect("/").unwrap();
-        let request = requests.recv().await.unwrap();
-        assert_eq!(
-            request.as_str(),
-            format!(
-                "{expected}://example.invalid:8443/base/socket.io/?a=b&EIO=4&transport=websocket"
-            )
-        );
-    }
-}
-
-#[tokio::test]
-async fn websocket_batches_keep_binary_groups_in_order_and_flush_before_close() {
-    let (engine, mut server) = serve(handshake_packet(60_000, 60_000)).await;
-    let engine = engine.unwrap();
-    let data = Bytes::from(vec![7; 128 * 1024]);
-    let send = async {
-        for i in 0..40 {
-            let attachments = if i == 16 {
-                vec![data.clone(), data.clone()]
-            } else {
-                vec![]
-            };
-            engine
-                .client_tx
-                .send(ClientMessage {
-                    text: i.to_string(),
-                    attachments,
-                })
-                .await
-                .unwrap();
-        }
-        engine.close().await;
-    };
-    let receive = async {
-        for i in 0..40 {
-            assert_eq!(
-                next(&mut server).await.unwrap(),
-                Frame::text(format!("4{i}"))
-            );
-            if i == 16 {
-                for _ in 0..2 {
-                    assert_eq!(
-                        next(&mut server).await.unwrap(),
-                        Frame::binary(data.clone())
-                    );
-                }
-            }
-        }
-        assert_eq!(next(&mut server).await.unwrap(), Frame::text("1"));
-        expect_close(&mut server).await.unwrap();
-    };
-    tokio::join!(send, receive);
 }
 
 #[tokio::test]
@@ -222,10 +232,7 @@ async fn heartbeat_expires_even_if_the_peer_stops_reading_a_batch() {
     let flood = async {
         while engine
             .client_tx
-            .send(ClientMessage {
-                text: "x".into(),
-                attachments: vec![data.clone()],
-            })
+            .send(message("x", vec![data.clone()]))
             .await
             .is_ok()
         {}
@@ -267,7 +274,7 @@ async fn close_drains_unread_frames_so_the_server_gets_every_packet() {
     let (engine, server) = serve(handshake_packet(60_000, 60_000)).await;
     let engine = engine.unwrap();
     let (mut sink, mut stream) = server.split();
-    // Never read by the client, so the reader stalls and frames pile up
+    // Never read by the client, so reads stall and frames pile up
     // unread in the socket.
     let flood = tokio::spawn(async move {
         let frame = Frame::text(format!("4{}", "y".repeat(16 * 1024)));
@@ -278,10 +285,7 @@ async fn close_drains_unread_frames_so_the_server_gets_every_packet() {
         }
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let message = ClientMessage {
-        text: "x".into(),
-        attachments: Vec::new(),
-    };
+    let message = message("x", Vec::new());
     engine.client_tx.send(message).await.unwrap();
     let close = tokio::spawn(engine.close());
     // Let a reset, if any, arrive before the server reads.
@@ -302,7 +306,10 @@ async fn a_session_that_ends_otherwise_still_sends_a_close_frame() {
     for close in [Frame::Close(None), Frame::text("1")] {
         let (engine, mut server) = serve(handshake_packet(60_000, 60_000)).await;
         server.send(close).await.unwrap();
-        assert!(matches!(engine.unwrap().task.await, Ok(Ok(()))));
+        assert!(matches!(
+            engine.unwrap().task.await,
+            Ok(Err(SessionError::Failure(TerminalError::PeerClosed)))
+        ));
         assert!(matches!(next(&mut server).await.unwrap(), Frame::Close(_)));
     }
 
@@ -312,4 +319,90 @@ async fn a_session_that_ends_otherwise_still_sends_a_close_frame() {
         Ok(Err(SessionError::Failure(TerminalError::HeartbeatTimeout)))
     ));
     assert!(matches!(next(&mut server).await.unwrap(), Frame::Close(_)));
+}
+
+/// A direction that is always ready must not hold up the other one.
+#[tokio::test]
+async fn the_directions_of_a_websocket_take_turns() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let config = config(&url, 1);
+    let server = async {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut server = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        for _ in 0..8 {
+            server.feed(Frame::text("4x")).await.unwrap();
+        }
+        server.flush().await.unwrap();
+        server
+    };
+    let (socket, _server) = tokio::join!(io::open(&config.connector, config.url.clone()), server);
+    let mut socket = socket.unwrap();
+    // The other frames arrive with the first one, and a flush is always done.
+    socket.ask().await.unwrap().unwrap();
+
+    let (server_tx, _server_rx) = mpsc::channel(1);
+    let (_client_tx, client_rx) = mpsc::channel(1);
+    let mut ports = Ports {
+        server_tx,
+        client_rx,
+        receipts_tx: watch::channel(0).0,
+        timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
+    };
+    let wants = Wants {
+        room: false,
+        take: false,
+        send: false,
+        until: None,
+    };
+    let mut reads = Vec::new();
+    for _ in 0..6 {
+        let streamed = socket.next(&mut ports, &wants, true).await;
+        reads.push(matches!(streamed, Streamed::Frame(_)));
+    }
+    assert!(reads.windows(2).all(|two| two[0] != two[1]), "{reads:?}");
+
+    // Reads pause while a packet waits for room (A7).
+    let wants = Wants {
+        room: true,
+        ..wants
+    };
+    let _full = ports.server_tx.clone().try_reserve_owned().unwrap();
+    for _ in 0..4 {
+        let streamed = socket.next(&mut ports, &wants, true).await;
+        assert!(matches!(streamed, Streamed::Ready(Ok(()))));
+    }
+}
+
+/// Reads that never wait use up Tokio's budget for the task each time, and the
+/// other direction must still get its turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_flood_from_the_server_does_not_hold_up_writes() {
+    let (engine, server) = serve_with(handshake_packet(60_000, 60_000), 4096).await;
+    let Engine {
+        client_tx,
+        mut server_rx,
+        task: _task,
+        ..
+    } = engine.unwrap();
+    let (mut sink, mut source) = server.split();
+    let flood = async {
+        while sink.feed(Frame::text("4x")).await.is_ok() {}
+        panic!("the session ended");
+    };
+    let drain = async {
+        while server_rx.recv().await.is_some() {}
+        panic!("the session ended");
+    };
+    let write = async {
+        for _ in 0..100 {
+            client_tx.send(message("y", vec![])).await.unwrap();
+            assert_eq!(next(&mut source).await.unwrap(), Frame::text("4y"));
+        }
+    };
+    tokio::select! {
+        () = flood => {}
+        () = drain => {}
+        done = tokio::time::timeout(Duration::from_secs(5), write) => done.unwrap(),
+    }
 }

@@ -7,17 +7,15 @@ use crate::attrs::{SiocField, SiocInput};
 pub fn expand(input: &syn::DeriveInput) -> darling::Result<TokenStream> {
     let input = SiocInput::from_derive_input(input)?;
     let fields = crate::attrs::payload_fields(&input)?;
-    let lifetime = crate::attrs::fresh_lifetime(&input.generics);
-    let sequence = crate::attrs::fresh_type_ident(&input.generics, "__SiocSequence");
     let (impl_generics, type_generics, where_clause) = input.generics.split_for_impl();
     let ident = &input.ident;
     let body = generate_body(fields, input.strict.is_present());
 
     Ok(quote! {
         impl #impl_generics ::sioc::prelude::DeserializePayload for #ident #type_generics #where_clause {
-            fn deserialize_payload<#lifetime, #sequence>(__seq: &mut #sequence) -> ::std::result::Result<Self, #sequence::Error>
+            fn deserialize_payload<'__sioc_de, __SiocSequence>(__seq: &mut __SiocSequence) -> ::std::result::Result<Self, __SiocSequence::Error>
             where
-                #sequence: ::sioc::__private::serde::de::SeqAccess<#lifetime>,
+                __SiocSequence: ::sioc::__private::serde::de::SeqAccess<'__sioc_de>,
             {
                 #body
             }

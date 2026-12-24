@@ -1,93 +1,78 @@
 # Decisions
 
-This repository records the current decisions. The cited issues, pull requests and commits explain the alternatives considered at the time. See the [parity notes](parity.md) for differences from JavaScript and module docs for implementation details.
+Choices that someone could reasonably want to reverse. Each entry says what was chosen, which option lost and why. "Revisit" names the change that would reopen it. "Maintainer" marks a choice that belongs to the maintainer, so ask before reversing it.
 
-## Structure
-
-- The crate merger in [a0d9a07] made Engine.IO private to `sioc`. Even after the API changes in [#35], the separate `eioc` crate exposed channels, errors and handshake types for its only consumer.
-- The shared manager core in [#40] replaced the actor proposed in [#11]. Handles finish each transition under one mutex and wake the driver that owns the engine. Splitting a transition across loops required a three-step handshake to agree on namespace ownership.
-- Engine.IO opens with a handshake future, then runs independent reader and writer futures in one session task. Task completion tells the manager when to drain, even with a full receiver. The engine actor proposed in [#13] needed a watch channel, a forwarded Close packet and transport channels to report the same end.
-
-## Capacity and backpressure
-
-- The crate merger removed some of the channels behind the five capacity settings in [#43]. `engine` sizes both queues between the manager and engine. Each namespace has a `receiver` queue and one `sender` budget for events and replies. Separate reply capacity compensated for the old actor's polling order.
-- A sender's semaphore identifies its handles, so the manager needs no separate owner id. A queued packet retains its permit until submission or cancellation. Releasing it during a reconnect would admit another buffer of events.
-- As discussed in [#12], queue limits count entries. A shared byte budget would couple independent queues and still leave individual transport reads unconstrained. The application must account for payload sizes and outstanding ack handles.
-- As discussed in [#37], a full receiver pauses reads across namespaces. Writes and shutdown can still proceed. Disconnecting that namespace loses data on a burst. Holding one extra packet per namespace only delays the stall.
-- At session end, retry the held packet before draining later messages. Drop packets that still cannot fit. Guaranteeing delivery after the session ends would require unbounded storage or waiting for the application.
-
-## Async and shutdown
-
-- Flushing every WebSocket frame slowed bursts of small requests. The writer now batches ready messages as described in [ad14f6a]. It flushes after a pong so the heartbeat never waits for a full batch.
-- A loop never awaits a send while it has other inputs to serve. One loop that served both directions stalled the heartbeat, and the engine and the manager deadlocked once both inboxes filled.
-- Every channel the server can fill is bounded. An unbounded control channel let a server grow it with repeated CONNECT or DISCONNECT packets.
-- Closing an engine drops its channels and aborts the session after 30 seconds, like the `closeTimeout` of `ws`. The writer used to enforce the deadline, so a full transport channel hid the hang-up and a peer that stopped reading held `Client::join` open.
-- After its close frame, the WebSocket session reads until the server's close frame, like `ws`. Dropping a socket with unread frames makes the OS reset the connection, and the server then lost packets sent just before, such as DISCONNECT.
-- Process packets batched after Open in the polling reader. Processing them before starting the writer let a full manager channel block every POST, including Close.
-- The driver's shutdown guard exists before its first poll and ends every handle when the task drops or panics. Cleanup inside the async body left handles open if the task was aborted before it started.
-
-## Manager and namespaces
-
-- A fresh connection from idle resets the retry budget. Cancelling a backoff or handshake used to cost the next namespace one of its retries.
-- Before confirmation, only CONNECT_ERROR refuses a namespace. A DISCONNECT can cross the next CONNECT when both peers disconnect at once.
-- The engine opens with the first namespace and closes after the last, once queued packets are sent. Connecting when the client opens, like JS, kept an engine for a client with no namespace.
-- A full data queue used to block shutdown. A separate oneshot carries the final server packet or connection failure.
-- A namespace that disconnects before confirmation keeps its outstanding CONNECT on a shared engine. A late success needs DISCONNECT before reuse, or the replacement could inherit the old session and auth.
-- Once the server ends a namespace, it may close the whole connection if it receives more packets for that namespace. The manager discards queued writes, including DISCONNECT.
-- Replaying every unsent event after a reconnect risks sending an old namespace's events under new credentials. The manager only replays events for handles that stayed open.
-- In [#39], `connect` waited for the previous namespace to close. This kept one capacity pool per name but made callers wait for transport progress. Synchronous `connect` admits one live replacement. The predecessor keeps wire ownership until the engine accepts DISCONNECT, the server ends the namespace or the session ends. The replacement buffers events under its own limit.
-
-## Acks
-
-- As discussed in [#38], each reply belongs to the connection that delivered the event. Looking up the connection only at reply time let a stale reply answer a new request on servers that reuse ids per socket.
-- Reusing ack ids let late replies resolve new requests. The manager assigns ids across namespaces and registers a waiter only when it submits the event.
-
-## Engine.IO
-
-- The heartbeat window saturates, and a deadline past what `Instant` holds falls back to 30 years. A hostile handshake with huge ping values made the addition overflow and panic the client.
-- A failed WebSocket upgrade keeps polling, and out-of-place Open, Pong, and Upgrade packets are ignored, like JS. Failing the session on either ended working connections.
-- The reader answers pings through a one-slot channel that keeps the pong it holds. The server needs one pong per window, and a bounded channel cannot queue one per ping.
-- Keep session ids, namespaces and backend error text out of traces. Redacting the URL alone left other ways to log credentials or payload fragments.
-
-## Errors
-
-- A receiver records the final connection failure after EOF. A status code can tell a caller to refresh credentials or correct a path, without exposing a backend error, request URL or response body.
-- Errors are plain `thiserror` types without `miette`. Diagnostic codes and help text added a dependency tree to every build for messages an application rarely shows.
-- A zero channel capacity panics in `open`, like `tokio::sync::mpsc::channel`, because it is a programming error, not a runtime condition.
-
-## Binary
-
-- Placeholders are checked before attachments are held, and a packet carries 1 to `MAX_ATTACHMENTS` attachments. Unchecked references reached application indexing code and could hold reassembly open.
-- A namespace that closes mid-reassembly still consumes its remaining attachments. Dropping them broke the alignment of the next packet.
+The [design](design.md) describes the result, and the [protocol comparison](parity.md) gives the reasons for differences from the JavaScript client.
 
 ## Public API
 
+- **Maintainer.** `emit` takes a value or a closure through the `Emit` trait, and `acknowledge` does the same through `Acknowledge`. Separate `emit_binary` and `acknowledge_binary` methods were tried and reverted, because the event type already says whether it has attachments. The price is that a closure must name its parameter type, `&mut AttachmentsBuilder`. The parameters of both traits are public, because applications name them in the bounds of their own wrappers.
+- `connect` returns at once, also for a name that is still disconnecting. In [#39] it waited for the old namespace, which kept one buffer per name but made callers wait for the network. Now each socket has its own buffer.
+- `try_recv` returns Tokio's `TryRecvError`. An error of our own would hide nothing, because `AckHandle::new` and `AckError::Timeout` expose Tokio types too. Revisit if those two go away.
+- A WebSocket connector is a closure behind a box. A trait made the builder and the whole engine generic for one call per connection.
+- Packets hold their attachments in a plain `Vec`. An optional list made an empty one a third case that every reader had to reject.
 - `EventRouter` reads the event name, then lets the matching variant parse the payload. A generated serde visitor per router repeated the payload parser in every user crate.
-- The auth payload must serialize to a JSON object, checked at `connect`. A raw value went onto the wire, and the server answers any other CONNECT payload by closing the connection.
+- Errors are plain `thiserror` types without `miette`, which added a dependency tree to every build for messages that an application rarely shows.
+- A zero or oversized channel capacity panics in `open`, like `tokio::sync::mpsc::channel`, because it is a programming error.
+- Derive output reaches serde through `sioc`, so users need no `serde` dependency for the derives alone.
+
+## Structure
+
+- Engine.IO is a private module since [a0d9a07]. The separate `eioc` crate exposed channels, errors and handshake types for its only consumer. Revisit if another crate needs Engine.IO alone.
+- Handles change a shared core under a mutex, since [#40]. The actor of [#11] split one transition across loops and needed a three-step handshake to agree on who owns a namespace.
+- One session task runs one loop. The engine actor of [#13] needed a watch channel, a forwarded Close packet and transport channels to report the same end. A reader and a writer inside one task still had to agree on which of them pauses or ends first, and a proof could only say what each had done once it returned. The loop keeps all of that in `Session`, so its promises hold at every step.
+
+## Queues
+
+- Queue limits count entries, as discussed in [#12]. A shared byte budget would couple independent queues and still not bound a single read.
+- A full receiver pauses reads, as discussed in [#37]. Ending its namespace, at once or after a time limit, would lose data to protect the application from its own pace.
+- Events and replies share one send buffer. A separate reply capacity in [#43] only made up for the polling order of the old actor.
+- A reconnection keeps the send slots of waiting packets. Releasing them would admit another buffer of events on each attempt.
+
+## Sessions
+
+- Only sockets that stayed open replay their events. Keeping them for the next `connect` of the same name could send them under new credentials.
+- A receipt shows that the server has processed DISCONNECT. Waiting for the write or the flush is not enough, because Node defers DISCONNECT to the next tick, handles CONNECT at once and then closes the whole connection.
+- Ack ids never repeat, also across namespaces. Reused ids let a late reply resolve a new request.
+- A fresh connection from idle resets the retry budget. Otherwise a cancelled attempt costs the next namespace one of its retries.
+- Backoff doubles a `Duration`. Verus hardly reasons about floats, and a limit below a millisecond used to round down to zero.
+- After its close frame, a WebSocket session reads until the server's. Dropping a socket with unread frames makes the OS reset the connection, and the server then loses packets sent just before.
+- The driver enforces the close timeout by aborting the session. When the writer enforced it, a full channel or a peer that stopped reading held `Client::join` open.
+- The WebSocket loop batches ready messages since [ad14f6a], because a flush per frame slowed bursts of small requests. It flushes after a pong, so the heartbeat never waits for a full batch.
+- The heartbeat window is at most 30 years long. A hostile handshake with huge ping values would otherwise overflow and panic the client.
 
 ## Dependencies
 
-- Tungstenite reloaded native roots on each connection and could panic with two crypto providers. The default WebSocket connector shares a rustls configuration that follows reqwest's choice of platform verifier and provider.
-- aws-lc-rs stays the provider, because it is the default of rustls and reqwest. ring builds faster from cold, but most applications that use reqwest would then compile both.
-- Polling decodes bodies as strict UTF-8 without reqwest's `charset` feature. Engine.IO payloads are always UTF-8, and `charset` pulled in `encoding_rs` to decode other encodings that no server sends.
-- Derive output reaches serde through `sioc`, so users need no `serde` dependency for the derives alone.
+- The default WebSocket connector shares one rustls configuration that follows reqwest's platform verifier and provider. Tungstenite's own reloaded the native roots on each connection and could panic with two crypto providers.
+- aws-lc-rs stays the provider, because it is the default of rustls and reqwest. ring builds faster from cold, but most applications that use reqwest would then compile both. Revisit when that default changes.
+- Polling decodes bodies as strict UTF-8 without reqwest's `charset` feature, which pulls in `encoding_rs` for encodings that no server sends.
+
+## Proofs
+
+- Verus proves the code that ships, so each rule is stated once in prose and once in Verus. A Lean proof, a TLA+ model and an exhaustive checker came first. Each stated the rules again in its own words, and only a program or a review linked them to the code. Revisit if Verus stops following the Rust versions that this crate supports.
+- The annotations are attributes behind `cfg(verus_only)`. A normal build has no trace of them and no dependency on `vstd`.
+- Trusted functions are a few lines long. When they covered whole loops, one contract claimed that a polling writer never pauses before the reader, which was wrong.
+- Each loop waits in one trusted function, `Http::next` or `Socket::next`, because Verus cannot read `tokio::select!`. Both directions of a WebSocket need the same stream, so `Socket` polls them by hand and lets them take turns. When reads always went first, a flood from the server used up Tokio's budget and no pong went out. Revisit when Verus reads `select!`.
+- **Maintainer.** Proved code stays proved. A change that breaks a proof comes with the repaired proof. If the repair would hurt the API, the readability or the speed, change the code. Only the maintainer may drop a theorem, turn a proved function into a trusted one, or weaken a rule in the [specification](spec.md) to make a proof pass. Stop and ask, because otherwise any rule could lose its proof whenever a repair looks expensive. A theorem may move to another function if it promises as much there.
+- Loom tries the interleavings of `shared.rs`. [Shuttle](https://github.com/awslabs/shuttle) needs renamed Tokio crates in the source, and its `shuttle-tokio-impl-inner` 0.1.8 keeps a channel open after a cancelled `reserve_owned`, which looks like a deadlock in the manager.
+- [Kani](https://github.com/model-checking/kani) 0.69 did not finish `write` in minutes because of the maps and queues of the standard library. It could still check small functions that Verus only trusts.
+- Pixi pins Verus and its compiler in one lock file. No conda channel has Verus, so a recipe in `spec/tools` packages the release through the `pixi-build` preview. Revisit when a channel has it.
 
 ## Tooling
 
-- Use [Cargo benchmark targets](../CONTRIBUTING.md#websocket-throughput) for performance measurements. An environment switch inside an ignored test hid the workload from benchmark discovery and produced one timing per run. Criterion samples the same workload that CI runs once in test mode. Shared runners are too noisy for throughput thresholds.
-- Recipes skip lockfile flags, and CI enforces every lockfile. Public recipes take no arguments, because a variadic recipe consumes the recipe names after it.
-- CI runs tools directly. Raw commands show exactly what runs, use annotated output, and split into parallel jobs without a Rust toolchain for the Python and JavaScript checks.
-- The MSRV job also checks the published crates against the latest dependency versions. The MSRV-aware lockfile kept an older `bytestring` and hid that a new dependent needed a newer Rust.
-- The integration tests share one binary, and trybuild runs only on Linux. Each test binary linked the whole client again, and trybuild took minutes on a cold Windows runner for errors that match on every platform.
+- [Cargo benchmark targets](../CONTRIBUTING.md#websocket-throughput) measure performance. An environment switch inside an ignored test hid the workload and gave one timing per run. CI sets no threshold, because shared runners are too noisy.
+- Public recipes take no arguments, because a variadic recipe consumes the recipe names after it. They skip lockfile flags, and CI enforces every lockfile.
+- CI runs the tools directly and not through `just`. Raw commands show exactly what runs, annotate errors and split into parallel jobs.
+- The proofs have their own workflow, because they download a second compiler. It runs when `sioc/src` or `spec` changes.
+- The MSRV job also checks the published crates against the latest dependency versions. The lockfile once hid that a new dependent needed a newer Rust.
+- The integration tests share one binary, and trybuild runs only on Linux. Each extra binary links the whole client again, and trybuild takes minutes on a cold Windows runner.
 
 [a0d9a07]: https://github.com/Stanley5249/sioc-rs/commit/a0d9a07
-[#35]: https://github.com/Stanley5249/sioc-rs/pull/35
-[#40]: https://github.com/Stanley5249/sioc-rs/pull/40
-[#11]: https://github.com/Stanley5249/sioc-rs/issues/11
-[#13]: https://github.com/Stanley5249/sioc-rs/issues/13
-[#43]: https://github.com/Stanley5249/sioc-rs/issues/43
-[#12]: https://github.com/Stanley5249/sioc-rs/issues/12
-[#37]: https://github.com/Stanley5249/sioc-rs/issues/37
 [ad14f6a]: https://github.com/Stanley5249/sioc-rs/commit/ad14f6a
+[#11]: https://github.com/Stanley5249/sioc-rs/issues/11
+[#12]: https://github.com/Stanley5249/sioc-rs/issues/12
+[#13]: https://github.com/Stanley5249/sioc-rs/issues/13
+[#37]: https://github.com/Stanley5249/sioc-rs/issues/37
 [#39]: https://github.com/Stanley5249/sioc-rs/pull/39
-[#38]: https://github.com/Stanley5249/sioc-rs/issues/38
+[#40]: https://github.com/Stanley5249/sioc-rs/pull/40
+[#43]: https://github.com/Stanley5249/sioc-rs/issues/43

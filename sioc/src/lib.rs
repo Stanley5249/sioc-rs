@@ -1,4 +1,30 @@
 #![doc = include_str!("../README.md")]
+#![cfg_attr(
+    verus_only,
+    feature(allocator_ext, proc_macro_hygiene, sized_hierarchy)
+)]
+
+/// Proof steps inside functions, which an ordinary build skips.
+#[cfg(not(verus_only))]
+macro_rules! proof {
+    ($($tokens:tt)*) => {};
+}
+#[cfg(not(verus_only))]
+macro_rules! proof_decl {
+    ($($tokens:tt)*) => {};
+}
+
+/// A closure with a contract, which an ordinary build skips. Stable Rust takes
+/// no attribute on a closure.
+macro_rules! contract {
+    ([$($contract:tt)*] |$($arg:ident: $ty:ty),+| -> $out:ty $body:block) => {{
+        #[cfg(verus_only)]
+        let closure = #[vstd::prelude::verus_spec($($contract)*)] |$($arg: $ty),+| -> $out { $body };
+        #[cfg(not(verus_only))]
+        let closure = |$($arg: $ty),+| -> $out { $body };
+        closure
+    }};
+}
 
 pub mod ack;
 pub mod binary;
@@ -12,6 +38,9 @@ pub mod payload;
 mod engine;
 mod manager;
 mod parser;
+#[cfg(verus_only)]
+mod spec;
+mod text;
 
 /// The Socket.IO protocol revision this crate speaks, over Engine.IO
 /// revision 4.
@@ -32,7 +61,7 @@ pub mod prelude {
     pub use crate::binary::{AttachmentsBuilder, MAX_ATTACHMENTS, Placeholder};
     pub use crate::client::{
         ChannelConfig, Client, ClientBuilder, ReconnectionConfig, SocketBuilder, SocketReceiver,
-        SocketSender, Transport, WebSocketConnector, WebSocketStream,
+        SocketSender, Transport, WebSocketStream,
     };
     pub use crate::event::{Emit, Event, EventHandler, EventRouter};
     pub use crate::marker::{

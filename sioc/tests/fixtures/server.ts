@@ -1,10 +1,14 @@
 /**
  * Reference Socket.IO server for the end-to-end tests in `sioc/tests/integration/e2e.rs`.
+ * `SIOC_SERVER` names another version from `package.json`. Keep `server.py` in sync.
  */
 
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { Server } from "socket.io";
+
+const { Server } = (await import(
+  process.env.SIOC_SERVER ?? "socket.io"
+)) as typeof import("socket.io");
 
 interface ClientToServer {
   flood: (count: number) => void;
@@ -16,11 +20,13 @@ interface ClientToServer {
   ask: (n: number) => void;
   close_engine: () => void;
   hang_up: (ack: (count: number) => void) => void;
+  mark: (seq: number, ack: (seq: number) => void) => void;
+  marks: (ack: (marks: number[][]) => void) => void;
 }
 
 interface ServerToClient {
   item: (seq: number) => void;
-  blob: (data: Buffer) => void;
+  blob: (data: Buffer, ack: (data: Buffer) => void) => void;
   gone: () => void;
   question: (n: number, ack: (answer: number) => void) => void;
   upgraded: () => void;
@@ -29,11 +35,14 @@ interface ServerToClient {
 // `--upgrades` lets polling sessions upgrade to WebSocket and reports the
 // WebSocket transport to each socket with an `upgraded` event.
 const upgrades = process.argv.includes("--upgrades");
+// `--quick-pings` makes both sides notice a silent connection within a second.
+const quick = process.argv.includes("--quick-pings");
 
 const app = createServer();
 const sio = new Server<ClientToServer, ServerToClient>(app, {
   maxHttpBufferSize: 256,
   allowUpgrades: upgrades,
+  ...(quick && { pingInterval: 500, pingTimeout: 500 }),
 });
 
 sio.of("/denied").use((_socket, next) => {
@@ -50,6 +59,26 @@ sio.of("/once").use((socket, next) => {
   }
   tokens.add(token);
   next();
+});
+
+// Keeps the marks that a namespace got, in one list for each of its sockets,
+// and tells a socket how many it sent before.
+const marks = new Map<string, number[][]>();
+sio.of(/^\/marks-/).on("connection", (socket) => {
+  const log = marks.get(socket.nsp.name) ?? [];
+  marks.set(socket.nsp.name, log);
+  const mine: number[] = [];
+  log.push(mine);
+
+  socket.on("mark", (seq, ack) => {
+    socket.emit("item", mine.length);
+    mine.push(seq);
+    ack(seq);
+  });
+
+  socket.on("marks", (ack) => {
+    ack(log);
+  });
 });
 
 const observers = sio.of("/observe");
@@ -85,7 +114,8 @@ sio.on("connection", (socket) => {
   });
 
   socket.on("blob", (data, ack) => {
-    socket.emit("blob", data);
+    // Reports the size of the client's binary answer.
+    socket.emit("blob", data, (answer) => socket.emit("item", answer.length));
     ack(data);
   });
 
@@ -94,9 +124,8 @@ sio.on("connection", (socket) => {
   });
 
   // Asks the client back, then reports the client's answer as an item.
-  socket.on("ask", async (n) => {
-    const answer = await socket.timeout(5000).emitWithAck("question", n);
-    socket.emit("item", answer);
+  socket.on("ask", (n) => {
+    socket.emit("question", n, (answer) => socket.emit("item", answer));
   });
 
   // Ends the Engine.IO session, which the client sees as a dropped connection.

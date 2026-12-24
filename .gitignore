@@ -5,6 +5,9 @@
 # Rust Artifacts
 target/
 
+# Pixi
+.pixi/
+
 # Python
 .venv/
 __pycache__/

@@ -6,10 +6,13 @@ use bytestring::ByteString;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use thiserror::Error;
-use tokio::sync::oneshot;
+#[cfg(verus_only)]
+use vstd::prelude::*;
+
+use crate::ack::AckSender;
 
 /// The server's payload that confirms a namespace connection.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Connect {
     /// The socket id, new for each connection.
     pub sid: ByteString,
@@ -19,25 +22,49 @@ pub struct Connect {
 }
 
 /// The server's payload that refuses a namespace connection.
-#[derive(Debug, Clone, Error, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Error, Deserialize)]
 #[error("{message}")]
+#[serde(from = "Refusal")]
 pub struct ConnectError {
-    /// The reason.
+    /// The reason, empty if the server sent none.
     pub message: ByteString,
     /// Other fields of the payload, like the `data` of a middleware error.
-    #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
 
+/// Like socket.io-parser, accepts a bare string, which python-socketio sends
+/// for an unknown namespace. Failing here would end every namespace.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Refusal {
+    Text(ByteString),
+    Object {
+        #[serde(default)]
+        message: ByteString,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
+    },
+}
+
+impl From<Refusal> for ConnectError {
+    fn from(refusal: Refusal) -> Self {
+        let (message, extra) = match refusal {
+            Refusal::Text(message) => (message, Map::new()),
+            Refusal::Object { message, extra } => (message, extra),
+        };
+        Self { message, extra }
+    }
+}
+
 /// A received event before its conversion into a typed event.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DynEvent {
     /// The JSON array of the event name and arguments.
     pub payload: ByteString,
     /// The ack id, if the server expects a reply.
     pub id: Option<DynAckId>,
-    /// The binary attachments, if any.
-    pub attachments: Option<Vec<Bytes>>,
+    /// The binary attachments.
+    pub attachments: Vec<Bytes>,
 }
 
 impl DynEvent {
@@ -46,11 +73,8 @@ impl DynEvent {
     pub fn new(payload: impl Into<ByteString>, id: Option<u64>) -> Self {
         Self {
             payload: payload.into(),
-            id: id.map(|id| DynAckId {
-                id,
-                connection: None,
-            }),
-            attachments: None,
+            id: id.map(DynAckId::new),
+            attachments: Vec::new(),
         }
     }
 }
@@ -61,12 +85,13 @@ impl DynEvent {
 /// It remembers the namespace connection that delivered the event, because a
 /// server may count ack ids per connection, so a reply on a later connection
 /// could answer a different request.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(verus_only, verus_verify)]
 pub struct DynAckId {
-    pub(crate) id: u64,
-    /// The connection that delivered the event, `None` for an id from
+    id: u64,
+    /// The connection that delivered the event, 0 for an id from
     /// [`DynEvent::new`].
-    pub(crate) connection: Option<std::sync::Arc<tokio_util::sync::CancellationToken>>,
+    connection: u64,
 }
 
 impl std::fmt::Debug for DynAckId {
@@ -75,7 +100,27 @@ impl std::fmt::Debug for DynAckId {
     }
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl DynAckId {
+    /// An id that belongs to no connection yet.
+    #[cfg_attr(verus_only, verus_spec(out => ensures out.wire() == id && out.asker() == 0))]
+    pub(crate) fn new(id: u64) -> Self {
+        Self { id, connection: 0 }
+    }
+
+    /// Ties the id to the connection that delivered the event.
+    #[cfg_attr(verus_only, verus_spec(ensures final(self).wire() == old(self).wire(), final(self).asker() == connection))]
+    pub(crate) fn received_on(&mut self, connection: u64) {
+        self.connection = connection;
+    }
+
+    /// Returns the id on the wire and the connection, which only a reply
+    /// needs.
+    #[cfg_attr(verus_only, verus_spec(out => ensures out == (self.wire(), self.asker())))]
+    pub(crate) fn into_parts(self) -> (u64, u64) {
+        (self.id, self.connection)
+    }
+
     /// Returns the id on the wire.
     #[must_use]
     pub fn get(&self) -> u64 {
@@ -83,35 +128,46 @@ impl DynAckId {
     }
 }
 
+#[cfg(verus_only)]
+verus! {
+
+impl DynAckId {
+    pub(crate) closed spec fn wire(self) -> u64 {
+        self.id
+    }
+
+    /// The connection that asked, and that alone may get the reply (C2).
+    pub(crate) closed spec fn asker(self) -> u64 {
+        self.connection
+    }
+}
+
+} // verus!
+
 /// A received acknowledgement before its conversion into a typed one.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DynAck {
     /// The JSON array of the ack arguments.
     pub payload: ByteString,
-    /// The binary attachments, if any.
-    pub attachments: Option<Vec<Bytes>>,
+    /// The binary attachments.
+    pub attachments: Vec<Bytes>,
 }
 
 /// A packet from the server to one namespace.
 ///
 /// A reconnection shows up as another [`Connect`](Self::Connect) with a new
-/// `sid`. The receiver ends after [`Disconnect`](Self::Disconnect) or
-/// [`ConnectError`](Self::ConnectError).
-#[derive(Debug, Clone)]
+/// `sid`. The end of the namespace is not a packet but a
+/// [`CloseReason`](crate::error::CloseReason).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerPacket {
     /// The server confirmed the namespace.
     Connect(Connect),
-    /// The server disconnected the namespace.
-    Disconnect,
-    /// The server refused the namespace.
-    ConnectError(ConnectError),
     /// An event.
     Event(DynEvent),
 }
 
-/// A packet from this client to one namespace, which
-/// [`Emit`](crate::event::Emit) and [`Acknowledge`](crate::ack::Acknowledge)
-/// build.
+/// A packet for [`SocketSender::send`](crate::client::SocketSender::send),
+/// when the typed methods do not fit.
 #[derive(Debug)]
 pub enum ClientPacket {
     /// An event.
@@ -119,9 +175,9 @@ pub enum ClientPacket {
         /// The JSON array of the event name and arguments.
         payload: ByteString,
         /// Receives the server's ack, if the event asks for one.
-        ack_tx: Option<oneshot::Sender<DynAck>>,
-        /// The binary attachments, if any.
-        attachments: Option<Vec<Bytes>>,
+        ack_tx: Option<AckSender>,
+        /// The binary attachments.
+        attachments: Vec<Bytes>,
     },
     /// A reply to a received event.
     Ack {
@@ -129,7 +185,7 @@ pub enum ClientPacket {
         payload: ByteString,
         /// The ack id of the event.
         id: DynAckId,
-        /// The binary attachments, if any.
-        attachments: Option<Vec<Bytes>>,
+        /// The binary attachments.
+        attachments: Vec<Bytes>,
     },
 }

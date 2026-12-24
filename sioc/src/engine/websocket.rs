@@ -1,57 +1,45 @@
 //! The WebSocket transport, like engine.io-client's `WS`.
 
+use std::collections::VecDeque;
+
 use bytestring::ByteString;
-use futures_util::{FutureExt, SinkExt, Stream, StreamExt};
+use futures_util::future::BoxFuture;
 use tokio::net::TcpStream;
 use tokio_tungstenite::MaybeTlsStream;
-use tokio_tungstenite::tungstenite::error::ProtocolError;
-use tokio_tungstenite::tungstenite::{self, Message as Frame};
+use tokio_tungstenite::tungstenite::{self, Message as Frame, Utf8Bytes};
 use url::Url;
+#[cfg(verus_only)]
+use {crate::spec::engine::*, vstd::prelude::*};
 
-use super::packet::{Handshake, Packet};
-use super::{Config, Reader, Transport, Writer};
-use crate::error::SessionError;
+use super::io::{self, Ports, Socket, Streamed};
+use super::packet::{Handshake, MAX_BATCH, Packet};
+use super::session::{Out, Session};
+use super::{Config, Transport};
+use crate::error::{SessionError, TerminalError};
+
+/// A batch goes out at the latest once it has as many bytes, or [`MAX_BATCH`]
+/// frames.
+#[cfg_attr(verus_only, verus_verify)]
+const FULL: usize = 64 * 1024;
 
 /// An open WebSocket connection.
 pub type WebSocketStream = tokio_tungstenite::WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// Opens WebSocket connections, for TLS or header settings that the default
-/// `()` connector lacks. Any
-/// `Fn(Url) -> impl Future<Output = tungstenite::Result<WebSocketStream>>`
-/// is a connector.
-pub trait WebSocketConnector: Send + Sync + 'static {
-    /// Opens a connection to `url`.
-    fn connect(
-        &self,
-        url: Url,
-    ) -> impl Future<Output = tungstenite::Result<WebSocketStream>> + Send;
-}
-
-impl<F, Fut> WebSocketConnector for F
-where
-    F: Fn(Url) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = tungstenite::Result<WebSocketStream>> + Send,
-{
-    fn connect(
-        &self,
-        url: Url,
-    ) -> impl Future<Output = tungstenite::Result<WebSocketStream>> + Send {
-        self(url)
-    }
-}
+/// Opens the WebSocket connections of a client.
+pub(crate) struct Connector(
+    pub Box<dyn Fn(Url) -> BoxFuture<'static, tungstenite::Result<WebSocketStream>> + Send + Sync>,
+);
 
 /// Connects with the TLS settings of the default `reqwest::Client`, so both
 /// transports trust the same servers, and disables Nagle's algorithm like
 /// `ws`.
-impl WebSocketConnector for () {
-    async fn connect(&self, url: Url) -> tungstenite::Result<WebSocketStream> {
-        #[cfg(feature = "rustls-tls")]
-        let connecting =
-            tokio_tungstenite::connect_async_tls_with_config(url, None, true, Some(rustls()?));
-        #[cfg(not(feature = "rustls-tls"))]
-        let connecting = tokio_tungstenite::connect_async_with_config(url, None, true);
-        Ok(connecting.await?.0)
-    }
+pub(crate) async fn connect(url: Url) -> tungstenite::Result<WebSocketStream> {
+    #[cfg(feature = "rustls-tls")]
+    let connecting =
+        tokio_tungstenite::connect_async_tls_with_config(url, None, true, Some(rustls()?));
+    #[cfg(not(feature = "rustls-tls"))]
+    let connecting = tokio_tungstenite::connect_async_with_config(url, None, true);
+    Ok(connecting.await?.0)
 }
 
 /// Share the platform verifier and TLS configuration across connections.
@@ -62,176 +50,255 @@ fn rustls() -> tungstenite::Result<tokio_tungstenite::Connector> {
     use rustls::ClientConfig;
     use rustls::crypto::{CryptoProvider, aws_lc_rs};
     use rustls_platform_verifier::BuilderVerifierExt;
+    use tungstenite::error::TlsError;
 
     static CONFIG: LazyLock<Result<Arc<ClientConfig>, rustls::Error>> = LazyLock::new(|| {
-        let provider = CryptoProvider::get_default()
-            .cloned()
-            .unwrap_or_else(|| Arc::new(aws_lc_rs::default_provider()));
+        let provider = CryptoProvider::get_default().cloned();
+        let provider = provider.unwrap_or_else(|| Arc::new(aws_lc_rs::default_provider()));
         let config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()?
             .with_platform_verifier()?
             .with_no_client_auth();
         Ok(Arc::new(config))
     });
-    match &*CONFIG {
-        Ok(config) => Ok(tokio_tungstenite::Connector::Rustls(config.clone())),
-        Err(error) => Err(tungstenite::Error::Tls(error.clone().into())),
-    }
+    let config = CONFIG.clone().map_err(TlsError::from)?;
+    Ok(tokio_tungstenite::Connector::Rustls(config))
 }
 
 /// Opens a session over WebSocket from the start.
-pub(super) async fn handshake<C: WebSocketConnector>(
-    config: &Config<C>,
-) -> Result<(WebSocketStream, Handshake), SessionError> {
-    let mut stream = open(config, None).await?;
-    match recv(&mut stream).await? {
-        Some(Packet::Open(handshake)) => Ok((stream, handshake)),
+#[cfg_attr(verus_only, verus_spec(out => ensures out is Ok ==> flushed(out->Ok_0.0)))]
+pub(super) async fn handshake(config: &Config) -> Result<(Socket, Handshake), SessionError> {
+    let url = config.url(Transport::WebSocket, None)?;
+    let mut socket = io::open(&config.connector, url).await?;
+    match first(&mut socket).await? {
+        Packet::Open(handshake) => Ok((socket, handshake)),
         _ => Err(SessionError::Protocol("expected an Open packet")),
     }
 }
 
 /// Opens a WebSocket for the polling session `sid` and checks that the server
 /// answers a ping probe on it.
-pub(super) async fn probe<C: WebSocketConnector>(
-    config: &Config<C>,
-    sid: &str,
-) -> Result<WebSocketStream, SessionError> {
-    let mut stream = open(config, Some(sid)).await?;
-    stream.send(frame(Packet::Ping("probe".into()))).await?;
-    match recv(&mut stream).await? {
-        Some(Packet::Pong(data)) if data == "probe" => Ok(stream),
+#[cfg_attr(verus_only, verus_spec(out => ensures out is Ok ==> flushed(out->Ok_0)))]
+pub(super) async fn probe(config: &Config, sid: &str) -> Result<Socket, SessionError> {
+    let url = config.url(Transport::WebSocket, Some(sid))?;
+    let mut socket = io::open(&config.connector, url).await?;
+    let ping = Packet::Ping(ByteString::from_static("probe"));
+    feed(&mut socket, Out::Packet(ping))?;
+    match first(&mut socket).await? {
+        Packet::Pong(data) if data.as_str() == "probe" => Ok(socket),
         _ => Err(SessionError::Protocol("expected a probe Pong")),
     }
 }
 
-/// Runs the session until either direction ends. After a polling upgrade,
-/// sends Upgrade first. When the manager hangs up, sends Close and a close
-/// frame, then reads until the server answers, like `ws`, because dropping a
-/// socket with unread frames resets it and loses what was just sent.
-/// [`Engine::close`] bounds that wait. Any other end sends or answers a close
-/// frame only if the socket takes it at once.
+/// The first packet of the server.
+#[cfg_attr(verus_only, verifier::exec_allows_no_decreases_clause, verus_spec(out => ensures
+    out is Ok ==> flushed(*final(socket)),
+))]
+async fn first(socket: &mut Socket) -> Result<Packet, SessionError> {
+    loop {
+        if let Read::Packet(packet) = read(socket.ask().await)? {
+            return Ok(packet);
+        }
+    }
+}
+
+/// Runs the session until the server ends it. When the manager hangs up, sends
+/// Close and a close frame, then reads until the server answers, like `ws`,
+/// because dropping a socket with unread frames resets it and loses what was
+/// just sent. [`Engine::close`] bounds that wait. Any other end sends or
+/// answers a close frame only if the socket takes it at once.
 ///
 /// [`Engine::close`]: super::Engine::close
+#[cfg_attr(verus_only, verus_spec(requires
+    session.wf(), !session.closed(), linked(session, ports), flushed(socket),
+))]
 pub(super) async fn run(
-    mut stream: WebSocketStream,
-    upgraded: bool,
-    mut reader: Reader,
-    mut writer: Writer,
+    socket: Socket,
+    mut session: Session,
+    mut ports: Ports,
 ) -> Result<(), SessionError> {
-    if upgraded {
-        reader
-            .heartbeat
-            .limit(stream.send(frame(Packet::Upgrade)))
-            .await??;
+    let out = exchange(socket, &mut session, &mut ports).await;
+    proof_decl! {
+        let ghost open = session.is_open();
+        let ghost read = session.log().read;
     }
-    let (mut sink, mut stream) = stream.split();
-    let read = async {
-        while let Some(packet) = reader.heartbeat.limit(recv(&mut stream)).await?? {
-            if !reader.on_packet(packet).await? {
-                break;
-            }
-        }
-        Ok(())
-    };
-    // Returns whether the server still owes an answer to the close frame.
-    let write = async {
-        while let Some(first) = writer.next().await {
-            // Never wait to fill a batch. Flush after a pong or a large
-            // message, keeping each header and its attachments together.
-            let ready = std::iter::once(first).chain(std::iter::from_fn(|| writer.try_next()));
-            let mut bytes = 0;
-            for (packet, attachments) in ready.take(16) {
-                let pong = matches!(packet, Packet::Pong(_));
-                let frames =
-                    std::iter::once(packet).chain(attachments.into_iter().map(Packet::Binary));
-                for packet in frames {
-                    let frame = frame(packet);
-                    bytes += frame.len();
-                    if closed(sink.feed(frame).await)? {
-                        return Ok(false);
-                    }
-                }
-                if pong || bytes >= 64 * 1024 {
-                    break;
-                }
-            }
-            if closed(sink.flush().await)? {
-                return Ok(false);
-            }
-        }
-        if closed(sink.send(frame(Packet::Close)).await)? {
-            return Ok(false);
-        }
-        Ok::<_, SessionError>(!closed(sink.close().await)?)
-    };
-    let awaiting_answer = tokio::select! {
-        result = read => result.map(|()| false),
-        result = write => result,
-    };
-    if let Ok(true) = awaiting_answer {
-        while let Some(Ok(frame)) = stream.next().await
-            && !frame.is_close()
-        {}
-    } else {
-        let _ = sink.close().now_or_never();
+    session.finish(VecDeque::new(), &mut ports).await;
+    proof! {
+        assert(read + Seq::<Packet>::empty() =~= read);
+        assert(open ==> gone(ports.server_tx) || sent(ports.server_tx) == given(read));
     }
-    awaiting_answer.map(drop)
+    out
 }
 
-async fn open<C: WebSocketConnector>(
-    config: &Config<C>,
-    sid: Option<&str>,
-) -> Result<WebSocketStream, SessionError> {
-    let url = Transport::WebSocket.url(&config.url, sid)?;
-    Ok(config.connector.connect(url).await?)
-}
-
-/// Reads the next packet, skipping WebSocket control frames, or `None` at the
-/// close frame or the end of the stream.
-async fn recv<S>(stream: &mut S) -> Result<Option<Packet>, SessionError>
-where
-    S: Stream<Item = tungstenite::Result<Frame>> + Unpin,
-{
+/// Sends and reads until the connection ends.
+#[cfg_attr(verus_only, verifier::exec_allows_no_decreases_clause, verus_spec(
+    requires
+        old(session).wf(), !old(session).closed(), linked(*old(session), *old(ports)), flushed(socket),
+    ensures
+        final(session).wf(), linked(*final(session), *final(ports)),
+))]
+async fn exchange(
+    mut socket: Socket,
+    session: &mut Session,
+    ports: &mut Ports,
+) -> Result<(), SessionError> {
+    // The frames since the last flush. Never waits to fill a batch.
+    let mut batch = 0_usize;
+    proof_decl! {
+        let ghost start = (fed(socket), session.log().out, frames(socket), session.log().read, reported(ports.receipts_tx));
+        let ghost mut said = Seq::<Out>::empty();
+        let ghost mut heard = Seq::<Frame>::empty();
+        let ghost mut packets = Seq::<Packet>::empty();
+        let ghost mut receipts = Seq::<u64>::empty();
+    }
+    #[cfg_attr(verus_only, verus_spec(invariant
+        session.wf(),
+        linked(*session, *ports),
+        // The server gets what the session says.
+        session.log().out =~= start.1 + said,
+        fed(socket) =~= start.0 + framed(said),
+        batch == 0 ==> flushed(socket),
+        // The session and the manager get what the server says.
+        frames(socket) =~= start.2 + heard,
+        session.log().read =~= start.3 + packets,
+        reported(ports.receipts_tx) =~= start.4 + receipts,
+        tell(heard, packets, receipts),
+    ))]
     loop {
-        let Some(frame) = stream.next().await else {
-            return Ok(None);
-        };
-        return match frame? {
-            Frame::Text(text) => {
-                // SAFETY: `Utf8Bytes` holds valid UTF-8.
-                let text = unsafe { ByteString::from_bytes_unchecked(text.into()) };
-                Packet::decode(&text).map(Some)
+        session.deliver(ports);
+        #[cfg_attr(verus_only, verus_spec(
+            invariant session.wf(),
+            linked(*session, *ports),
+            session.log().out =~= start.1 + said,
+            fed(socket) =~= start.0 + framed(said),
+            batch == 0 ==> flushed(socket),
+            frames(socket) =~= start.2 + heard,
+            session.log().read =~= start.3 + packets,
+            decreases session.left(),
+        ))]
+        while session.has_out() && socket.is_ready()? {
+            if let Some(out) = session.next() {
+                proof! {
+                    assert(said.push(out).drop_last() =~= said);
+                    said = said.push(out);
+                }
+                batch = batch.saturating_add(cost(&out));
+                feed(&mut socket, out)?;
             }
-            Frame::Binary(bytes) => Ok(Some(Packet::Binary(bytes))),
-            Frame::Close(_) => Ok(None),
-            Frame::Ping(_) | Frame::Pong(_) | Frame::Frame(_) => continue,
-        };
+        }
+        let send = session.has_out();
+        let wants = session.wants(!send && batch < FULL && session.has_room(1), send);
+        proof! {
+            // Whatever there is to say wakes the loop, and so does the manager.
+            assert(session.says() ==> wants.send);
+            assert(session.is_open() ==> wants.send || wants.take || batch > 0);
+            assert(wants.until is Some || session.closed());
+            // The rest waits in the bounded queue (A9).
+            assert(wants.take ==> batch < FULL);
+        }
+        match socket.next(ports, &wants, batch > 0).await {
+            Streamed::Signal(signal) => session.on_signal(signal)?,
+            Streamed::Ready(ready) => {
+                ready?;
+                if !send {
+                    batch = 0;
+                }
+            }
+            Streamed::Frame(frame) => match read(frame)? {
+                Read::Packet(packet) => session.on_packet(packet)?,
+                Read::Receipt(Some(receipt)) => ports.report(receipt),
+                Read::Receipt(None) => {}
+            },
+        }
+        proof! {
+            // At most one frame came, with at most one packet or receipt.
+            let all = (
+                frames(socket).skip(start.2.len() as int),
+                session.log().read.skip(start.3.len() as int),
+                reported(ports.receipts_tx).skip(start.4.len() as int),
+            );
+            assert(all.0.len() > heard.len() ==> all.0.drop_last() =~= heard);
+            assert(all.1.len() > packets.len() ==> all.1.drop_last() =~= packets);
+            assert(all.2.len() > receipts.len() ==> all.2.drop_last() =~= receipts);
+            assert(all.0.len() == heard.len() ==> all.0 =~= heard);
+            assert(all.1.len() == packets.len() ==> all.1 =~= packets);
+            assert(all.2.len() == receipts.len() ==> all.2 =~= receipts);
+            heard = all.0;
+            packets = all.1;
+            receipts = all.2;
+        }
     }
 }
 
-fn frame(packet: Packet) -> Frame {
-    let (kind, len) = packet.describe();
-    tracing::trace!(kind, len, "sent packet");
-    match packet {
-        Packet::Binary(bytes) => Frame::Binary(bytes),
-        packet => {
+/// How much of a batch it fills. A pong ends one, because the heartbeat never
+/// waits.
+#[cfg_attr(verus_only, verus_spec(cost => ensures cost > 0))]
+fn cost(out: &Out) -> usize {
+    let bytes = match out {
+        Out::Packet(Packet::Pong(_)) => FULL,
+        Out::Packet(packet) => packet.describe().1,
+        Out::Receipt(_) => 0,
+    };
+    bytes.saturating_add(FULL / MAX_BATCH)
+}
+
+/// What a frame from the server says.
+#[cfg_attr(verus_only, verus_verify)]
+enum Read {
+    Packet(Packet),
+    /// The server has processed every message up to the one with this receipt.
+    /// Without one, the frame only concerns WebSocket itself.
+    Receipt(Option<u64>),
+}
+
+#[cfg_attr(verus_only, verus_spec(out => ensures match out {
+    Err(_) => true,
+    Ok(read) => frame is Some && frame->0 is Ok && match (frame->0->Ok_0, read) {
+        (Frame::Text(text), Read::Packet(packet)) => packet.is_read(utf8(text)),
+        (Frame::Binary(bytes), Read::Packet(packet)) => packet == Packet::Binary(bytes),
+        (Frame::Pong(data), Read::Receipt(receipt)) => receipt == receipt_of(data),
+        (Frame::Ping(_) | Frame::Frame(_), Read::Receipt(None)) => true,
+        _ => false,
+    },
+}))]
+fn read(frame: Option<tungstenite::Result<Frame>>) -> Result<Read, SessionError> {
+    let Some(frame) = frame else {
+        return Err(TerminalError::PeerClosed.into());
+    };
+    let packet = match frame? {
+        Frame::Text(text) => Packet::decode(&io::text(text))?,
+        Frame::Binary(bytes) => Packet::Binary(bytes),
+        Frame::Close(_) => return Err(TerminalError::PeerClosed.into()),
+        Frame::Pong(data) => return Ok(Read::Receipt(io::pong(data))),
+        Frame::Ping(_) | Frame::Frame(_) => return Ok(Read::Receipt(None)),
+    };
+    io::trace("received packet", &packet);
+    Ok(Read::Packet(packet))
+}
+
+/// Sends a packet or asks for a receipt. A close frame follows Close.
+#[cfg_attr(verus_only, verus_spec(out =>
+    requires is_said(what),
+    ensures out is Ok ==> fed(*final(socket)) == fed(*old(socket)) + frame(what),
+        frames(*final(socket)) == frames(*old(socket)),
+))]
+fn feed(socket: &mut Socket, what: Out) -> Result<(), SessionError> {
+    if let Out::Packet(packet) = &what {
+        io::trace("sent packet", packet);
+    }
+    let last = matches!(what, Out::Packet(Packet::Close));
+    let frame = match what {
+        Out::Receipt(receipt) => io::ping(receipt),
+        Out::Packet(Packet::Binary(bytes)) => Frame::Binary(bytes),
+        Out::Packet(packet) => {
             let mut text = String::new();
             packet.write(&mut text);
-            Frame::text(text)
+            Frame::Text(Utf8Bytes::from(text))
         }
+    };
+    socket.feed(frame)?;
+    if last {
+        socket.feed(Frame::Close(None))?;
     }
-}
-
-/// Whether a write found the connection closed, which ends the session like
-/// the end of the stream does.
-fn closed(result: tungstenite::Result<()>) -> Result<bool, SessionError> {
-    match result {
-        Ok(()) => Ok(false),
-        Err(
-            tungstenite::Error::ConnectionClosed
-            | tungstenite::Error::AlreadyClosed
-            | tungstenite::Error::Protocol(ProtocolError::SendAfterClosing),
-        ) => Ok(true),
-        Err(error) => Err(error.into()),
-    }
+    Ok(())
 }
