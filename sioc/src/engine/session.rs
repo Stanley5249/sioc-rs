@@ -11,6 +11,7 @@ use tokio::time::Instant;
 use {
     super::packet::{all_sent, batch},
     crate::spec::engine::*,
+    crate::spec::outside::nanos,
     vstd::prelude::*,
 };
 
@@ -22,7 +23,7 @@ use crate::error::{SessionError, TerminalError};
 /// The longest heartbeat window in milliseconds, 30 years. A server may
 /// announce more than an `Instant` can hold.
 #[cfg_attr(verus_only, verus_verify)]
-const MAX_WINDOW: u64 = 30 * 365 * 86_400_000;
+pub(crate) const MAX_WINDOW: u64 = 30 * 365 * 86_400_000;
 
 /// What both transports carry between the manager and the server.
 #[cfg_attr(verus_only, verus_verify)]
@@ -180,7 +181,11 @@ impl Session {
     #[cfg_attr(verus_only, verus_spec(out => ensures
         out.wf(), out.is_open(), !out.closed(), out.packs(), out.waits() is None, out.owes() is None, out.unsent() =~= seq![],
         out.log() == (Log { read: seq![], work: seq![], out: seq![] }),
+        // P5
         renewed(out.ends().0, out.ends().1),
+        nanos(out.ends().1) == 1_000_000 * vstd::math::min(
+            handshake.ping_interval + handshake.ping_timeout, MAX_WINDOW as int,
+        ),
     ))]
     pub(crate) fn new(handshake: &Handshake) -> Self {
         let millis = handshake
@@ -237,6 +242,7 @@ impl Session {
             // P5: each ping gets a pong, and nothing else moves the deadline.
             packet is Ping ==> renewed(final(self).ends().0, final(self).ends().1)
                 && (final(self).owes() is Some || final(self).closed()),
+            final(self).ends().1 == old(self).ends().1,
             !(packet is Ping) ==> final(self).ends() == old(self).ends(),
             old(self).owes() is Some ==> final(self).owes() == old(self).owes(),
     ))]
@@ -422,7 +428,8 @@ impl Session {
 
     /// Whether another message may join `max` packets in the outbox.
     #[cfg_attr(verus_only, verus_spec(out => ensures
-        out ==> self.is_open() && self.unreceipted(),
+        // Few packets wait here, and the rest in the bounded queue (A9).
+        out ==> self.is_open() && self.unreceipted() && self.unsent().len() < max,
         self.is_open() && self.unsent().len() == 0 && max > 0 ==> out,
     ))]
     pub(crate) fn has_room(&self, max: usize) -> bool {

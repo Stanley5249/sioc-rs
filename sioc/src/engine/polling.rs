@@ -234,7 +234,8 @@ impl Polling {
             out.until is Some || self.posting,
             out.room == self.session.waits() is Some,
             out.take || out.send ==> !self.posting,
-            out.take ==> self.session.is_open() && self.session.unreceipted(),
+            out.take ==> self.session.is_open() && self.session.unreceipted()
+                && self.session.unsent().len() < MAX_BATCH,
             out.send ==> self.session.says(),
             // Sending never waits for the manager to read, also not during an
             // upgrade.

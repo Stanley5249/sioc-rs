@@ -44,9 +44,9 @@ pub struct ExReceiver<T>(mpsc::Receiver<T>);
 #[verifier::reject_recursive_types(T)]
 pub struct ExWatchReceiver<T>(watch::Receiver<T>);
 
-/// Tokio allows an eighth of `usize::MAX`, here on 32 bits.
+/// `Semaphore::MAX_PERMITS`.
 pub open spec fn max_capacity() -> usize {
-    0x1fff_ffff
+    usize::MAX / 8
 }
 
 pub assume_specification<T>[ mpsc::channel::<T> ](capacity: usize) -> (out: (mpsc::Sender<T>, mpsc::Receiver<T>))
