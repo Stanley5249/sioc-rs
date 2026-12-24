@@ -1,5 +1,7 @@
 //! The WebSocket transport, like engine.io-client's `WS`.
 
+use std::collections::VecDeque;
+
 use bytestring::ByteString;
 use futures_util::future::BoxFuture;
 use tokio::net::TcpStream;
@@ -107,13 +109,38 @@ async fn first(socket: &mut Socket) -> Result<Packet, SessionError> {
 /// answers a close frame only if the socket takes it at once.
 ///
 /// [`Engine::close`]: super::Engine::close
-#[cfg_attr(verus_only, verifier::exec_allows_no_decreases_clause, verus_spec(requires
+#[cfg_attr(verus_only, verus_spec(requires
     session.wf(), !session.closed(), linked(session, ports), flushed(socket),
 ))]
 pub(super) async fn run(
-    mut socket: Socket,
+    socket: Socket,
     mut session: Session,
     mut ports: Ports,
+) -> Result<(), SessionError> {
+    let out = exchange(socket, &mut session, &mut ports).await;
+    proof_decl! {
+        let ghost open = session.is_open();
+        let ghost read = session.log().read;
+    }
+    session.finish(VecDeque::new(), &mut ports).await;
+    proof! {
+        assert(read + Seq::<Packet>::empty() =~= read);
+        assert(open ==> gone(ports.server_tx) || sent(ports.server_tx) == given(read));
+    }
+    out
+}
+
+/// Sends and reads until the connection ends.
+#[cfg_attr(verus_only, verifier::exec_allows_no_decreases_clause, verus_spec(
+    requires
+        old(session).wf(), !old(session).closed(), linked(*old(session), *old(ports)), flushed(socket),
+    ensures
+        final(session).wf(), linked(*final(session), *final(ports)),
+))]
+async fn exchange(
+    mut socket: Socket,
+    session: &mut Session,
+    ports: &mut Ports,
 ) -> Result<(), SessionError> {
     // The frames since the last flush. Never waits to fill a batch.
     let mut batch = 0_usize;
@@ -126,7 +153,7 @@ pub(super) async fn run(
     }
     #[cfg_attr(verus_only, verus_spec(invariant
         session.wf(),
-        linked(session, ports),
+        linked(*session, *ports),
         // The server gets what the session says.
         session.log().out =~= start.1 + said,
         fed(socket) =~= start.0 + framed(said),
@@ -138,10 +165,10 @@ pub(super) async fn run(
         tell(heard, packets, receipts),
     ))]
     loop {
-        session.deliver(&mut ports);
+        session.deliver(ports);
         #[cfg_attr(verus_only, verus_spec(
             invariant session.wf(),
-            linked(session, ports),
+            linked(*session, *ports),
             session.log().out =~= start.1 + said,
             fed(socket) =~= start.0 + framed(said),
             batch == 0 ==> flushed(socket),
@@ -167,7 +194,7 @@ pub(super) async fn run(
             assert(session.is_open() ==> wants.send || wants.take || batch > 0);
             assert(wants.until is Some || session.closed());
         }
-        match socket.next(&mut ports, &wants, batch > 0).await {
+        match socket.next(ports, &wants, batch > 0).await {
             Streamed::Signal(signal) => session.on_signal(signal)?,
             Streamed::Ready(ready) => {
                 ready?;

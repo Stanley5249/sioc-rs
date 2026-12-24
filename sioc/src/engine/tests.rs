@@ -155,6 +155,26 @@ async fn an_upgrade_needs_the_answer_to_its_probe() {
     }
 }
 
+/// The second message waits for room when the heartbeat ends the session.
+#[tokio::test]
+async fn a_failed_websocket_hands_over_all_it_read() {
+    let (engine, mut server) = serve_with(handshake_packet(300, 0), 1).await;
+    let mut engine = engine.unwrap();
+    server.send(Frame::text("4first")).await.unwrap();
+    server.send(Frame::text("4second")).await.unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(5), engine.client_tx.closed());
+    ended.await.expect("the session goes on");
+    for text in ["first", "second"] {
+        let message = engine.server_rx.recv().await;
+        assert_eq!(message, Some(ServerMessage::Text(text.into())));
+    }
+    assert_eq!(engine.server_rx.recv().await, None);
+    assert!(matches!(
+        engine.task.await,
+        Ok(Err(SessionError::Failure(TerminalError::HeartbeatTimeout)))
+    ));
+}
+
 /// The server may close the connection while the client still sends.
 #[test]
 fn sending_to_a_server_that_closed_is_no_protocol_error() {

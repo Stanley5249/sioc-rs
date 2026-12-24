@@ -32,7 +32,7 @@ pub(super) async fn handshake(
 /// Polls until the session ends. When the server offers WebSocket, probes it
 /// meanwhile, like `Socket._probe`, and moves the session over once the probe
 /// answers and no request is left. A failed probe keeps polling.
-#[cfg_attr(verus_only, verifier::exec_allows_no_decreases_clause, verus_spec(requires
+#[cfg_attr(verus_only, verus_spec(requires
     !getting(http), !posting(http), got(http) =~= seq![], posted(http) =~= seq![],
     sent(ports.server_tx) =~= seq![], taken(ports.client_rx) =~= seq![],
 ))]
@@ -43,7 +43,6 @@ pub(super) async fn run(
     unread: VecDeque<Packet>,
     mut ports: Ports,
 ) -> Result<(), SessionError> {
-    proof_decl! { let ghost first = unread@; }
     let mut polling = Polling {
         session: Session::new(&handshake),
         unread,
@@ -55,9 +54,40 @@ pub(super) async fn run(
     if handshake.offers_websocket() {
         http.probe(config, handshake.sid);
     }
+    let error = match poll(&mut polling, http, &mut ports).await {
+        Ok(Some(socket)) => return websocket::run(socket, polling.session, ports).await,
+        Ok(None) => return Ok(()),
+        Err(error) => error,
+    };
+    proof_decl! {
+        let ghost open = polling.session.is_open();
+        let ghost read = polling.session.log().read + polling.unread@;
+    }
+    polling.session.finish(polling.unread, &mut ports).await;
+    proof! { assert(open ==> gone(ports.server_tx) || sent(ports.server_tx) == given(read)); }
+    Err(error)
+}
+
+/// Polls until the server took Close, or returns the WebSocket that takes over.
+#[cfg_attr(verus_only, verifier::exec_allows_no_decreases_clause, verus_spec(out =>
+    requires
+        old(polling).wf(), linked(old(polling).session, *old(ports)), old(polling).socket is None,
+        old(polling).session.log().read =~= seq![], old(polling).session.log().out =~= seq![],
+        old(polling).getting == getting(http), old(polling).posting == posting(http),
+        got(http) =~= seq![], posted(http) =~= seq![],
+    ensures
+        final(polling).session.wf(), linked(final(polling).session, *final(ports)),
+        out matches Ok(Some(socket)) ==> flushed(socket) && !final(polling).session.closed(),
+))]
+async fn poll(
+    polling: &mut Polling,
+    mut http: Http,
+    ports: &mut Ports,
+) -> Result<Option<Socket>, SessionError> {
+    proof_decl! { let ghost first = polling.unread@; }
     #[cfg_attr(verus_only, verus_spec(invariant
         polling.wf(),
-        linked(polling.session, ports),
+        linked(polling.session, *ports),
         polling.socket is Some ==> flushed(polling.socket->0),
         polling.getting == getting(http),
         polling.posting == posting(http),
@@ -67,7 +97,7 @@ pub(super) async fn run(
         carry(posted(http), polling.session.log().out),
     ))]
     loop {
-        polling.session.deliver(&mut ports);
+        polling.session.deliver(ports);
         if polling.session.is_read() {
             proof_decl! { let ghost all = polling.session.log().read + polling.unread@; }
             if let Some(packet) = polling.unread.pop_front() {
@@ -85,7 +115,7 @@ pub(super) async fn run(
                 assert(gone(ports.server_tx) || sent(ports.server_tx) =~= given(polling.session.log().read));
             }
             polling.session.upgrade();
-            return websocket::run(socket, polling.session, ports).await;
+            return Ok(Some(socket));
         }
         if polling.is_read() && polling.socket.is_none() {
             polling.getting = true;
@@ -101,7 +131,7 @@ pub(super) async fn run(
             let ghost bodies = got(http);
             let ghost waiting = polling.unread@;
         }
-        match http.next(&mut ports, &polling.wants()).await {
+        match http.next(ports, &polling.wants()).await {
             Polled::Signal(signal) => polling.session.on_signal(signal)?,
             Polled::Got(body) => {
                 let body = body?;
@@ -145,7 +175,7 @@ pub(super) async fn run(
                     ports.report(receipt);
                 }
                 if polling.session.is_closed() {
-                    return Ok(());
+                    return Ok(None);
                 }
             }
             Polled::Probed(Ok(socket)) => polling.socket = Some(socket),
@@ -359,6 +389,36 @@ mod tests {
             result,
             Err(SessionError::Failure(TerminalError::HeartbeatTimeout))
         ));
+    }
+
+    /// Neither what was read (A7) nor what never left (A3) gets lost.
+    #[tokio::test]
+    async fn a_failed_session_hands_over_all_it_read_and_takes_no_more() {
+        for refuses in [false, true] {
+            let window = if refuses { 70_000 } else { 300 };
+            let read = ["first", "second", "third"];
+            let (mut rig, session) = rig(window, false, &read).await;
+            let server = async {
+                if refuses {
+                    rig.client_tx.send(message("x", vec![])).await.unwrap();
+                    let mut post = accept(&rig.listener, "POST").await;
+                    expect_post(&mut post, "4x").await;
+                    answer(&mut post, "no").await;
+                }
+                rig.client_tx.closed().await;
+                for text in read {
+                    let message = rig._server_rx.recv().await;
+                    assert_eq!(message, Some(ServerMessage::Text(text.into())));
+                }
+                assert_eq!(rig._server_rx.recv().await, None);
+            };
+            let both = async { tokio::join!(session, server) };
+            let (out, ()) = tokio::time::timeout(Duration::from_secs(5), both)
+                .await
+                .expect("the session goes on");
+            assert_eq!(matches!(out, Err(SessionError::Protocol(_))), refuses);
+            assert!(out.is_err());
+        }
     }
 
     #[tokio::test]
