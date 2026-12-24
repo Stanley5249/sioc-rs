@@ -128,7 +128,9 @@ class Reference(socketio.AsyncNamespace):
 async def main() -> None:
     """Serve until stdin closes, also when a Rust test unwinds."""
     sio.register_namespace(Reference())
-    listener = socket.socket()
+    # asyncio sets TCP_NODELAY only on a socket that names its protocol. Without
+    # it, each response takes 40 ms on Linux.
+    listener = socket.socket(proto=socket.IPPROTO_TCP)
     listener.bind(("127.0.0.1", 0))
     listener.listen()
     app = socketio.ASGIApp(sio)
