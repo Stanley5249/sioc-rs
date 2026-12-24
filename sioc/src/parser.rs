@@ -567,6 +567,17 @@ mod tests {
     }
 
     #[test]
+    fn a_packet_has_at_most_the_allowed_attachments() {
+        for (count, fits) in [(MAX_ATTACHMENTS, true), (MAX_ATTACHMENTS + 1, false)] {
+            let packet = format!(r#"5{count}-["e"]"#);
+            let received = Decoder::new().add(ServerMessage::Text(packet.into()));
+            assert_eq!(received.is_ok(), fits, "{count}");
+            let sent = Payload::new(r#"["e"]"#, vec![Bytes::new(); count], true);
+            assert_eq!(sent.is_ok(), fits, "{count}");
+        }
+    }
+
+    #[test]
     fn rejects_broken_packets() {
         for packet in [
             "🦀[]",
