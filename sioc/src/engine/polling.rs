@@ -118,6 +118,8 @@ async fn poll(
             return Ok(Some(socket));
         }
         if polling.is_read() && polling.socket.is_none() {
+            // A GET now would only put off the upgrade.
+            proof! { assert(polling.socket is None); }
             polling.getting = true;
             http.get();
         }
@@ -266,6 +268,8 @@ impl Polling {
             out.take || out.send ==> !self.posting,
             out.take ==> self.session.is_open() && self.session.unreceipted()
                 && self.session.unsent().len() < MAX_BATCH,
+            // A busy manager cannot put off an upgrade.
+            out.take ==> !self.paused(),
             out.send ==> self.session.says(),
             // Sending never waits for the manager to read, also not during an
             // upgrade.

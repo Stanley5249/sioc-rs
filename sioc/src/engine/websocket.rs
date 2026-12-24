@@ -193,6 +193,8 @@ async fn exchange(
             assert(session.says() ==> wants.send);
             assert(session.is_open() ==> wants.send || wants.take || batch > 0);
             assert(wants.until is Some || session.closed());
+            // The rest waits in the bounded queue (A9).
+            assert(wants.take ==> batch < FULL);
         }
         match socket.next(ports, &wants, batch > 0).await {
             Streamed::Signal(signal) => session.on_signal(signal)?,
