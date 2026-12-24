@@ -160,6 +160,7 @@ mod tests {
         assert_eq!(json, r#"{"_placeholder":true,"num":0}"#);
         let attachments = builder.finish();
         let decoded: Placeholder = serde_json::from_str(&json).unwrap();
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), json);
         assert_eq!(decoded.get(&attachments).unwrap(), "a");
         let outside: Placeholder =
             serde_json::from_str(r#"{"_placeholder":true,"num":1}"#).unwrap();

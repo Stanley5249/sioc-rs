@@ -103,7 +103,7 @@ mod tests {
         for _ in 0..len {
             let end = texts.len();
             for at in start..end {
-                for next in ['0', '7', '9', ',', '-', '/', ' ', '\x1e', '🦀'] {
+                for next in ['0', '9', 'a', ',', '-', '/', ' ', '\x1e', '🦀'] {
                     texts.push(format!("{}{next}", texts[at]));
                 }
             }

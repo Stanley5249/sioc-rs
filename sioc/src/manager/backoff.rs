@@ -145,4 +145,13 @@ mod tests {
         assert!(delays.iter().any(|delay| *delay < 750));
         assert!(delays.iter().any(|delay| *delay > 1250));
     }
+
+    #[test]
+    fn a_factor_outside_0_to_1_means_no_jitter() {
+        for (factor, is_factor) in [(1.0, true), (1.1, false), (-0.1, false), (f64::NAN, false)] {
+            let mut rng = fastrand::Rng::with_seed(7);
+            let mut shares = std::iter::repeat_with(|| share(factor, &mut rng)).take(9);
+            assert_eq!(shares.any(|share| share != 1000), is_factor, "{factor}");
+        }
+    }
 }
