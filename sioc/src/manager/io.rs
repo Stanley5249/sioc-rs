@@ -174,4 +174,36 @@ mod tests {
             assert_eq!(super::header(text), header);
         }
     }
+
+    /// A write waits behind a few server messages at most, however many queue
+    /// up. With a fixed order it would wait for the whole queue.
+    #[tokio::test]
+    async fn ready_lets_a_write_pass_queued_messages() {
+        use tokio::sync::{mpsc, watch};
+
+        use super::{Event, Ready, Sending, ready};
+        use crate::engine::ServerMessage;
+
+        const QUEUED: usize = 2000;
+        let (server_tx, mut server_rx) = mpsc::channel(QUEUED);
+        for _ in 0..QUEUED {
+            let message = ServerMessage::Text(r#"2["item"]"#.into());
+            server_tx.try_send(message).unwrap();
+        }
+        let (client_tx, _client_rx) = mpsc::channel(1);
+        let (_receipts_tx, mut receipts) = watch::channel(0);
+        let mut read = 0;
+        loop {
+            let sending = Sending {
+                client_tx: &client_tx,
+                receipts: &mut receipts,
+            };
+            match ready(&mut server_rx, sending, true).await {
+                Ready::Message(Some(_)) => read += 1,
+                Ready::Event(Event::Writable(_)) => break,
+                _ => panic!("only messages and room are ready"),
+            }
+        }
+        assert!(read < 32, "the write waited for {read} server messages");
+    }
 }
