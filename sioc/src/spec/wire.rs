@@ -91,7 +91,7 @@ impl Frame {
     pub open spec fn valid(self) -> bool {
         &&& '0' <= self.kind <= '4'
         &&& self.attachments > 0 ==> self.kind == '2' || self.kind == '3'
-        &&& self.ns.len() > 0 && self.ns[0] == '/' && !self.ns.contains(',')
+        &&& is_namespace(self.ns)
         &&& self.data.len() > 0 ==> !is_digit(self.data[0]) && self.data[0] != '/'
     }
 }
