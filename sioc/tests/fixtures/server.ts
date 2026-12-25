@@ -3,6 +3,7 @@
  * `SIOC_SERVER` names another version from `package.json`. Keep `server.py` in sync.
  */
 
+import { appendFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 
@@ -44,6 +45,80 @@ const sio = new Server<ClientToServer, ServerToClient>(app, {
   allowUpgrades: upgrades,
   ...(quick && { pingInterval: 500, pingTimeout: 500 }),
 });
+
+// `SIOC_TRACE` names a file that gets a JSON line for each Engine.IO packet
+// of a session, with the shape of its Socket.IO packet but none of its
+// content. `sioc/tests/integration/traces.rs` checks the file against the
+// protocol rules. A probe during an upgrade goes past these events.
+const trace = process.env.SIOC_TRACE;
+if (trace) {
+  let sessions = 0;
+  sio.engine.on("connection", (conn) => {
+    const id = `${process.pid}-${++sessions}`;
+    type Traced = { type: string; data?: unknown };
+    const write = (dir: string, packet: Traced) => {
+      const parts = packet.type === "message" ? shape(packet.data) : null;
+      appendFileSync(trace, `${JSON.stringify({ conn: id, dir, eio: packet.type, sio: parts })}\n`);
+    };
+    conn.on("packet", (packet: Traced) => write("in", packet));
+    conn.on("packetCreate", (packet: Traced) => write("out", packet));
+  });
+}
+
+/** The parts of a Socket.IO packet that the protocol rules look at. */
+function shape(data: unknown): object {
+  if (typeof data !== "string") {
+    return { binary: true };
+  }
+  let at = 1;
+  const kind = data[0];
+  let attachments = 0;
+  if (kind === "5" || kind === "6") {
+    const dash = data.indexOf("-", at);
+    attachments = Number(data.slice(at, dash));
+    at = dash + 1;
+  }
+  let ns = "/";
+  if (data[at] === "/") {
+    const comma = data.indexOf(",", at);
+    const end = comma < 0 ? data.length : comma;
+    ns = data.slice(at, end);
+    at = comma < 0 ? end : end + 1;
+  }
+  const digits = at;
+  while (at < data.length && data[at] >= "0" && data[at] <= "9") {
+    at++;
+  }
+  const rest = data.slice(at);
+  const out = {
+    kind,
+    attachments,
+    ns,
+    id: at > digits,
+    payload: "none",
+    length: 0,
+    first: "none",
+    sid: false,
+  };
+  if (rest.length > 0) {
+    try {
+      const value: unknown = JSON.parse(rest);
+      if (Array.isArray(value)) {
+        out.payload = "array";
+        out.length = value.length;
+        out.first = value.length > 0 ? typeof value[0] : "none";
+      } else if (value === null) {
+        out.payload = "null";
+      } else {
+        out.payload = typeof value;
+        out.sid = typeof value === "object" && "sid" in value;
+      }
+    } catch {
+      out.payload = "invalid";
+    }
+  }
+  return out;
+}
 
 sio.of("/denied").use((_socket, next) => {
   next(new Error("denied"));

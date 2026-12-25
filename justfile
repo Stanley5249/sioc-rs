@@ -72,6 +72,14 @@ test-all: (_nextest "--run-ignored all") _doctest
 [group("tests")]
 test-e2e: (_nextest "--run-ignored all -E 'test(/^e2e::/) | binary(pipelined_acks)'")
 
+# The trace keeps the shape of each packet and none of its content.
+[doc("Run the end-to-end tests with a trace of the server, and check the trace against the protocol rules.")]
+[group("tests")]
+trace-e2e:
+    rm -f target/trace.jsonl
+    SIOC_TRACE="{{ justfile_directory() }}/target/trace.jsonl" {{ just_executable() }} test-e2e
+    SIOC_TRACE="{{ justfile_directory() }}/target/trace.jsonl" cargo nextest run --workspace --all-targets --run-ignored only --no-capture -E 'test(traces::server_traces_keep_the_protocol)'
+
 # docs/spec.md lists what each part shows.
 [doc("Prove the code with Verus, and try every interleaving of two handles.")]
 [group("tests")]
