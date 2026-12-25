@@ -6,6 +6,7 @@
 | --- | --- |
 | [Specification](docs/spec.md) | What the client promises, and how each promise is checked |
 | [Protocol rules](docs/protocol.md) | The rule ids of the protocol documents at a pinned revision, by party |
+| [Server profiles](docs/profiles/) | What each released server does beyond the protocol, with evidence |
 | [Design](docs/design.md) | How the client works now |
 | [Decisions](docs/decisions.md) | What was chosen over what, and when to revisit it |
 | [Conventions](docs/conventions.md) | How to write code, tests and documentation |

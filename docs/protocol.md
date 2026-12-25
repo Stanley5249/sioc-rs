@@ -28,7 +28,7 @@ A new revision of either document needs a new pin here and a check of every row.
 | EIO-C2 | client | MUST | The session starts with an HTTP GET. | Handshake, line 170 | `polling::handshake` |
 | EIO-C3 | client | MUST NOT | At most one POST is active. | HTTP long-polling, line 106 | P6 |
 | EIO-C4 | client | MUST NOT | At most one GET is active. | HTTP long-polling, line 129 | P6 |
-| EIO-C5 | client | MUST NOT | At most one WebSocket is open for a session. | WebSocket, line 147 | P6, `polling::run`, tests |
+| EIO-C5 | client | MUST NOT | At most one WebSocket is open for a session. | WebSocket, line 147 | P6, `Http::probe`, `a_session_opens_at_most_one_websocket` |
 | EIO-C6 | client | Prose | A ping gets a pong within `pingTimeout`. We read it as one pong for the pings of one window. | Heartbeat, line 237 | P5 |
 | EIO-C7 | client | SHOULD | The session ends when no ping came within `pingInterval + pingTimeout`. | Heartbeat, line 241 | P5 |
 | EIO-C8 | client | SHOULD | A session starts with polling and then upgrades. | Upgrade, line 245 | `Transport` |
@@ -47,7 +47,7 @@ A new revision of either document needs a new pin here and a check of every row.
 | Id | Owes | Word | Rule | Source | Checked by |
 | --- | --- | --- | --- | --- | --- |
 | SIO-F1 | both | MUST | Packet types are CONNECT 0, DISCONNECT 1, EVENT 2, ACK 3, CONNECT_ERROR 4, BINARY_EVENT 5 and BINARY_ACK 6. | Exchange protocol, line 98 | `parser::decode`, `parser::encode` |
-| SIO-F2 | both | MUST | A packet is `<type>[<attachments>-][<namespace>,][<id>][<json>]`, without the namespace for `/`. A namespace holds no comma. | Packet encoding, line 273 | `wire::round_trip`, `is_namespace` |
+| SIO-F2 | both | MUST | A packet is `<type>[<attachments>-][<namespace>,][<id>][<json>]`, without the namespace for `/`. A namespace holds no comma. | Packet encoding, line 273 | `wire::round_trip`, `is_namespace`, `decodes_like_socket_io_parser` |
 | SIO-F3 | both | MUST | Each Socket.IO packet travels as one Engine.IO message, and its attachments follow it in order. | Packet encoding, line 276 | P4 |
 | SIO-C1 | client | MUST | A namespace starts with CONNECT, also the main namespace. | Connection to a namespace, lines 112 and 599 | P1, `client_keeps_its_side` |
 | SIO-S1 | server | MUST | The server answers CONNECT with CONNECT, which holds the `sid`, or with CONNECT_ERROR. | Connection to a namespace, line 114 | E, `server_may_send` |

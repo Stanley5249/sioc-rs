@@ -1,6 +1,6 @@
 # Specification
 
-What `sioc` promises about connections and namespaces, and how each promise is checked. The sources are the [protocol rules](protocol.md), pinned to one revision of the Socket.IO and Engine.IO documents, the behavior of released servers and our own design decisions, in that order.
+What `sioc` promises about connections and namespaces, and how each promise is checked. The sources are the [protocol rules](protocol.md), pinned to one revision of the Socket.IO and Engine.IO documents, the [profiles](profiles/) of released servers and our own design decisions, in that order.
 
 - A protocol requirement (P) comes from the two documents, and its row names the rules of [`protocol.md`](protocol.md) that it keeps. We trade it for nothing but the differences listed below.
 - A compatibility choice (C) is stricter than the documents, because a released server needs it.
@@ -17,7 +17,7 @@ The last column names the theorem in [`rules.rs`](../sioc/src/spec/rules.rs) or 
 | P3 | An ack resolves the request with its id, and no other (SIO-B5). | `Core::receive`, `Core::next_message` |
 | P4 | Attachments directly follow the packet that announces them (SIO-F3). | `Decoder::add`, `Session::take`, `websocket::run`, `polling::run` |
 | P5 | A ping gets a pong, and pings that arrive together may share one. A session ends when no ping came for `pingInterval + pingTimeout` (EIO-C6, EIO-C7). | `Session::new`, `Session::on_packet`, `Session::wants`, tests |
-| P6 | Polling has at most one GET and one POST in flight, and an upgrade loses no packet (EIO-C3, EIO-C4, EIO-C9). | `Http::get`, `Http::post`, `polling::run`, `Session::upgrade` |
+| P6 | Polling has at most one GET and one POST in flight, a session probes WebSocket at most once, and an upgrade loses no packet (EIO-C3, EIO-C4, EIO-C5, EIO-C9). | `Http::get`, `Http::post`, `Http::probe`, `polling::run`, `Session::upgrade` |
 | C1 | CONNECT for a name waits until the server has processed the DISCONNECT before it, because Node closes the connection otherwise. | `server_gets_what_fits` |
 | C2 | A reply goes only to the connection that asked, because some servers count ack ids per connection. | `server_gets_what_fits`, `Core::reply` |
 | C3 | Once the client reads that the server ended a namespace, it sends nothing more for the old socket. | `server_gets_what_fits` |
@@ -61,7 +61,7 @@ A7 leaves the pace to the application. Behind a full receiver the queues fill up
    - The protocol: [`protocol/socketio.rs`](../sioc/src/spec/protocol/socketio.rs) states the rules of both sides for one namespace. `client_keeps_its_side`, `client_hears_anything` and `client_acts_alone` show that the client keeps SIO-C1 and SIO-B2 whatever it hears, so this guarantee needs no assumption about the server. `model_server_keeps_its_side`, `protocol_server_is_modeled` and `world_server_is_modeled` show that the server of the model takes exactly the steps that SIO-S1, SIO-B2 and SIO-B7 allow, apart from ACK. `rules_allow_an_exchange` shows that both sides can keep the rules with data on the wire. Verus also refuses any panic that some input could reach in the code that it proves.
    - The engine: [`engine.rs`](../sioc/src/spec/engine.rs) keeps a log of each channel and connection. At every step of both loops, what was read is with the manager or waits for room there, unless the manager is gone, and what was taken from the manager is with the server or waits in the [`Session`](../sioc/src/engine/session.rs), all in order. While the WebSocket loop waits, it flushes what the socket still holds.
 2. **Loom exhausts** the interleavings of the real core, its lock and its wakeups for up to two threads in [`wake.rs`](../sioc/src/manager/wake.rs).
-3. **Tests compare** the real driver and handles with the proved core, for every script of five actions, in [`conformance.rs`](../sioc/src/manager/conformance.rs). In [`faults.rs`](../sioc/tests/integration/e2e/faults.rs) a relay cuts, stalls and splits the connections to a real server, and the client must recover with A2, A5 and A7 intact. The other tests cover the public handles, time and real servers.
+3. **Tests compare** the real driver and handles with the proved core, for every script of five actions, in [`conformance.rs`](../sioc/src/manager/conformance.rs). In [`faults.rs`](../sioc/tests/integration/e2e/faults.rs) a relay cuts, stalls and splits the connections to a real server, and the client must recover with A2, A5 and A7 intact. `just trace-e2e` records what each real server sends and reads during the end-to-end tests, and [`traces.rs`](../sioc/tests/integration/traces.rs) checks the trace against the server rules and the client's SIO-C1 and SIO-B2. What a server does beyond them must be in its [profile](profiles/). The other tests cover the public handles, time and real servers.
 
 ## Assumptions
 
@@ -79,8 +79,9 @@ A7 leaves the pace to the application. Behind a full receiver the queues fill up
 
 - Time. A contract says when the ping deadline moves and which wait it bounds, and tests check that it fires.
 - Progress of the engine. Its loops keep their promises at every step, and until Close each wait ends at the ping deadline. But a function of `engine/io.rs` that never returns breaks no contract. The design lists [what ends each wait](design.md#waits), and tests cover it.
+- Fairness. A wait that polls its inputs at random lets none of them hold up the rest, but no proof sees the order. Tests check the manager's `ready` and the turns of a WebSocket against a backlog: a fixed order there holds a write behind every queued message. The order in `Http::next` is not tested, because the POST that follows each `Idle` turns `Idle` off until its answer, so a fixed order there holds nothing up.
 - Panics in other crates. A contract says what a call does once it returns, and tests check that no task panics.
 - Cancellation. The contract of an async function speaks of the moment it returns. A future that is dropped while it waits, such as a losing branch of `select!`, never gets there, and no proof says what it leaves behind. The [conventions](conventions.md#code) ask for cancel-safe branches, and tests cover the handles.
 - JSON. `serde_json` decides what an array, a name and a placeholder are.
-- That the decoder accepts every packet of the right form. `decode` only promises what a packet that it accepts says, so tests cover what it refuses.
+- That the decoder accepts every packet of the right form. `decode` only promises what a packet that it accepts says. `just test-differential` decodes every combination of a list of types, counts, namespaces, ids and payloads with sioc and with socket.io-parser, the decoder of the Node server. sioc reads none that the parser refuses, and reads the rest alike but for the differences in [parity](parity.md), each with its reason in [`differential.rs`](../sioc/src/parser/differential.rs).
 - Typed payloads, the builders, `listen` and the derive macros are tested only. They follow common patterns. Their tests do not check the value of every default, such as the handshake timeout.

@@ -33,7 +33,7 @@ pub(super) async fn handshake(
 /// meanwhile, like `Socket._probe`, and moves the session over once the probe
 /// answers and no request is left. A failed probe keeps polling.
 #[cfg_attr(verus_only, verus_spec(requires
-    !getting(http), !posting(http), got(http) =~= seq![], posted(http) =~= seq![],
+    !getting(http), !posting(http), got(http) =~= seq![], posted(http) =~= seq![], probes(http) == 0,
     sent(ports.server_tx) =~= seq![], taken(ports.client_rx) =~= seq![],
 ))]
 pub(super) async fn run(
@@ -286,6 +286,7 @@ impl Polling {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use futures_util::{SinkExt, StreamExt};
@@ -487,5 +488,66 @@ mod tests {
                 .expect("the POSTs stalled");
             assert!(out.is_ok());
         }
+    }
+
+    /// A failed probe keeps the session polling and opens no second
+    /// WebSocket (EIO-C5).
+    #[tokio::test]
+    async fn a_session_opens_at_most_one_websocket() {
+        let (rig, session) = rig(70_000, true, &[]).await;
+        let probes = Arc::new(AtomicUsize::new(0));
+        let (polled_tx, mut polled_rx) = mpsc::unbounded_channel();
+        let server = {
+            let probes = probes.clone();
+            async move {
+                loop {
+                    let (mut socket, _) = rig.listener.accept().await.unwrap();
+                    let probes = probes.clone();
+                    let polled_tx = polled_tx.clone();
+                    tokio::spawn(async move {
+                        loop {
+                            let mut head = Vec::new();
+                            while !head.ends_with(b"\r\n\r\n") {
+                                match socket.read_u8().await {
+                                    Ok(byte) => head.push(byte),
+                                    Err(_) => return,
+                                }
+                            }
+                            let head = String::from_utf8_lossy(&head);
+                            if head.contains("transport=websocket") {
+                                // Refuse the WebSocket, so the probe fails.
+                                probes.fetch_add(1, Ordering::SeqCst);
+                                return;
+                            }
+                            let _ = polled_tx.send(());
+                            if answer_or_hang_up(&mut socket, "6").await.is_err() {
+                                return;
+                            }
+                        }
+                    });
+                }
+            }
+        };
+        let polls = async {
+            for _ in 0..20 {
+                polled_rx.recv().await.unwrap();
+            }
+        };
+        let all = async {
+            tokio::select! {
+                _ = session => panic!("the session ended"),
+                () = server => unreachable!(),
+                () = polls => {}
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), all)
+            .await
+            .expect("polling stopped");
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+    }
+
+    async fn answer_or_hang_up(socket: &mut TcpStream, body: &str) -> std::io::Result<()> {
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+        socket.write_all((head + body).as_bytes()).await
     }
 }

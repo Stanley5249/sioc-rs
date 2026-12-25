@@ -191,6 +191,9 @@ pub(crate) uninterp spec fn getting(http: Http) -> bool;
 
 pub(crate) uninterp spec fn posting(http: Http) -> bool;
 
+/// How many WebSockets the session opened on the side (EIO-C5).
+pub(crate) uninterp spec fn probes(http: Http) -> nat;
+
 /// The frames handed to a WebSocket.
 pub(crate) uninterp spec fn fed(socket: Socket) -> Seq<Frame>;
 

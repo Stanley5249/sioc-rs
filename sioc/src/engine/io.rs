@@ -216,6 +216,7 @@ impl Http {
     #[cfg_attr(verus_only, verus_spec(out => ensures out is Ok ==> {
         let http = out->Ok_0;
         !getting(http) && !posting(http) && got(http) == Seq::<Bytes>::empty() && posted(http) == Seq::<Seq<char>>::empty()
+            && probes(http) == 0
     }))]
     pub(super) fn new(config: &Config, sid: &str) -> Result<Self, SessionError> {
         Ok(Self {
@@ -247,11 +248,15 @@ impl Http {
         self.requests.push(answer.map(Polled::Posted).boxed());
     }
 
-    /// Opens a WebSocket for this session on the side.
+    /// Opens a WebSocket for this session on the side, which may happen only
+    /// once (EIO-C5).
     #[cfg_attr(verus_only, verus_verify(external_body))]
-    #[cfg_attr(verus_only, verus_spec(ensures
+    #[cfg_attr(verus_only, verus_spec(
+        requires probes(*old(self)) == 0,
+        ensures
         getting(*final(self)) == getting(*old(self)), posting(*final(self)) == posting(*old(self)),
         got(*final(self)) == got(*old(self)), posted(*final(self)) == posted(*old(self)),
+        probes(*final(self)) == 1,
     ))]
     pub(super) fn probe(&mut self, config: Arc<Config>, sid: ByteString) {
         let probe = async move { Polled::Probed(websocket::probe(&config, &sid).await) };
