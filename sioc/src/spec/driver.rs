@@ -93,9 +93,11 @@ pub struct ExJoinHandle<T>(tokio::task::JoinHandle<T>);
 #[verifier::reject_recursive_types(T)]
 pub struct ExOneshot<T>(oneshot::Sender<T>);
 
-pub assume_specification<T>[ oneshot::Sender::<T>::send ](tx: oneshot::Sender<T>, value: T) -> Result<(), T>
+/// Tokio returns the value when the receiver is gone.
+pub assume_specification<T>[ oneshot::Sender::<T>::send ](tx: oneshot::Sender<T>, value: T) -> (out: Result<(), T>)
     ensures
-        delivered(tx) == value,
+        out is Ok ==> delivered(tx) == value,
+        out is Err ==> closed(tx),
     opens_invariants none
     no_unwind
 ;

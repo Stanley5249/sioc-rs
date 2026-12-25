@@ -156,17 +156,20 @@ impl Decoder {
     }
 }
 
-/// What a packet says, apart from its attachments and JSON.
+/// What a packet says, apart from its attachments and JSON, and that it is
+/// what the protocol lets a server send.
 spec fn reads(out: Pending, frame: Frame) -> bool {
     &&& ns_text(out.ns) == frame.ns
     &&& out.remaining == frame.attachments
     &&& match attached(out.packet) { Some(attachments) => attachments.len() == 0, None => out.remaining == 0 }
     &&& match out.packet {
         Decoded::Connect(_) => frame.kind == '0',
-        Decoded::Disconnect => frame.kind == '1',
+        Decoded::Disconnect => frame.kind == '1' && frame.id is None && frame.data.len() == 0,
         Decoded::Event(event) => frame.kind == '2' && ns_text(event.payload) == frame.data
-            && frame.id == match event.id { Some(id) => Some(id.wire()), None => None },
-        Decoded::Ack(id, ack) => frame.kind == '3' && ns_text(ack.payload) == frame.data && frame.id == Some(id),
+            && frame.id == match event.id { Some(id) => Some(id.wire()), None => None }
+            && wire::well_formed(frame.data, frame.attachments, true) && !wire::names_reserved(frame.data),
+        Decoded::Ack(id, ack) => frame.kind == '3' && ns_text(ack.payload) == frame.data && frame.id == Some(id)
+            && wire::well_formed(frame.data, frame.attachments, false),
         Decoded::ConnectError(_) => frame.kind == '4',
     }
 }
@@ -274,6 +277,10 @@ fn decode(text: &ByteString) -> Result<Pending, SessionError> {
     let data = text.slice_ref(data);
     if matches!(kind, '2' | '3' | '5' | '6') {
         check_payload(data.as_str(), attachments, matches!(kind, '2' | '5'))?;
+    }
+    // socket.io-parser refuses a reserved name from either peer.
+    if matches!(kind, '2' | '5') && names_reserved(data.as_str()) {
+        return Err(protocol("reserved event name"));
     }
 
     let packet = match kind {
@@ -509,6 +516,10 @@ mod tests {
         ServerMessage::Text(ByteString::from_static(text))
     }
 
+    fn text_of(text: String) -> ServerMessage {
+        ServerMessage::Text(text.into())
+    }
+
     fn binary(bytes: &'static [u8]) -> ServerMessage {
         ServerMessage::Binary(Bytes::from_static(bytes))
     }
@@ -523,7 +534,8 @@ mod tests {
         assert_eq!(encode(ACK, "/", 1, Some(3), "[]"), "61-3[]");
     }
 
-    /// The Node server closes the whole connection over a reserved name (C4).
+    /// The Node server closes the whole connection over a reserved name (C4),
+    /// and socket.io-parser refuses one from the server.
     #[test]
     fn an_event_must_not_have_a_reserved_name() {
         for (json, is_reserved) in [
@@ -537,6 +549,9 @@ mod tests {
             let new = |event| Payload::new(json, Vec::new(), event);
             assert_eq!(new(true).is_err(), is_reserved, "{json}");
             assert!(new(false).is_ok(), "an ack has no name: {json}");
+            let received = |head| Decoder::new().add(text_of(format!("{head}{json}")));
+            assert_eq!(received("2").is_err(), is_reserved, "{json}");
+            assert!(received("31").is_ok(), "an ack has no name: {json}");
         }
     }
 
