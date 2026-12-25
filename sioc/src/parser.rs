@@ -156,17 +156,20 @@ impl Decoder {
     }
 }
 
-/// What a packet says, apart from its attachments and JSON.
+/// What a packet says, apart from its attachments and JSON, and that it is
+/// what the protocol lets a server send.
 spec fn reads(out: Pending, frame: Frame) -> bool {
     &&& ns_text(out.ns) == frame.ns
     &&& out.remaining == frame.attachments
     &&& match attached(out.packet) { Some(attachments) => attachments.len() == 0, None => out.remaining == 0 }
     &&& match out.packet {
         Decoded::Connect(_) => frame.kind == '0',
-        Decoded::Disconnect => frame.kind == '1',
+        Decoded::Disconnect => frame.kind == '1' && frame.id is None && frame.data.len() == 0,
         Decoded::Event(event) => frame.kind == '2' && ns_text(event.payload) == frame.data
-            && frame.id == match event.id { Some(id) => Some(id.wire()), None => None },
-        Decoded::Ack(id, ack) => frame.kind == '3' && ns_text(ack.payload) == frame.data && frame.id == Some(id),
+            && frame.id == match event.id { Some(id) => Some(id.wire()), None => None }
+            && wire::well_formed(frame.data, frame.attachments, true) && !wire::names_reserved(frame.data),
+        Decoded::Ack(id, ack) => frame.kind == '3' && ns_text(ack.payload) == frame.data && frame.id == Some(id)
+            && wire::well_formed(frame.data, frame.attachments, false),
         Decoded::ConnectError(_) => frame.kind == '4',
     }
 }
