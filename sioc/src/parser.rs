@@ -329,6 +329,8 @@ impl<'a> Payload<'a> {
         &&& self.attachments@.len() <= MAX_ATTACHMENTS
         &&& wire::well_formed(self.json@, self.attachments@.len(), self.event)
         &&& self.event ==> !wire::names_reserved(self.json@)
+        // JSON never starts like an id or a namespace (SIO-F2).
+        &&& self.json@.len() > 0 ==> !wire::is_digit(self.json@[0]) && self.json@[0] != '/'
     }
 }
 
@@ -346,7 +348,10 @@ impl<'a> Payload<'a> {
         if count > MAX_ATTACHMENTS {
             return Err(SocketError::AttachmentCount { count });
         }
-        if check_payload(json, count, event).is_err() || event && names_reserved(json) {
+        if check_payload(json, count, event).is_err()
+            || event && names_reserved(json)
+            || starts_like_a_head(json)
+        {
             return Err(SocketError::InvalidPayload);
         }
         Ok(Self {
@@ -357,7 +362,7 @@ impl<'a> Payload<'a> {
     }
 
     /// P4 and C4: the attachments travel with their packet, and the server
-    /// accepts both.
+    /// accepts both. SIO-F2: in a namespace, the server reads back the frame.
     #[cfg_attr(verus_only, verus_spec(out => ensures
         out.receipt is None,
         out.attachments@.len() <= MAX_ATTACHMENTS,
@@ -367,10 +372,23 @@ impl<'a> Payload<'a> {
             &&& frame.kind == EVENT || frame.kind == ACK
             &&& wire::well_formed(frame.data, frame.attachments, frame.kind == EVENT)
             &&& frame.kind == EVENT ==> !wire::names_reserved(frame.data)
+            &&& wire::is_namespace(ns@) ==> wire::parse(out.text@) == Some(frame)
         },
     ))]
     pub(crate) fn into_message(self, ns: &str, id: Option<u64>) -> ClientMessage {
         proof! { use_type_invariant(&self); }
+        proof! {
+            let frame = Frame {
+                kind: if self.event { EVENT } else { ACK },
+                attachments: self.attachments@.len() as nat,
+                ns: ns@,
+                id,
+                data: self.json@,
+            };
+            if wire::is_namespace(ns@) {
+                wire::round_trip(frame);
+            }
+        }
         let kind = if self.event { EVENT } else { ACK };
         ClientMessage {
             text: encode(kind, ns, self.attachments.len(), id, self.json),
@@ -457,6 +475,14 @@ fn check_payload(data: &str, attachments: usize, event: bool) -> Result<(), Sess
     } else {
         Ok(())
     }
+}
+
+/// Whether the text starts like an id or a namespace, which JSON never does.
+#[cfg_attr(verus_only, verus_spec(out => ensures
+    out == (json@.len() > 0 && (wire::is_digit(json@[0]) || json@[0] == '/')),
+))]
+fn starts_like_a_head(json: &str) -> bool {
+    matches!(text::pop(json), Some(('0'..='9' | '/', _)))
 }
 
 #[cfg_attr(verus_only, verus_verify(external_body), verus_spec(out => ensures out == wire::is_array(data@)))]
