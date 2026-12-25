@@ -22,6 +22,8 @@ use crate::engine::{ClientMessage, Config, Connector, ServerMessage, Transport};
 use crate::error::SessionError;
 use crate::spec::outside::{ns_text, packed};
 
+use crate::spec::protocol::engineio::{Answer, Request, Requests};
+
 verus! {
 
 #[verifier::external_type_specification]
@@ -193,6 +195,14 @@ pub(crate) uninterp spec fn posting(http: Http) -> bool;
 
 /// How many WebSockets the session opened on the side (EIO-C5).
 pub(crate) uninterp spec fn probes(http: Http) -> nat;
+
+/// Whether a WebSocket answered the probe.
+pub(crate) uninterp spec fn probed(http: Http) -> bool;
+
+/// What the session asked, as the Engine.IO rules see it.
+pub(crate) open spec fn requests(http: Http) -> Requests {
+    Requests { getting: getting(http), posting: posting(http), probes: probes(http), probed: probed(http) }
+}
 
 /// The frames handed to a WebSocket.
 pub(crate) uninterp spec fn fed(socket: Socket) -> Seq<Frame>;

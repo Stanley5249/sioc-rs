@@ -6,7 +6,10 @@ use std::sync::Arc;
 
 use bytestring::ByteString;
 #[cfg(verus_only)]
-use {super::packet::batch, crate::spec::engine::*, vstd::prelude::*};
+use {
+    super::packet::batch, crate::spec::engine::*, crate::spec::protocol::engineio::Requests,
+    vstd::prelude::*,
+};
 
 use super::io::{self, Http, Polled, Ports, Socket};
 use super::packet::{Handshake, MAX_BATCH, Packet, unpack};
@@ -33,7 +36,7 @@ pub(super) async fn handshake(
 /// meanwhile, like `Socket._probe`, and moves the session over once the probe
 /// answers and no request is left. A failed probe keeps polling.
 #[cfg_attr(verus_only, verus_spec(requires
-    !getting(http), !posting(http), got(http) =~= seq![], posted(http) =~= seq![], probes(http) == 0,
+    requests(http) == Requests::new(), got(http) =~= seq![], posted(http) =~= seq![],
     sent(ports.server_tx) =~= seq![], taken(ports.client_rx) =~= seq![],
 ))]
 pub(super) async fn run(
@@ -71,7 +74,7 @@ pub(super) async fn run(
 /// Polls until the server took Close, or returns the WebSocket that takes over.
 #[cfg_attr(verus_only, verifier::exec_allows_no_decreases_clause, verus_spec(out =>
     requires
-        old(polling).wf(), linked(old(polling).session, *old(ports)), old(polling).socket is None,
+        old(polling).wf(), linked(old(polling).session, *old(ports)), old(polling).socket is None, !probed(http),
         old(polling).session.log().read =~= seq![], old(polling).session.log().out =~= seq![],
         old(polling).getting == getting(http), old(polling).posting == posting(http),
         got(http) =~= seq![], posted(http) =~= seq![],
@@ -92,6 +95,8 @@ async fn poll(
     }
     #[cfg_attr(verus_only, verus_spec(invariant
         idled ==> polling.posting,
+        // EIO-C9: polling pauses once the probe answered.
+        polling.socket is Some <==> probed(http),
         polling.wf(),
         linked(polling.session, *ports),
         polling.socket is Some ==> flushed(polling.socket->0),
@@ -115,6 +120,8 @@ async fn poll(
         if let Some(socket) = polling.done() {
             io::upgraded();
             proof! {
+                // EIO-C9 and EIO-C10: the probe answered and no request is left.
+                assert(requests(http).may_upgrade());
                 // The WebSocket takes over with nothing left behind.
                 assert(!getting(http) && !posting(http));
                 assert(polling.session.log().read + polling.unread@ =~= polling.session.log().read);

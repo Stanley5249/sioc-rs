@@ -21,7 +21,12 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
 use url::Url;
 #[cfg(verus_only)]
-use {crate::spec::engine::*, crate::spec::outside::*, vstd::prelude::*};
+use {
+    crate::spec::engine::*,
+    crate::spec::outside::*,
+    crate::spec::protocol::engineio::{Answer, Request, Requests},
+    vstd::prelude::*,
+};
 
 use super::packet::Packet;
 use super::session::{Signal, Wants};
@@ -216,8 +221,7 @@ impl Http {
     #[cfg_attr(verus_only, verus_verify(external_body))]
     #[cfg_attr(verus_only, verus_spec(out => ensures out is Ok ==> {
         let http = out->Ok_0;
-        !getting(http) && !posting(http) && got(http) == Seq::<Bytes>::empty() && posted(http) == Seq::<Seq<char>>::empty()
-            && probes(http) == 0
+        requests(http) == Requests::new() && got(http) == Seq::<Bytes>::empty() && posted(http) == Seq::<Seq<char>>::empty()
     }))]
     pub(super) fn new(config: &Config, sid: &str) -> Result<Self, SessionError> {
         Ok(Self {
@@ -229,8 +233,8 @@ impl Http {
 
     #[cfg_attr(verus_only, verus_verify(external_body))]
     #[cfg_attr(verus_only, verus_spec(
-        requires !getting(*old(self)),
-        ensures getting(*final(self)), posting(*final(self)) == posting(*old(self)),
+        requires requests(*old(self)).may_get(),
+        ensures requests(*final(self)) == requests(*old(self)).sent(Request::Get),
             got(*final(self)) == got(*old(self)), posted(*final(self)) == posted(*old(self)),
     ))]
     pub(super) fn get(&mut self) {
@@ -240,8 +244,8 @@ impl Http {
 
     #[cfg_attr(verus_only, verus_verify(external_body))]
     #[cfg_attr(verus_only, verus_spec(
-        requires !posting(*old(self)),
-        ensures posting(*final(self)), getting(*final(self)) == getting(*old(self)),
+        requires requests(*old(self)).may_post(),
+        ensures requests(*final(self)) == requests(*old(self)).sent(Request::Post),
             got(*final(self)) == got(*old(self)), posted(*final(self)) == posted(*old(self)).push(body@),
     ))]
     pub(super) fn post(&mut self, body: String) {
@@ -253,11 +257,9 @@ impl Http {
     /// once (EIO-C5).
     #[cfg_attr(verus_only, verus_verify(external_body))]
     #[cfg_attr(verus_only, verus_spec(
-        requires probes(*old(self)) == 0,
-        ensures
-        getting(*final(self)) == getting(*old(self)), posting(*final(self)) == posting(*old(self)),
-        got(*final(self)) == got(*old(self)), posted(*final(self)) == posted(*old(self)),
-        probes(*final(self)) == 1,
+        requires requests(*old(self)).may_probe(),
+        ensures requests(*final(self)) == requests(*old(self)).sent(Request::Probe),
+            got(*final(self)) == got(*old(self)), posted(*final(self)) == posted(*old(self)),
     ))]
     pub(super) fn probe(&mut self, config: Arc<Config>, sid: ByteString) {
         let probe = async move { Polled::Probed(websocket::probe(&config, &sid).await) };
@@ -272,8 +274,14 @@ impl Http {
         final(ports).signalled(*old(ports), *wants, match out { Polled::Signal(signal) => Some(signal), _ => None }),
         posted(*final(self)) == posted(*old(self)),
         got(*final(self)) == match out { Polled::Got(Ok(body)) => got(*old(self)).push(body), _ => got(*old(self)) },
-        getting(*final(self)) == (getting(*old(self)) && !(out is Got)), out is Got ==> getting(*old(self)),
-        posting(*final(self)) == (posting(*old(self)) && !(out is Posted)), out is Posted ==> posting(*old(self)),
+        requests(*final(self)) == match out {
+            Polled::Got(_) => requests(*old(self)).heard(Answer::Got),
+            Polled::Posted(_) => requests(*old(self)).heard(Answer::Posted),
+            Polled::Probed(probe) => requests(*old(self)).heard(Answer::Probed(probe is Ok)),
+            _ => requests(*old(self)),
+        },
+        out is Got ==> getting(*old(self)), out is Posted ==> posting(*old(self)),
+        out is Probed ==> probes(*old(self)) > 0,
         out is Idle ==> wants.send,
         out matches Polled::Probed(Ok(socket)) ==> flushed(socket),
     ))]

@@ -222,7 +222,7 @@ proof fn digits_number(n: nat)
     }
 }
 
-proof fn cut_at(a: Seq<char>, b: Seq<char>, separator: char)
+pub proof fn cut_at(a: Seq<char>, b: Seq<char>, separator: char)
     requires
         !a.contains(separator),
     ensures
