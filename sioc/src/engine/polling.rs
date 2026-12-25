@@ -84,8 +84,14 @@ async fn poll(
     mut http: Http,
     ports: &mut Ports,
 ) -> Result<Option<Socket>, SessionError> {
-    proof_decl! { let ghost first = polling.unread@; }
+    proof_decl! {
+        let ghost first = polling.unread@;
+        // The last wait gave the POST its turn, and none of the requests
+        // answered since.
+        let ghost mut idled = false;
+    }
     #[cfg_attr(verus_only, verus_spec(invariant
+        idled ==> polling.posting,
         polling.wf(),
         linked(polling.session, *ports),
         polling.socket is Some ==> flushed(polling.socket->0),
@@ -133,7 +139,16 @@ async fn poll(
             let ghost bodies = got(http);
             let ghost waiting = polling.unread@;
         }
-        match http.next(ports, &polling.wants()).await {
+        let wants = polling.wants();
+        proof! {
+            // A POST is out after `Idle`, so `Idle` never wins two waits in a
+            // row, and the manager waits too: only a request, room for the
+            // inbox or the deadline can end this wait.
+            assert(idled ==> !wants.send && !wants.take);
+        }
+        let polled = http.next(ports, &wants).await;
+        proof! { idled = polled is Idle || polled is Signal && idled; }
+        match polled {
             Polled::Signal(signal) => polling.session.on_signal(signal)?,
             Polled::Got(body) => {
                 let body = body?;

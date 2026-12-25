@@ -175,7 +175,8 @@ impl Ports {
         &&& match signal {
             Some(Signal::Message(_) | Signal::HungUp) => wants.take,
             Some(Signal::Timeout) => wants.until is Some,
-            _ => true,
+            Some(Signal::Room) => wants.room,
+            None => true,
         }
     }
 }
