@@ -57,6 +57,7 @@ impl State {
             &&& self.free(up - 1)
             &&& self.stale(self.owner as int, down)
         }
+        ||| up == 0 && self.member == Member::Asking(self.owner) && self.stale(self.owner as int, down)
         ||| {
             &&& up == 0 && self.member is Absent
             &&& down > 0 && self.down[down - 1] == Down::Refuse(self.owner)
@@ -306,8 +307,18 @@ proof fn step_serve(s: State, label: Label)
     ensures
         s.next(label).inv(),
 {
+}
+
+proof fn step_answer(s: State, label: Label)
+    requires
+        s.inv(),
+        s.enabled(label),
+        label is Answer,
+    ensures
+        s.next(label).inv(),
+{
     let next = s.next(label);
-    assert(next.down.len() > 0 ==> next.confirms(next.down.len() - 1) || !(s.up.first() is Connect) || !label->accept);
+    assert(label->accept ==> next.confirms(next.down.len() - 1));
 }
 
 proof fn step_forget(s: State, label: Label)
@@ -363,7 +374,8 @@ pub proof fn inv_next(s: State, label: Label)
         Label::Deliver(_) => step_deliver(s, label),
         Label::Receipt(_) => step_receipt(s, label),
         Label::Lose => step_lose(s, label),
-        Label::Serve { .. } => step_serve(s, label),
+        Label::Serve => step_serve(s, label),
+        Label::Answer { .. } => step_answer(s, label),
         Label::Forget => step_forget(s, label),
         Label::Kick => step_kick(s, label),
         Label::Push => step_push(s, label),

@@ -173,7 +173,7 @@ pub proof fn events_survive(s: State)
 /// Steps that follow without anyone asking for more.
 pub open spec fn progress(s: State, label: Label) -> bool {
     s.enabled(label) && match label {
-        Label::Write(_) | Label::Deliver(_) | Label::Serve { .. } | Label::Forget => true,
+        Label::Write(_) | Label::Deliver(_) | Label::Serve | Label::Answer { .. } | Label::Forget => true,
         Label::Receipt(receipt) => s.acknowledges(receipt),
         _ => false,
     }
@@ -186,6 +186,7 @@ pub open spec fn work(s: State) -> int {
         Wire::Flushing(rest) => 4 + 4 * rest.len(),
         _ => 0,
     }) + (if waits { 4int } else { 0 }) + (match s.member {
+        Member::Asking(_) => 2int,
         Member::Leaving(_) => 2int,
         Member::Done => 1,
         _ => 0,
@@ -221,7 +222,8 @@ pub proof fn settled(s: State)
     inv(s);
     assert(!progress(s, Label::Write(0)));
     assert(!progress(s, Label::Deliver(u64::MAX)));
-    assert(!progress(s, Label::Serve { accept: true }));
+    assert(!progress(s, Label::Serve));
+    assert(!progress(s, Label::Answer { accept: true }));
     assert(!progress(s, Label::Forget));
     if s.client.wire is Disconnecting {
         assert(!progress(s, Label::Receipt(s.client.wire->Disconnecting_0)));

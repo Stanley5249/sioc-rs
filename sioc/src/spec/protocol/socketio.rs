@@ -357,13 +357,13 @@ pub proof fn ids_accepted<M>(unsent: Seq<(M, Kind)>, waiting: Set<u64>, next_id:
 
 // The server.
 
-/// The server answers CONNECT in the step that reads it, so between steps it
-/// holds a namespace as Idle or Joined.
+/// How the server of the model holds the namespace. It answers CONNECT in a
+/// step after the one that reads it, as any server may.
 pub open spec fn server_view(member: Member) -> View {
-    if member is Joined {
-        View::Joined
-    } else {
-        View::Idle
+    match member {
+        Member::Joined(_) => View::Joined,
+        Member::Asking(_) => View::Asked,
+        _ => View::Idle,
     }
 }
 
@@ -400,7 +400,7 @@ pub proof fn model_server_keeps_its_side(s: State, label: Label)
     requires
         reachable(s),
         s.enabled(label),
-        label is Serve || label is Kick || label is Push || label is Forget,
+        label is Serve || label is Answer || label is Kick || label is Push || label is Forget,
     ensures
         ({
             let next = s.next(label);
@@ -415,23 +415,24 @@ pub proof fn model_server_keeps_its_side(s: State, label: Label)
             }
         }),
 {
-    if label is Serve && s.up.first() is Connect {
+    if label is Serve {
         server_gets_what_fits(s);
     }
 }
 
 /// Whatever the server's rules allow, the model's server can do: read the next
-/// packet at any time, answer CONNECT either way, and send an event or
-/// DISCONNECT while it holds the namespace as joined. The model leaves out
-/// only ACK.
+/// packet at any time, answer CONNECT either way while it holds the namespace
+/// as asked, and send an event or DISCONNECT while it holds it as joined. The
+/// model leaves out only ACK.
 pub proof fn protocol_server_is_modeled(s: State)
     requires
         reachable(s),
     ensures
-        s.up.len() > 0 ==> s.enabled(Label::Serve { accept: true }) && s.enabled(Label::Serve { accept: false }),
-        s.up.len() > 0 && s.up.first() is Connect ==> {
-            &&& sent_down(s.next(Label::Serve { accept: true }).down.last()) == Packet::Connect
-            &&& sent_down(s.next(Label::Serve { accept: false }).down.last()) == Packet::ConnectError
+        s.up.len() > 0 ==> s.enabled(Label::Serve),
+        server_may_send(server_view(s.member), Packet::Connect) ==> {
+            &&& s.enabled(Label::Answer { accept: true }) && s.enabled(Label::Answer { accept: false })
+            &&& sent_down(s.next(Label::Answer { accept: true }).down.last()) == Packet::Connect
+            &&& sent_down(s.next(Label::Answer { accept: false }).down.last()) == Packet::ConnectError
         },
         server_may_send(server_view(s.member), Packet::Event) ==> {
             &&& s.enabled(Label::Push)
@@ -451,7 +452,8 @@ pub proof fn world_server_is_modeled(w: World, ns: Ns, accept: bool)
         w.inv(),
     ensures
         (w.names)(ns).member is Joined ==> w.enabled(Act::One(ns, Label::Push)) && w.enabled(Act::One(ns, Label::Kick)),
-        w.up.len() > 0 ==> w.enabled(Act::Serve(accept)),
+        (w.names)(ns).member is Asking ==> w.enabled(Act::One(ns, Label::Answer { accept })),
+        w.up.len() > 0 ==> w.enabled(Act::Serve),
 {
     if (w.names)(ns).member is Joined {
         assert forall|other: Ns| match #[trigger] Act::One(ns, Label::Push).label(w, other) {
@@ -463,13 +465,19 @@ pub proof fn world_server_is_modeled(w: World, ns: Ns, accept: bool)
             None => true,
         } by {}
     }
+    if (w.names)(ns).member is Asking {
+        assert forall|other: Ns| match #[trigger] Act::One(ns, Label::Answer { accept }).label(w, other) {
+            Some(label) => (w.names)(other).enabled(label),
+            None => true,
+        } by {}
+    }
     if w.up.len() > 0 {
         let first = w.up.first();
         assert(w.up[0] == first);
         assert(w.up.contains(first));
         broadcast use vstd::seq_lib::group_to_multiset_ensures;
         assert((w.names)(first).up.len() > 0);
-        assert forall|other: Ns| match #[trigger] Act::Serve(accept).label(w, other) {
+        assert forall|other: Ns| match #[trigger] Act::Serve.label(w, other) {
             Some(label) => (w.names)(other).enabled(label),
             None => true,
         } by {}
@@ -494,19 +502,21 @@ pub proof fn rules_allow_an_exchange()
     reaches(s0, Label::Connect(1));
     let s2 = s1.next(Label::Write(0));
     reaches(s1, Label::Write(0));
-    let s3 = s2.next(Label::Serve { accept: true });
-    reaches(s2, Label::Serve { accept: true });
-    let s4 = s3.next(Label::Deliver(1));
-    reaches(s3, Label::Deliver(1));
-    let s5 = s4.next(Label::Emit(Kind::Event));
-    reaches(s4, Label::Emit(Kind::Event));
-    let s6 = s5.next(Label::Write(0));
-    reaches(s5, Label::Write(0));
-    let s7 = s6.next(Label::Serve { accept: true });
-    reaches(s6, Label::Serve { accept: true });
-    let s8 = s7.next(Label::Push);
-    reaches(s7, Label::Push);
-    assert(s8.client.wire is Connected && s8.served == 1 && s8.down.len() == 1);
+    let s3 = s2.next(Label::Serve);
+    reaches(s2, Label::Serve);
+    let s4 = s3.next(Label::Answer { accept: true });
+    reaches(s3, Label::Answer { accept: true });
+    let s5 = s4.next(Label::Deliver(1));
+    reaches(s4, Label::Deliver(1));
+    let s6 = s5.next(Label::Emit(Kind::Event));
+    reaches(s5, Label::Emit(Kind::Event));
+    let s7 = s6.next(Label::Write(0));
+    reaches(s6, Label::Write(0));
+    let s8 = s7.next(Label::Serve);
+    reaches(s7, Label::Serve);
+    let s9 = s8.next(Label::Push);
+    reaches(s8, Label::Push);
+    assert(s9.client.wire is Connected && s9.served == 1 && s9.down.len() == 1);
 }
 
 } // verus!

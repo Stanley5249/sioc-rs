@@ -477,7 +477,7 @@ proof fn begins(core: Core, log: Log)
 proof fn server_acts(w: World, log: Log, core: Core, connection: u64, act: Act, next: World)
     requires
         models(w, log, core, connection),
-        act is Serve || act is One && (act->One_1 is Forget || act->One_1 is Kick || act->One_1 is Push),
+        act is Serve || act is One && (act->One_1 is Forget || act->One_1 is Answer || act->One_1 is Kick || act->One_1 is Push),
         w.next(next, act),
         next.turns == w.turns,
     ensures
