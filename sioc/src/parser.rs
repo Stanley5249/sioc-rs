@@ -647,3 +647,6 @@ mod tests {
         assert!(Decoder::new().add(binary(b"x")).is_err());
     }
 }
+
+#[cfg(test)]
+mod differential;

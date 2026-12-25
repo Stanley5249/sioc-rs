@@ -47,7 +47,7 @@ A new revision of either document needs a new pin here and a check of every row.
 | Id | Owes | Word | Rule | Source | Checked by |
 | --- | --- | --- | --- | --- | --- |
 | SIO-F1 | both | MUST | Packet types are CONNECT 0, DISCONNECT 1, EVENT 2, ACK 3, CONNECT_ERROR 4, BINARY_EVENT 5 and BINARY_ACK 6. | Exchange protocol, line 98 | `parser::decode`, `parser::encode` |
-| SIO-F2 | both | MUST | A packet is `<type>[<attachments>-][<namespace>,][<id>][<json>]`, without the namespace for `/`. A namespace holds no comma. | Packet encoding, line 273 | `wire::round_trip`, `is_namespace` |
+| SIO-F2 | both | MUST | A packet is `<type>[<attachments>-][<namespace>,][<id>][<json>]`, without the namespace for `/`. A namespace holds no comma. | Packet encoding, line 273 | `wire::round_trip`, `is_namespace`, `decodes_like_socket_io_parser` |
 | SIO-F3 | both | MUST | Each Socket.IO packet travels as one Engine.IO message, and its attachments follow it in order. | Packet encoding, line 276 | P4 |
 | SIO-C1 | client | MUST | A namespace starts with CONNECT, also the main namespace. | Connection to a namespace, lines 112 and 599 | P1, `client_keeps_its_side` |
 | SIO-S1 | server | MUST | The server answers CONNECT with CONNECT, which holds the `sid`, or with CONNECT_ERROR. | Connection to a namespace, line 114 | E, `server_may_send` |

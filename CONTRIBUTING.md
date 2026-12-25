@@ -19,7 +19,7 @@ just _nextest -E 'test(ack)'
 Outside `just`, use `--workspace --all-targets` for builds, Clippy and tests, because the crates need unified features. Run doctests separately.
 
 - `just ci` checks Rust, runs tests and doctests, and builds the API docs.
-- `just test-e2e` tests the client against the latest JavaScript server. Run `bun install` first if you skipped `just install-all`. Set `SIOC_SERVER` to `python-socketio` to test against that server, or to `socket.io-3` or `socket.io-4.4` for an old version, which needs Node 24.2 or newer. CI tests all of them.
+- `just test-e2e` tests the client against the latest JavaScript server. Run `bun install` first if you skipped `just install-all`. Set `SIOC_SERVER` to `python-socketio` to test against that server, or to `socket.io-3` or `socket.io-4.4` for an old version, which needs Node 24.2 or newer. CI tests all of them. `just test-differential` compares the decoder with socket.io-parser, and needs Bun too.
 - `just ci-all` also checks Python and TypeScript, checks Markdown formatting and runs the end-to-end tests. Use `just fmt-all` to format these files.
 
 ### Debug a connection
