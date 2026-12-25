@@ -16,6 +16,7 @@ mod link;
 pub mod liveness;
 pub mod outside;
 mod packets;
+pub mod protocol;
 pub mod rules;
 pub mod session;
 pub mod shared;
