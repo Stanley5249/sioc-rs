@@ -151,6 +151,210 @@ pub proof fn client_acts_alone<M>(client: Client<M>, id: u64, message: M, kind: 
 {
 }
 
+// The ids of acks.
+
+/// Whether an item asks for an ack, and with which id.
+pub open spec fn asked<M>(item: (M, Kind)) -> Option<u64> {
+    match item.1 {
+        Kind::Request(id) => Some(id),
+        _ => None,
+    }
+}
+
+/// SIO-B4 and SIO-B5 on one connection: the client asks with ids that grow.
+/// The requests that wait to go have higher ids than the ones that wait for
+/// an ack, so no two requests share an id, and an ACK names at most one.
+pub open spec fn ids_fresh<M>(unsent: Seq<(M, Kind)>, waiting: Set<u64>) -> bool {
+    &&& forall|i: int, j: int| 0 <= i < j < unsent.len() && asked(#[trigger] unsent[i]) is Some
+        && asked(#[trigger] unsent[j]) is Some ==> asked(unsent[i])->0 < asked(unsent[j])->0
+    &&& forall|i: int, id: u64| 0 <= i < unsent.len() && asked(#[trigger] unsent[i]) is Some
+        && #[trigger] waiting.contains(id) ==> id < asked(unsent[i])->0
+}
+
+/// So two requests never share an id, and none asks with an id that still
+/// waits for an ack.
+pub proof fn ids_never_shared<M>(unsent: Seq<(M, Kind)>, waiting: Set<u64>)
+    requires
+        ids_fresh(unsent, waiting),
+    ensures
+        forall|i: int, j: int| 0 <= i < j < unsent.len() && asked(#[trigger] unsent[i]) is Some
+            && asked(#[trigger] unsent[j]) is Some ==> asked(unsent[i]) != asked(unsent[j]),
+        forall|i: int| 0 <= i < unsent.len() && asked(#[trigger] unsent[i]) is Some
+            ==> !waiting.contains(asked(unsent[i])->0),
+{
+    assert forall|i: int| 0 <= i < unsent.len() && asked(#[trigger] unsent[i]) is Some
+        implies !waiting.contains(asked(unsent[i])->0) by {
+        if waiting.contains(asked(unsent[i])->0) {
+            assert(asked(unsent[i])->0 < asked(unsent[i])->0);
+        }
+    }
+}
+
+/// No id of a request is past the counter that numbers the next one.
+pub open spec fn ids_below<M>(unsent: Seq<(M, Kind)>, waiting: Set<u64>, next_id: u64) -> bool {
+    &&& forall|i: int| 0 <= i < unsent.len() && asked(#[trigger] unsent[i]) is Some ==> asked(unsent[i])->0 <= next_id
+    &&& forall|id: u64| #[trigger] waiting.contains(id) ==> id <= next_id
+}
+
+/// Dropping items keeps the ids in order, and a request that goes keeps no
+/// other.
+pub proof fn ids_filtered<M>(unsent: Seq<(M, Kind)>, keep: spec_fn((M, Kind)) -> bool, waiting: Set<u64>, kept: Set<u64>, next_id: u64)
+    requires
+        kept.subset_of(waiting),
+    ensures
+        ids_fresh(unsent, waiting) ==> ids_fresh(unsent.filter(keep), kept),
+        ids_below(unsent, waiting, next_id) ==> ids_below(unsent.filter(keep), kept, next_id),
+    decreases unsent.len(),
+{
+    if unsent.len() > 0 {
+        let rest = unsent.drop_last();
+        ids_filtered(rest, keep, waiting, kept, next_id);
+        if ids_fresh(unsent, waiting) {
+            assert forall|i: int, j: int| 0 <= i < j < rest.len() && asked(#[trigger] rest[i]) is Some
+                && asked(#[trigger] rest[j]) is Some implies asked(rest[i])->0 < asked(rest[j])->0 by {
+                assert(rest[i] == unsent[i] && rest[j] == unsent[j]);
+            }
+            assert forall|i: int, id: u64| 0 <= i < rest.len() && asked(#[trigger] rest[i]) is Some
+                && #[trigger] waiting.contains(id) implies id < asked(rest[i])->0 by {
+                assert(rest[i] == unsent[i]);
+            }
+        }
+        if ids_below(unsent, waiting, next_id) {
+            assert forall|i: int| 0 <= i < rest.len() && asked(#[trigger] rest[i]) is Some
+                implies asked(rest[i])->0 <= next_id by {
+                assert(rest[i] == unsent[i]);
+            }
+        }
+        let sub = rest.filter(keep);
+        broadcast use vstd::seq_lib::group_filter_ensures;
+        rest.lemma_filter_push(unsent.last(), keep);
+        assert(rest.push(unsent.last()) =~= unsent);
+        assert(unsent.filter(keep) == if keep(unsent.last()) { sub.push(unsent.last()) } else { sub });
+        if keep(unsent.last()) {
+            let out = sub.push(unsent.last());
+            if ids_fresh(unsent, waiting) {
+                assert forall|i: int, j: int| 0 <= i < j < out.len() && asked(#[trigger] out[i]) is Some
+                    && asked(#[trigger] out[j]) is Some implies asked(out[i])->0 < asked(out[j])->0 by {
+                    if j == out.len() - 1 {
+                        assert(sub.contains(sub[i]));
+                        rest.lemma_filter_contains_rev(keep, sub[i]);
+                        let k = choose|k: int| 0 <= k < rest.len() && rest[k] == sub[i];
+                        assert(unsent[k] == sub[i] && unsent[unsent.len() - 1] == out[j]);
+                    } else {
+                        assert(out[i] == sub[i] && out[j] == sub[j]);
+                    }
+                }
+                assert forall|i: int, id: u64| 0 <= i < out.len() && asked(#[trigger] out[i]) is Some
+                    && #[trigger] kept.contains(id) implies id < asked(out[i])->0 by {
+                    if i == out.len() - 1 {
+                        assert(unsent[unsent.len() - 1] == out[i]);
+                    } else {
+                        assert(out[i] == sub[i]);
+                    }
+                }
+            }
+            if ids_below(unsent, waiting, next_id) {
+                assert forall|i: int| 0 <= i < out.len() && asked(#[trigger] out[i]) is Some
+                    implies asked(out[i])->0 <= next_id by {
+                    if i == out.len() - 1 {
+                        assert(unsent[unsent.len() - 1] == out[i]);
+                    } else {
+                        assert(out[i] == sub[i]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `ids_filtered` for every counter.
+pub proof fn ids_all_filtered<M>(unsent: Seq<(M, Kind)>, keep: spec_fn((M, Kind)) -> bool, waiting: Set<u64>, kept: Set<u64>)
+    requires
+        kept.subset_of(waiting),
+    ensures
+        ids_fresh(unsent, waiting) ==> ids_fresh(unsent.filter(keep), kept),
+        forall|n: u64| ids_below(unsent, waiting, n) ==> #[trigger] ids_below(unsent.filter(keep), kept, n),
+{
+    ids_filtered(unsent, keep, waiting, kept, 0);
+    assert forall|n: u64| ids_below(unsent, waiting, n) implies #[trigger] ids_below(unsent.filter(keep), kept, n) by {
+        ids_filtered(unsent, keep, waiting, kept, n);
+    }
+}
+
+/// `ids_written` for every counter.
+pub proof fn ids_all_written<M>(unsent: Seq<(M, Kind)>, waiting: Set<u64>, kept: Set<u64>)
+    requires
+        unsent.len() > 0,
+        kept.subset_of(match asked(unsent[0]) {
+            Some(id) => waiting.insert(id),
+            None => waiting,
+        }),
+    ensures
+        ids_fresh(unsent, waiting) ==> ids_fresh(unsent.drop_first(), kept),
+        forall|n: u64| ids_below(unsent, waiting, n) ==> #[trigger] ids_below(unsent.drop_first(), kept, n),
+{
+    ids_written(unsent, waiting, kept, 0);
+    assert forall|n: u64| ids_below(unsent, waiting, n) implies #[trigger] ids_below(unsent.drop_first(), kept, n) by {
+        ids_written(unsent, waiting, kept, n);
+    }
+}
+
+/// The first item goes out, and its id, if it asks, waits for an ack from now
+/// on. `kept` is what waits after that.
+pub proof fn ids_written<M>(unsent: Seq<(M, Kind)>, waiting: Set<u64>, kept: Set<u64>, next_id: u64)
+    requires
+        unsent.len() > 0,
+        kept.subset_of(match asked(unsent[0]) {
+            Some(id) => waiting.insert(id),
+            None => waiting,
+        }),
+    ensures
+        ids_fresh(unsent, waiting) ==> ids_fresh(unsent.drop_first(), kept),
+        ids_below(unsent, waiting, next_id) ==> ids_below(unsent.drop_first(), kept, next_id),
+{
+    let rest = unsent.drop_first();
+    assert forall|i: int| 0 <= i < rest.len() implies #[trigger] rest[i] == unsent[i + 1] by {}
+    if ids_fresh(unsent, waiting) {
+        assert forall|i: int, j: int| 0 <= i < j < rest.len() && asked(#[trigger] rest[i]) is Some
+            && asked(#[trigger] rest[j]) is Some implies asked(rest[i])->0 < asked(rest[j])->0 by {
+            assert(rest[i] == unsent[i + 1] && rest[j] == unsent[j + 1]);
+        }
+        assert forall|i: int, id: u64| 0 <= i < rest.len() && asked(#[trigger] rest[i]) is Some
+            && #[trigger] kept.contains(id) implies id < asked(rest[i])->0 by {
+            assert(rest[i] == unsent[i + 1]);
+            if asked(unsent[0]) is Some && id == asked(unsent[0])->0 {
+                assert(asked(unsent[0]) is Some && asked(unsent[i + 1]) is Some);
+            }
+        }
+    }
+    if ids_below(unsent, waiting, next_id) {
+        assert forall|i: int| 0 <= i < rest.len() && asked(#[trigger] rest[i]) is Some
+            implies asked(rest[i])->0 <= next_id by {
+            assert(rest[i] == unsent[i + 1]);
+        }
+        assert forall|id: u64| #[trigger] kept.contains(id) implies id <= next_id by {
+            if asked(unsent[0]) is Some && id == asked(unsent[0])->0 {
+                assert(asked(unsent[0]) is Some);
+            }
+        }
+    }
+}
+
+/// A new request asks with an id past every other.
+pub proof fn ids_accepted<M>(unsent: Seq<(M, Kind)>, waiting: Set<u64>, next_id: u64, item: (M, Kind), new_id: u64)
+    requires
+        ids_below(unsent, waiting, next_id),
+        new_id >= next_id,
+        asked(item) is Some ==> next_id < asked(item)->0 <= new_id,
+    ensures
+        ids_fresh(unsent, waiting) ==> ids_fresh(unsent.push(item), waiting),
+        ids_below(unsent.push(item), waiting, new_id),
+{
+    let out = unsent.push(item);
+    assert forall|i: int| 0 <= i < unsent.len() implies #[trigger] out[i] == unsent[i] by {}
+    assert(out[unsent.len() as int] == item);
+}
+
 // The server.
 
 /// The server answers CONNECT in the step that reads it, so between steps it

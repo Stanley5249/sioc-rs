@@ -11,6 +11,7 @@ use crate::packet::{DynAck, ServerPacket};
 use crate::parser::Decoded;
 use crate::spec::client::{self as spec, Client, In, Out, stays};
 use crate::spec::outside::ns_text;
+use crate::spec::protocol::socketio::{ids_below, ids_fresh};
 use crate::spec::shared::before;
 use crate::spec::wire;
 
@@ -176,6 +177,7 @@ impl<H, M, W> Name<H, M, W> {
             Wire::Connected { acks, .. } => all_left(acks),
             _ => true,
         }
+        &&& ids_fresh(self@.unsent, self.acks().dom())
         &&& self.socket is Some ==> reach(self.socket->0.handle) == match self@.wire {
             spec::Wire::Connected(connection) => Some(connection),
             _ => None,
@@ -187,6 +189,9 @@ impl<H, M, W> Name<H, M, W> {
         &&& self@ == after
         &&& self.ns == old.ns
         &&& old.wf() ==> self.wf()
+        // No id of a request comes from a step of the name alone.
+        &&& forall|n: u64| ids_below(old@.unsent, old.acks().dom(), n)
+            ==> #[trigger] ids_below(self@.unsent, self.acks().dom(), n)
         &&& self.socket is Some ==> old.socket is Some
             && inbox(self.socket->0.handle) == inbox(old.socket->0.handle)
         &&& self.socket is None && old.socket is Some ==> ended(old.socket->0.handle)
@@ -194,6 +199,14 @@ impl<H, M, W> Name<H, M, W> {
 }
 
 pub(crate) type Names<H, M, W> = Seq<Name<H, M, W>>;
+
+/// No name asks with an id past the counter.
+pub(crate) open spec fn ids_all_below<H, M, W>(names: Names<H, M, W>, next_id: u64) -> bool {
+    forall|i| 0 <= i < names.len() ==> {
+        let name = #[trigger] names[i];
+        ids_below(name@.unsent, name.acks().dom(), next_id)
+    }
+}
 
 pub(crate) type Held = Option<(ByteString, ServerPacket)>;
 
@@ -278,6 +291,7 @@ impl<H, M, W> Core<H, M, W> {
             let name = #[trigger] self.names@[i];
             name.wf() && !name@.is_over()
         }
+        &&& ids_all_below(self.names@, self.next_id)
         &&& self.engine is Open || at_rest(self.names@)
         &&& holds(self.names@, self.held)
         &&& self.shut_down ==> self.names@.len() == 0
@@ -308,6 +322,7 @@ impl<H, M, W> Core<H, M, W> {
             let name = #[trigger] self.names@[i];
             name.wf() && (i == at || !name@.is_over())
         }
+        &&& ids_all_below(self.names@, self.next_id)
         &&& self.engine is Open || at_rest(self.names@)
         &&& holds(self.names@, self.held) || is_at(self.names@, ns_text((self.held->0).0), at)
     }
@@ -608,6 +623,8 @@ pub(crate) proof fn changed_one<H, M, W>(new: Core<H, M, W>, old: Core<H, M, W>,
         new.names@ == old.names@.update(at, new.names@[at]),
         new.names@[at].ns == old.names@[at].ns,
         new.names@[at].wf(),
+        ids_below(new.names@[at]@.unsent, new.names@[at].acks().dom(), new.next_id),
+        new.next_id >= old.next_id,
         new.held == old.held,
         new.shut_down == old.shut_down,
         new.engine == old.engine,
@@ -738,6 +755,53 @@ pub(crate) proof fn swept<H, M, W>(
     }
 }
 
+/// Removing a name leaves the ids of the others alone.
+proof fn tidied_ids<H, M, W>(new: Core<H, M, W>, old: Core<H, M, W>, at: int)
+    requires
+        old.changed(at),
+        new.next_id >= old.next_id,
+        new.names@ == if old.names@[at]@.is_over() { old.names@.remove(at) } else { old.names@ },
+    ensures
+        ids_all_below(new.names@, new.next_id),
+{
+    assert forall|i| 0 <= i < new.names@.len() implies {
+        let name = #[trigger] new.names@[i];
+        ids_below(name@.unsent, name.acks().dom(), new.next_id)
+    } by {
+        let j = if old.names@[at]@.is_over() && i >= at { i + 1 } else { i };
+        assert(new.names@[i] == old.names@[j]);
+        let name = old.names@[j];
+        assert(ids_below(name@.unsent, name.acks().dom(), old.next_id));
+    }
+}
+
+/// `tidy` changes nothing that a name shows.
+/// What `tidy` leaves of the names.
+proof fn tidied_wf<H, M, W>(new: Core<H, M, W>, old: Core<H, M, W>, at: int)
+    requires
+        old.changed(at),
+        new.same_but_names(old),
+        new.held == old.held_after(at),
+        new.names@ == if old.names@[at]@.is_over() { old.names@.remove(at) } else { old.names@ },
+    ensures
+        new.wf(),
+        in_order(new.names@, old.names@),
+        old.names@[at]@.is_over() ==> forall|ns, i| i != at && #[trigger] is_at(old.names@, ns, i)
+            ==> is_at(new.names@, ns, if i < at { i } else { i - 1 }),
+{
+    hide(in_order);
+    broadcast use {found, state_found, missing, over_is_new};
+
+    let name = ns_text(old.names@[at].ns);
+    assert(is_at(old.names@, name, at));
+    tidied_ids(new, old, at);
+    if old.names@[at]@.is_over() {
+        removed(new.names@, old.names@, at);
+    } else {
+        assert(in_order(new.names@, old.names@)) by { reveal(in_order); }
+    }
+}
+
 /// `tidy` changes nothing that a name shows.
 pub(crate) proof fn tidied<H, M, W>(new: Core<H, M, W>, old: Core<H, M, W>, at: int)
     requires
@@ -754,14 +818,16 @@ pub(crate) proof fn tidied<H, M, W>(new: Core<H, M, W>, old: Core<H, M, W>, at: 
             ==> is_at(new.names@, ns, if i < at { i } else { i - 1 }),
 {
     hide(in_order);
+    hide(Core::wf);
+    hide(ids_fresh);
+    hide(ids_all_below);
     broadcast use {found, state_found, missing, over_is_new};
 
+    tidied_wf(new, old, at);
     let name = ns_text(old.names@[at].ns);
     assert(is_at(old.names@, name, at));
     if old.names@[at]@.is_over() {
         removed(new.names@, old.names@, at);
-    } else {
-        assert(in_order(new.names@, old.names@)) by { reveal(in_order); }
     }
     assert forall|ns| #![trigger new.at(ns)] #![trigger new.arrivals(ns)]
         new.at(ns) == old.at(ns) && new.arrivals(ns) == old.arrivals(ns) by {
@@ -810,6 +876,8 @@ pub(crate) proof fn delivered<H, M, W>(new: Core<H, M, W>, old: Core<H, M, W>, a
         new.names@[at].ns == old.names@[at].ns,
         new.names@[at].wf(),
         new.names@[at]@ == old.names@[at]@,
+        forall|n: u64| ids_below(old.names@[at]@.unsent, old.names@[at].acks().dom(), n)
+            ==> #[trigger] ids_below(new.names@[at]@.unsent, new.names@[at].acks().dom(), n),
         new.held is Some ==> ns_text((new.held->0).0) == ns_text(old.names@[at].ns) && old.names@[at].socket is Some,
     ensures
         new.wf(),
@@ -825,6 +893,7 @@ pub(crate) proof fn delivered<H, M, W>(new: Core<H, M, W>, old: Core<H, M, W>, a
 {
     broadcast use {found, state_found};
 
+    assert(ids_below(new.names@[at]@.unsent, new.names@[at].acks().dom(), old.next_id));
     changed_one(Core { held: None, ..new }, old, at);
     assert forall|ns| ns != ns_text(old.names@[at].ns) implies #[trigger] new.arrivals(ns) == old.arrivals(ns) by {
         held_elsewhere(new.names@, new.held, ns);
