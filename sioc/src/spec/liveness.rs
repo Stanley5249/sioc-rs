@@ -19,6 +19,8 @@ pub enum Duty {
     Deliver,
     /// The server reads on, however much it sends.
     Serve,
+    /// The server answers CONNECT.
+    Answer,
     Forget,
     Receipt,
 }
@@ -29,6 +31,7 @@ impl Duty {
             Duty::Write => s.client.ready(),
             Duty::Deliver => s.down.len() > 0,
             Duty::Serve => s.up.len() > 0,
+            Duty::Answer => s.member is Asking,
             Duty::Forget => s.member is Leaving,
             Duty::Receipt => s.client.wire is Disconnecting && s.member is Done,
         }
@@ -39,6 +42,7 @@ impl Duty {
             Duty::Write => label is Write,
             Duty::Deliver => label is Deliver,
             Duty::Serve => label is Serve,
+            Duty::Answer => label is Answer,
             Duty::Forget => label is Forget,
             Duty::Receipt => label is Receipt && s.acknowledges(label->Receipt_0),
         }
@@ -119,7 +123,13 @@ pub open spec fn in_unsent(s: State, number: nat, k: int) -> bool {
 /// How far the name is from a confirmed connection.
 pub open spec fn distance(s: State) -> (nat, int) {
     let (up, down) = (s.up.len() as int, s.down.len() as int);
-    let answer = if up > 0 { 2 * up + down } else { 1 + choose|k| answer_at(s, k) };
+    let answer = if up > 0 {
+        2 * up + down + 1
+    } else if s.member is Asking {
+        down + 2
+    } else {
+        1 + choose|k| answer_at(s, k)
+    };
     match s.client.wire {
         Wire::Abandoned => (5, answer),
         Wire::Flushing(rest) => (4, rest.len() as int),
@@ -140,6 +150,8 @@ pub open spec fn approach(s: State) -> Duty {
         Duty::Write
     } else if s.up.len() > 0 {
         Duty::Serve
+    } else if s.member is Asking {
+        Duty::Answer
     } else if !(s.client.wire is Disconnecting) {
         Duty::Deliver
     } else if s.member is Leaving {
@@ -182,6 +194,7 @@ proof fn answered(s: State)
         s.inv(),
         s.client.wire is Connecting || s.client.wire is Abandoned,
         s.up.len() == 0,
+        !(s.member is Asking),
     ensures
         exists|k| answer_at(s, k),
         forall|j, k| answer_at(s, j) && answer_at(s, k) ==> j == k,
@@ -212,7 +225,8 @@ proof fn approaches(s: State, label: Label)
 {
     let next = s.next(label);
     inv_next(s, label);
-    let waits = |s: State| (s.client.wire is Connecting || s.client.wire is Abandoned) && s.up.len() == 0;
+    let waits = |s: State| (s.client.wire is Connecting || s.client.wire is Abandoned) && s.up.len() == 0
+        && !(s.member is Asking);
     if waits(s) {
         answered(s);
         let k = choose|k| answer_at(s, k);
@@ -313,7 +327,7 @@ proof fn owes(s: State, goal: Goal)
         plan(s, goal).0.1 >= 0,
         plan(s, goal).1.is_owed(s),
 {
-    if (s.client.wire is Connecting || s.client.wire is Abandoned) && s.up.len() == 0 {
+    if (s.client.wire is Connecting || s.client.wire is Abandoned) && s.up.len() == 0 && !(s.member is Asking) {
         answered(s);
     }
     if goal is Arrives {

@@ -38,6 +38,8 @@ pub enum Down {
 /// The server's side of the name.
 pub enum Member {
     Absent,
+    /// The server read CONNECT from this socket and has not answered yet.
+    Asking(u64),
     /// The server ended the name, so packets for it can still arrive.
     Ended,
     Joined(u64),
@@ -79,8 +81,10 @@ pub enum Label {
     Deliver(u64),
     Receipt(u64),
     Lose,
-    // The server.
-    Serve { accept: bool },
+    // The server. It reads the next packet, and answers CONNECT in a step of
+    // its own, so it can answer one name while it reads for another.
+    Serve,
+    Answer { accept: bool },
     Forget,
     Kick,
     Push,
@@ -125,6 +129,14 @@ impl State {
         self.client.wire is Disconnecting && self.client.wire->Disconnecting_0 <= receipt
     }
 
+    /// R1, which the theorems assume of the server and the engine: a receipt
+    /// that covers the DISCONNECT the client waits for comes only once the
+    /// server is done with it. No protocol rule says so, so `docs/spec.md` says
+    /// why each server keeps it.
+    pub open spec fn assumed_receipt(self, receipt: u64) -> bool {
+        self.acknowledges(receipt) ==> self.member is Done
+    }
+
     pub open spec fn enabled(self, label: Label) -> bool {
         match label {
             Label::Connect(id) => self.client.socket is None && id > self.last,
@@ -134,10 +146,10 @@ impl State {
             Label::Write(_) => self.client.ready(),
             Label::Deliver(connection) => self.down.len() > 0
                 && (self.down.first() is Connect ==> connection > self.connection),
-            // Assumed of the server and the engine, see `docs/spec.md`.
-            Label::Receipt(receipt) => self.acknowledges(receipt) ==> self.member is Done,
+            Label::Receipt(receipt) => self.assumed_receipt(receipt),
             Label::Lose => true,
-            Label::Serve { .. } => self.up.len() > 0,
+            Label::Serve => self.up.len() > 0,
+            Label::Answer { .. } => self.member is Asking,
             Label::Forget => self.member is Leaving,
             Label::Kick | Label::Push => self.member is Joined,
         }
@@ -192,18 +204,10 @@ impl State {
                 calm: false,
                 ..self
             },
-            Label::Serve { accept } => {
+            Label::Serve => {
                 let up = self.up.drop_first();
                 match self.up.first() {
-                    Up::Connect(s) if accept =>
-                        State { up, member: Member::Joined(s), down: self.down.push(Down::Connect(s)), ..self },
-                    Up::Connect(s) => State {
-                        up,
-                        member: Member::Absent,
-                        down: self.down.push(Down::Refuse(s)),
-                        calm: false,
-                        ..self
-                    },
+                    Up::Connect(s) => State { up, member: Member::Asking(s), ..self },
                     Up::Msg(msg) => State { up, served: msg.number + 1, ..self },
                     Up::Disconnect => State {
                         up,
@@ -213,6 +217,14 @@ impl State {
                         },
                         ..self
                     },
+                }
+            },
+            Label::Answer { accept } => {
+                let s = self.member->Asking_0;
+                if accept {
+                    State { member: Member::Joined(s), down: self.down.push(Down::Connect(s)), ..self }
+                } else {
+                    State { member: Member::Absent, down: self.down.push(Down::Refuse(s)), calm: false, ..self }
                 }
             },
             Label::Forget => State { member: Member::Done, ..self },

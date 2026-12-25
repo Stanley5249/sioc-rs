@@ -13,6 +13,7 @@ use {
     super::proof::*,
     crate::spec::client::{self as spec, Client},
     crate::spec::outside::*,
+    crate::spec::protocol::socketio::{asked, ids_all_filtered, ids_all_written},
     crate::spec::wire,
     vstd::prelude::*,
     vstd::std_specs::btree::btree_map_wf,
@@ -212,7 +213,10 @@ impl<H: Handle, M, W: Waiter> Name<H, M, W> {
     /// The session ended. Events that never left go out on the next one.
     #[cfg_attr(verus_only, verus_spec(requires old(self).wf(), ensures final(self).step(*old(self), old(self)@.lose())))]
     fn lose(&mut self) {
-        proof! { lemma_valid(old(self)@); }
+        proof! {
+            lemma_valid(old(self)@);
+            ids_all_filtered(old(self)@.unsent, spec::stays(), old(self).acks().dom(), Set::empty());
+        }
         self.wire = Wire::Idle;
         if let Some(socket) = &mut self.socket {
             drop_replies(&mut socket.unsent);
@@ -237,9 +241,20 @@ impl<H: Handle, M, W: Waiter> Name<H, M, W> {
             }
             (Wire::Connected { acks, crowd, .. }, Some(socket)) => {
                 let (message, kind) = socket.unsent.pop_front()?;
+                proof_decl! { let ghost before = acks@; }
                 if let Kind::Request(id, waiter) = kind {
+                    // SIO-B5: the id is new, so no waiter gets replaced.
+                    proof! { assert(asked(old(self)@.unsent[0]) == Some(id) && !before.dom().contains(id)); }
                     register(acks, crowd, id, waiter);
+                    proof! {
+                        assert forall|other: u64| #[trigger] acks@.dom().contains(other) implies before.dom().insert(id).contains(other) by {
+                            if other != id {
+                                assert(acks@.remove(id).dom().contains(other));
+                            }
+                        }
+                    }
                 }
+                proof! { ids_all_written(old(self)@.unsent, before.dom(), acks@.dom()); }
                 Some(Write::Message(message))
             }
             (Wire::Flushing(messages), _) => {

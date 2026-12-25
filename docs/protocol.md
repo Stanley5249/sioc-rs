@@ -55,7 +55,7 @@ A new revision of either document needs a new pin here and a check of every row.
 | SIO-B1 | both | MAY | Several namespaces share one connection. | Connection to a namespace, line 130 | A1 |
 | SIO-B2 | both | Prose | Data flows only once the namespace is connected. We read it as: a side sends EVENT, ACK or DISCONNECT only while it holds the namespace as connected. | Sending and receiving data, line 164 | `client_keeps_its_side`, `server_may_send` |
 | SIO-B3 | both | MUST | An EVENT holds a non-empty array, and the receiver closes the connection otherwise. | Sending and receiving data, line 176 | `parser::decode`, C4 |
-| SIO-B4 | both | MAY | An EVENT may carry an id to ask for an ack. | Acknowledgement, line 200 | P3 |
-| SIO-B5 | both | MUST | The receiver of an id answers with an ACK that carries the same id. | Acknowledgement, line 211 | P3, passed to the application |
+| SIO-B4 | both | MAY | An EVENT may carry an id to ask for an ack. | Acknowledgement, line 200 | P3, `ids_fresh` |
+| SIO-B5 | both | MUST | The receiver of an id answers with an ACK that carries the same id. | Acknowledgement, line 211 | P3, `ids_never_shared`, passed to the application |
 | SIO-B6 | both | MUST | An ACK holds an array, possibly empty. | Acknowledgement, line 213 | `parser::decode`, C4 |
 | SIO-B7 | both | MAY | Either side ends a namespace with DISCONNECT at any time, and nothing answers it. | Disconnection from a namespace, line 245 | P2, C3, `server_may_send` |
