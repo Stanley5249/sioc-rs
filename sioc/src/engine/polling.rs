@@ -572,4 +572,68 @@ mod tests {
         let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
         socket.write_all((head + body).as_bytes()).await
     }
+
+    /// The answer to a POST waits behind a few rounds of room at most, though
+    /// room is ready every time. With a fixed order it would wait until Tokio
+    /// stops the task for its budget.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_passes_room_that_is_always_ready() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        use super::super::session::Signal;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let mut http = Http::new(&config(&url, 4), "1").unwrap();
+        // Room at the manager is free every time, as nobody holds the permit.
+        let (server_tx, _server_rx) = mpsc::channel(1);
+        let (_client_tx, client_rx) = mpsc::channel(1);
+        let mut ports = Ports {
+            server_tx,
+            client_rx,
+            receipts_tx: watch::channel(0).0,
+            timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
+        };
+        let answered = Arc::new(AtomicBool::new(false));
+        let server = tokio::spawn({
+            let answered = answered.clone();
+            async move {
+                let mut post = accept(&listener, "POST").await;
+                expect_post(&mut post, "4x").await;
+                answer(&mut post, "ok").await;
+                answered.store(true, Ordering::Release);
+                post
+            }
+        });
+        http.post("4x".into());
+        let wants = Wants {
+            room: true,
+            take: false,
+            send: false,
+            until: None,
+        };
+        let (mut counting, mut rooms) = (false, 0);
+        let waits = async {
+            loop {
+                if !counting && answered.load(Ordering::Acquire) {
+                    // Let the answer reach the request before counting.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    counting = true;
+                }
+                match http.next(&mut ports, &wants).await {
+                    Polled::Signal(Signal::Room) => rooms += usize::from(counting),
+                    Polled::Posted(answer) => break assert_eq!(&answer.unwrap()[..], b"ok"),
+                    _ => panic!("only room and the POST are ready"),
+                }
+            }
+        };
+        let passed = tokio::time::timeout(Duration::from_secs(5), waits).await;
+        assert!(passed.is_ok(), "the answer never passed the room");
+        assert!(
+            rooms < 64,
+            "the answer waited behind {rooms} rounds of room"
+        );
+        drop(server.await.unwrap());
+    }
 }
