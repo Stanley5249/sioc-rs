@@ -1,8 +1,8 @@
 # Specification
 
-What `sioc` promises about connections and namespaces, and how each promise is checked. The sources are the [Socket.IO protocol](https://socket.io/docs/v4/socket-io-protocol/), the [Engine.IO protocol](https://socket.io/docs/v4/engine-io-protocol/), the behavior of released servers and our own design decisions, in that order.
+What `sioc` promises about connections and namespaces, and how each promise is checked. The sources are the [protocol rules](protocol.md), pinned to one revision of the Socket.IO and Engine.IO documents, the behavior of released servers and our own design decisions, in that order.
 
-- A protocol requirement (P) comes from the two documents. We trade it for nothing but the differences listed below.
+- A protocol requirement (P) comes from the two documents, and its row names the rules of [`protocol.md`](protocol.md) that it keeps. We trade it for nothing but the differences listed below.
 - A compatibility choice (C) is stricter than the documents, because a released server needs it.
 - An application policy (A) is our decision. The protocol would allow another one.
 
@@ -12,12 +12,12 @@ The last column names the theorem in [`rules.rs`](../sioc/src/spec/rules.rs) or 
 
 | Id | Rule | Shown by |
 | --- | --- | --- |
-| P1 | A namespace starts with CONNECT, and the server answers it before anything else goes out for that namespace. | `server_gets_what_fits` |
-| P2 | Nothing follows DISCONNECT until the next CONNECT. | `server_gets_what_fits` |
-| P3 | An ack resolves the request with its id, and no other. | `Core::receive`, `Core::next_message` |
-| P4 | Attachments directly follow the packet that announces them. | `Decoder::add`, `Session::take`, `websocket::run`, `polling::run` |
-| P5 | A ping gets a pong, and pings that arrive together may share one. A session ends when no ping came for `pingInterval + pingTimeout`. | `Session::new`, `Session::on_packet`, `Session::wants`, tests |
-| P6 | Polling has at most one GET and one POST in flight, and an upgrade loses no packet. | `Http::get`, `Http::post`, `polling::run`, `Session::upgrade` |
+| P1 | A namespace starts with CONNECT, and the server answers it before anything else goes out for that namespace (SIO-C1, SIO-B2). | `server_gets_what_fits` |
+| P2 | Nothing follows DISCONNECT until the next CONNECT (SIO-B7). | `server_gets_what_fits` |
+| P3 | An ack resolves the request with its id, and no other (SIO-B5). | `Core::receive`, `Core::next_message` |
+| P4 | Attachments directly follow the packet that announces them (SIO-F3). | `Decoder::add`, `Session::take`, `websocket::run`, `polling::run` |
+| P5 | A ping gets a pong, and pings that arrive together may share one. A session ends when no ping came for `pingInterval + pingTimeout` (EIO-C6, EIO-C7). | `Session::new`, `Session::on_packet`, `Session::wants`, tests |
+| P6 | Polling has at most one GET and one POST in flight, and an upgrade loses no packet (EIO-C3, EIO-C4, EIO-C9). | `Http::get`, `Http::post`, `polling::run`, `Session::upgrade` |
 | C1 | CONNECT for a name waits until the server has processed the DISCONNECT before it, because Node closes the connection otherwise. | `server_gets_what_fits` |
 | C2 | A reply goes only to the connection that asked, because some servers count ack ids per connection. | `server_gets_what_fits`, `Core::reply` |
 | C3 | Once the client reads that the server ended a namespace, it sends nothing more for the old socket. | `server_gets_what_fits` |
@@ -57,20 +57,21 @@ A7 leaves the pace to the application. Behind a full receiver the queues fill up
    - The model: [`session.rs`](../sioc/src/spec/session.rs) puts such a client in front of a server that may refuse, end or defer at any time, on a connection that may fail at any time. [`shared.rs`](../sioc/src/spec/shared.rs) lets any number of them share the connection. The theorems hold for queues and runs of any length.
    - The link between the two: `follows` in [`link.rs`](../sioc/src/spec/link.rs) says that whatever happens to the core under its lock is a run of the model, and that the engine gets the packet that the model sends. So what the theorems say about safety holds for every run of the core. The ones about what happens in the end also need the [assumptions](#assumptions).
    - The handles: `connect`, `emit`, `acknowledge`, `disconnect` and a dropped client change the core only as one step of the application would, and never the part of the driver.
-   - The packets: [`wire.rs`](../sioc/src/spec/wire.rs) gives the text of a Socket.IO packet. The encoder writes that text, and the decoder accepts only text of that form that a server may send: an event or ack is an array with the attachments it names, an event has a name that Socket.IO does not keep, and DISCONNECT carries nothing. A theorem says that reading undoes writing for a frame that `Frame::valid` allows.
+   - The packets: [`wire.rs`](../sioc/src/spec/wire.rs) gives the text of a Socket.IO packet. The encoder writes that text, and the decoder accepts only text of that form that a server may send: an event or ack is an array with the attachments it names, an event has a name that Socket.IO does not keep, and DISCONNECT carries nothing. A theorem says that reading undoes writing, and `Payload::into_message` writes a frame that it covers in every namespace that `is_namespace` allows.
+   - The protocol: [`protocol/socketio.rs`](../sioc/src/spec/protocol/socketio.rs) states the rules of both sides for one namespace. `client_keeps_its_side`, `client_hears_anything` and `client_acts_alone` show that the client keeps SIO-C1 and SIO-B2 whatever it hears, so this guarantee needs no assumption about the server. `model_server_keeps_its_side`, `protocol_server_is_modeled` and `world_server_is_modeled` show that the server of the model takes exactly the steps that SIO-S1, SIO-B2 and SIO-B7 allow, apart from ACK. `rules_allow_an_exchange` shows that both sides can keep the rules with data on the wire. Verus also refuses any panic that some input could reach in the code that it proves.
    - The engine: [`engine.rs`](../sioc/src/spec/engine.rs) keeps a log of each channel and connection. At every step of both loops, what was read is with the manager or waits for room there, unless the manager is gone, and what was taken from the manager is with the server or waits in the [`Session`](../sioc/src/engine/session.rs), all in order. While the WebSocket loop waits, it flushes what the socket still holds.
 2. **Loom exhausts** the interleavings of the real core, its lock and its wakeups for up to two threads in [`wake.rs`](../sioc/src/manager/wake.rs).
 3. **Tests compare** the real driver and handles with the proved core, for every script of five actions, in [`conformance.rs`](../sioc/src/manager/conformance.rs). In [`faults.rs`](../sioc/tests/integration/e2e/faults.rs) a relay cuts, stalls and splits the connections to a real server, and the client must recover with A2, A5 and A7 intact. The other tests cover the public handles, time and real servers.
 
 ## Assumptions
 
-- A receipt means that the server has processed every message up to that one. The answer to a POST and the Pong after a WebSocket Ping mean this on servers that handle packets in order.
+- A receipt means that the server has processed every message up to that one. The answer to a POST and the Pong after a WebSocket Ping mean this on servers that handle packets in order. No protocol rule says so, so each [profile](profiles/) says why its server does it. Without it, `step_receipt` in [`invariant.rs`](../sioc/src/spec/invariant.rs) and `progress_ends` fail, so C1 and A8 rest on it.
 - A connection keeps the order of what each side sends, and the client reaches the server again in the end.
 - The application goes on reading each receiver, or drops it.
 - The server keeps reading, however much it sends. In the end it answers CONNECT and is done with DISCONNECT.
 - Tokio runs the driver again after a wakeup. Its channels, `Notify`, semaphores and `select!` do what they document.
 - The lock lets in one change at a time, and each finds the core as the last one left it.
-- The server and the network act like the server of the model. A packet that is not an ack is the next one that this server sends, and a receipt is one that the model allows. `Change::honest` in [`link.rs`](../sioc/src/spec/link.rs) states this. Against another server only the contracts of `Core::receive` hold, which ignore a packet out of place.
+- The server keeps the server rules of [`protocol.md`](protocol.md), over a connection that keeps EIO-T1. `Change::honest` in [`link.rs`](../sioc/src/spec/link.rs) asks that a packet other than an ack is the next one from the server of the model, and that a receipt is one that the model allows. The theorems of the protocol show that this server takes exactly the steps that the rules allow, so `Change::honest` adds only the receipt above. Against a server that breaks the rules, the client's side of the protocol still holds, and `Core::receive` ignores a packet out of place.
 - The functions marked `external_body` do what their contracts say, together with the helpers marked `external` that they call. Most sit in [`engine/io.rs`](../sioc/src/engine/io.rs), [`manager/io.rs`](../sioc/src/manager/io.rs) and [`text.rs`](../sioc/src/text.rs), are a few lines long and only call another crate. The few that also decide something, such as which direction of a WebSocket goes first, have a test that fails with a wrong decision. [`trusted.txt`](../sioc/tests/fixtures/trusted.txt) lists all of them and names that test, together with the contracts of other crates and the axioms below. A test compares the list with the sources, so nothing becomes trusted without a new line there.
 - Verus, its standard library and the compiler are sound, and [`outside.rs`](../sioc/src/spec/outside.rs) describes the types of other crates correctly. Its contracts repeat what the documentation of those crates says, or promise nothing about the result. The axioms in `sioc/src/spec` give a meaning to a name that only the proofs use, or say how Rust reads a `u64` and that a text takes at most `isize::MAX` bytes.
 
@@ -81,6 +82,5 @@ A7 leaves the pace to the application. Behind a full receiver the queues fill up
 - Panics in other crates. A contract says what a call does once it returns, and tests check that no task panics.
 - Cancellation. The contract of an async function speaks of the moment it returns. A future that is dropped while it waits, such as a losing branch of `select!`, never gets there, and no proof says what it leaves behind. The [conventions](conventions.md#code) ask for cancel-safe branches, and tests cover the handles.
 - JSON. `serde_json` decides what an array, a name and a placeholder are.
-- That a server reads back what the client wrote. `round_trip` needs `Frame::valid`, but no contract says that `Payload::into_message` writes a valid frame.
 - That the decoder accepts every packet of the right form. `decode` only promises what a packet that it accepts says, so tests cover what it refuses.
 - Typed payloads, the builders, `listen` and the derive macros are tested only. They follow common patterns. Their tests do not check the value of every default, such as the handshake timeout.

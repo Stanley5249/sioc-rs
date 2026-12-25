@@ -5,6 +5,7 @@
 | File | What it holds |
 | --- | --- |
 | [Specification](docs/spec.md) | What the client promises, and how each promise is checked |
+| [Protocol rules](docs/protocol.md) | The rule ids of the protocol documents at a pinned revision, by party |
 | [Design](docs/design.md) | How the client works now |
 | [Decisions](docs/decisions.md) | What was chosen over what, and when to revisit it |
 | [Conventions](docs/conventions.md) | How to write code, tests and documentation |
