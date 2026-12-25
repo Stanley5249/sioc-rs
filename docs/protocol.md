@@ -28,7 +28,7 @@ A new revision of either document needs a new pin here and a check of every row.
 | EIO-C2 | client | MUST | The session starts with an HTTP GET. | Handshake, line 170 | `polling::handshake` |
 | EIO-C3 | client | MUST NOT | At most one POST is active. | HTTP long-polling, line 106 | P6 |
 | EIO-C4 | client | MUST NOT | At most one GET is active. | HTTP long-polling, line 129 | P6 |
-| EIO-C5 | client | MUST NOT | At most one WebSocket is open for a session. | WebSocket, line 147 | P6, `polling::run`, tests |
+| EIO-C5 | client | MUST NOT | At most one WebSocket is open for a session. | WebSocket, line 147 | P6, `Http::probe`, `a_session_opens_at_most_one_websocket` |
 | EIO-C6 | client | Prose | A ping gets a pong within `pingTimeout`. We read it as one pong for the pings of one window. | Heartbeat, line 237 | P5 |
 | EIO-C7 | client | SHOULD | The session ends when no ping came within `pingInterval + pingTimeout`. | Heartbeat, line 241 | P5 |
 | EIO-C8 | client | SHOULD | A session starts with polling and then upgrades. | Upgrade, line 245 | `Transport` |
