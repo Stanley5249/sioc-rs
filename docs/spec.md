@@ -1,8 +1,8 @@
 # Specification
 
-What `sioc` promises about connections and namespaces, and how each promise is checked. The sources are the [Socket.IO protocol](https://socket.io/docs/v4/socket-io-protocol/), the [Engine.IO protocol](https://socket.io/docs/v4/engine-io-protocol/), the behavior of released servers and our own design decisions, in that order.
+What `sioc` promises about connections and namespaces, and how each promise is checked. The sources are the [protocol rules](protocol.md), pinned to one revision of the Socket.IO and Engine.IO documents, the behavior of released servers and our own design decisions, in that order.
 
-- A protocol requirement (P) comes from the two documents. We trade it for nothing but the differences listed below.
+- A protocol requirement (P) comes from the two documents, and its row names the rules of [`protocol.md`](protocol.md) that it keeps. We trade it for nothing but the differences listed below.
 - A compatibility choice (C) is stricter than the documents, because a released server needs it.
 - An application policy (A) is our decision. The protocol would allow another one.
 
@@ -12,12 +12,12 @@ The last column names the theorem in [`rules.rs`](../sioc/src/spec/rules.rs) or 
 
 | Id | Rule | Shown by |
 | --- | --- | --- |
-| P1 | A namespace starts with CONNECT, and the server answers it before anything else goes out for that namespace. | `server_gets_what_fits` |
-| P2 | Nothing follows DISCONNECT until the next CONNECT. | `server_gets_what_fits` |
-| P3 | An ack resolves the request with its id, and no other. | `Core::receive`, `Core::next_message` |
-| P4 | Attachments directly follow the packet that announces them. | `Decoder::add`, `Session::take`, `websocket::run`, `polling::run` |
-| P5 | A ping gets a pong, and pings that arrive together may share one. A session ends when no ping came for `pingInterval + pingTimeout`. | `Session::new`, `Session::on_packet`, `Session::wants`, tests |
-| P6 | Polling has at most one GET and one POST in flight, and an upgrade loses no packet. | `Http::get`, `Http::post`, `polling::run`, `Session::upgrade` |
+| P1 | A namespace starts with CONNECT, and the server answers it before anything else goes out for that namespace (SIO-C1, SIO-B2). | `server_gets_what_fits` |
+| P2 | Nothing follows DISCONNECT until the next CONNECT (SIO-B7). | `server_gets_what_fits` |
+| P3 | An ack resolves the request with its id, and no other (SIO-B5). | `Core::receive`, `Core::next_message` |
+| P4 | Attachments directly follow the packet that announces them (SIO-F3). | `Decoder::add`, `Session::take`, `websocket::run`, `polling::run` |
+| P5 | A ping gets a pong, and pings that arrive together may share one. A session ends when no ping came for `pingInterval + pingTimeout` (EIO-C6, EIO-C7). | `Session::new`, `Session::on_packet`, `Session::wants`, tests |
+| P6 | Polling has at most one GET and one POST in flight, and an upgrade loses no packet (EIO-C3, EIO-C4, EIO-C9). | `Http::get`, `Http::post`, `polling::run`, `Session::upgrade` |
 | C1 | CONNECT for a name waits until the server has processed the DISCONNECT before it, because Node closes the connection otherwise. | `server_gets_what_fits` |
 | C2 | A reply goes only to the connection that asked, because some servers count ack ids per connection. | `server_gets_what_fits`, `Core::reply` |
 | C3 | Once the client reads that the server ended a namespace, it sends nothing more for the old socket. | `server_gets_what_fits` |
