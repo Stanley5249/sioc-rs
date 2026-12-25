@@ -47,6 +47,7 @@ fn trusted(text: &str) -> Vec<String> {
     let mut names = Vec::new();
     let mut owner = "";
     let mut is_marked = false;
+    let mut is_unbounded = false;
     for line in text.lines() {
         if let Some(name) = implemented(line) {
             owner = name;
@@ -70,20 +71,30 @@ fn trusted(text: &str) -> Vec<String> {
                 "a proof must not skip a step: {code}"
             );
         }
-        is_marked |= code.contains("external_body") || code.contains("verifier::external)");
-        if let Some(name) = word_after(code, "fn ").filter(|_| is_marked) {
+        is_marked |= code.contains("external_body")
+            || code.contains("verifier::external)")
+            || code.contains("verifier::external]");
+        is_unbounded |= code.contains("exec_allows_no_decreases_clause");
+        if let Some(name) = word_after(code, "fn ").filter(|_| is_marked || is_unbounded) {
             let path = if owner.is_empty() {
                 name.into()
             } else {
                 format!("{owner}::{name}")
             };
-            names.push(path);
+            if is_unbounded {
+                names.push(format!("loop {path}"));
+            }
+            if is_marked {
+                names.push(path);
+            }
             is_marked = false;
+            is_unbounded = false;
         } else if ["struct ", "enum "]
             .iter()
             .any(|item| word_after(code, item).is_some())
         {
             is_marked = false;
+            is_unbounded = false;
         }
     }
     names
@@ -122,7 +133,7 @@ fn every_trusted_item_is_listed_with_what_checks_it() {
     for check in checks.iter().flat_map(|checks| checks.split(", ")) {
         let is_test = tests.contains(&format!("fn {check}()"));
         assert!(
-            is_test || ["plain", "documented", "named"].contains(&check),
+            is_test || ["plain", "documented", "named", "waits"].contains(&check),
             "no test has the name {check}"
         );
     }

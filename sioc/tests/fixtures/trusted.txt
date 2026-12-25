@@ -6,6 +6,8 @@
 # documented  The contract repeats what the documentation of another crate says,
 #             or promises nothing about the result.
 # named       The axiom gives a meaning to a name that only the proofs use.
+# waits       The loop may run forever, so Verus proves no end. The design
+#             lists what ends each wait.
 
 client.rs SocketBuilder::namespace = plain
 client.rs SocketBuilder::auth = what_a_server_would_close_over_never_reaches_the_shared_engine
@@ -38,8 +40,14 @@ engine/io.rs ping = messages_pings_and_close_cross_the_websocket
 engine/io.rs pong = messages_pings_and_close_cross_the_websocket
 engine/io.rs warn = plain
 engine/mod.rs Transport::url = polling_and_upgrade_share_security_and_replace_protocol_parameters
+engine/polling.rs loop poll = waits
+engine/websocket.rs loop first = waits
+engine/websocket.rs loop exchange = waits
 manager/backoff.rs share = jitter_stays_within_the_factor, a_factor_outside_0_to_1_means_no_jitter
 manager/core.rs prune = abandoned_requests_do_not_pile_up
+manager/driver.rs loop Session::next = waits
+manager/driver.rs loop Io::next = waits
+manager/driver.rs loop run = waits
 manager/io.rs Lock::new = plain
 manager/io.rs Lock::with = a_reply_belongs_to_one_client_even_with_the_same_namespace
 manager/io.rs wait = a_panic_of_the_engine_reaches_join
