@@ -79,6 +79,7 @@ A7 leaves the pace to the application. Behind a full receiver the queues fill up
 - Time. A contract says when the ping deadline moves and which wait it bounds, and tests check that it fires.
 - Progress of the engine. Its loops keep their promises at every step, and until Close each wait ends at the ping deadline. But a function of `engine/io.rs` that never returns breaks no contract. The design lists [what ends each wait](design.md#waits), and tests cover it.
 - Panics in other crates. A contract says what a call does once it returns, and tests check that no task panics.
+- Cancellation. The contract of an async function speaks of the moment it returns. A future that is dropped while it waits, such as a losing branch of `select!`, never gets there, and no proof says what it leaves behind. The [conventions](conventions.md#code) ask for cancel-safe branches, and tests cover the handles.
 - JSON. `serde_json` decides what an array, a name and a placeholder are.
 - That a server reads back what the client wrote. `round_trip` needs `Frame::valid`, but no contract says that `Payload::into_message` writes a valid frame.
 - That the decoder accepts every packet of the right form. `decode` only promises what a packet that it accepts says, so tests cover what it refuses.
