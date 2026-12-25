@@ -123,6 +123,7 @@ spec/outside.rs assume core::mem::take::<T> = documented
 spec/outside.rs assume core::mem::replace::<T> = documented
 spec/outside.rs assume std::collections::VecDeque::<T, A>::front = documented
 spec/outside.rs assume std::collections::VecDeque::<T, A>::is_empty = documented
+spec/protocol/socketio.rs assumed assumed_server_sends = assumed
 spec/session.rs assumed State::assumed_receipt = assumed
 text.rs trim = texts_split_as_the_specification_says
 text.rs cut = texts_split_as_the_specification_says

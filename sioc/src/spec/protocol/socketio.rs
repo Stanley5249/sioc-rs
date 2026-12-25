@@ -384,6 +384,25 @@ pub open spec fn sent_up(up: Up) -> Packet {
     }
 }
 
+/// What the server holds once it read `count` more packets of the namespace.
+pub open spec fn read_on(view: View, up: Seq<Up>, count: nat) -> View
+    decreases count,
+{
+    if count == 0 || up.len() == 0 {
+        view
+    } else {
+        read_on(server_heard(view, sent_up(up.first())), up.drop_first(), (count - 1) as nat)
+    }
+}
+
+/// E, which the theorems take of every server: a packet for the namespace is
+/// one that the server rules allow once the server read on, in order, as far
+/// as it may have read (SIO-S1, SIO-B2 and SIO-B7 over EIO-T1). ACK is not
+/// covered, because the model leaves it out.
+pub open spec fn assumed_server_sends(s: State, packet: Packet) -> bool {
+    exists|count: nat| count <= s.up.len() && #[trigger] server_may_send(read_on(server_view(s.member), s.up, count), packet)
+}
+
 /// What the server holds after it reads the next packet, if it reads one.
 pub open spec fn reading(s: State, label: Label) -> View {
     if label is Serve {
@@ -486,13 +505,15 @@ pub proof fn world_server_is_modeled(w: World, ns: Ns, accept: bool)
 
 /// The rules can be kept with data on the wire: the client connects, the
 /// server accepts, the client hears it and sends an event, which the server
-/// reads, and the server sends an event that the client has yet to hear.
+/// reads, and the server sends an event that the client has yet to hear. E
+/// allows the server more there, so E is no empty premise.
 pub proof fn rules_allow_an_exchange()
     ensures
         exists|s: State| #[trigger] reachable(s) && {
             &&& s.client.wire is Connected
             &&& s.served == 1
             &&& s.down.len() == 1
+            &&& assumed_server_sends(s, Packet::Event) && assumed_server_sends(s, Packet::Disconnect)
         },
 {
     let s0 = State::new();
@@ -517,6 +538,8 @@ pub proof fn rules_allow_an_exchange()
     let s9 = s8.next(Label::Push);
     reaches(s8, Label::Push);
     assert(s9.client.wire is Connected && s9.served == 1 && s9.down.len() == 1);
+    assert(server_may_send(read_on(server_view(s9.member), s9.up, 0), Packet::Event));
+    assert(server_may_send(read_on(server_view(s9.member), s9.up, 0), Packet::Disconnect));
 }
 
 } // verus!

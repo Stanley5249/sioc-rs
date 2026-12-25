@@ -3,11 +3,15 @@
 
 use vstd::prelude::*;
 
-use super::client::Client;
+use super::client::{Client, In};
 use super::driver::{acted, asked, carries, control, encoded, learned, may_tell};
 use super::outside::ns_text;
 use super::packets::*;
 use super::rules::inv;
+use super::protocol::socketio::{
+    Packet, assumed_server_sends, heard, model_server_keeps_its_side, protocol_server_is_modeled, read_on,
+    sent_down, server_may_send, server_view, world_server_is_modeled,
+};
 use super::session::{Label, Msg, State, Up};
 use super::shared::{Act, Chore, Ns, World, before, world_init, world_next};
 use crate::engine::ClientMessage;
@@ -57,16 +61,15 @@ impl Change {
         }
     }
 
-    /// Assumed of the network: a packet is the next one from the server, and a
-    /// receipt says what the server did. The model has no acks, because they
-    /// change nothing but the waiters.
-    pub(crate) open spec fn honest(self, w: World) -> bool {
+    /// E, what the theorems take of the environment: a packet is one that the
+    /// server rules allow (`assumed_server_sends`), and a receipt keeps R1
+    /// (`State::assumed_receipt`). The model has no acks, because they change
+    /// nothing but the waiters, and `Core::receive` keeps P3 for any ack.
+    pub(crate) open spec fn environment(self, w: World) -> bool {
         match self {
-            Change::Told(Event::Packet(ns, packet), _) => kind_of(packet) is Ack || {
-                &&& w.down.len() > 0 && w.down.first() == ns_text(ns)
-                &&& (w.names)(ns_text(ns)).down.first().kind() == kind_of(packet)
-            },
-            Change::Told(Event::Receipt(receipt), _) => w.enabled(Act::Receipt(receipt)),
+            Change::Told(Event::Packet(ns, packet), _) => kind_of(packet) is Ack
+                || assumed_server_sends((w.names)(ns_text(ns)), heard(kind_of(packet))),
+            Change::Told(Event::Receipt(receipt), _) => forall|ns: Ns| #[trigger] (w.names)(ns).assumed_receipt(receipt),
             _ => true,
         }
     }
@@ -94,6 +97,33 @@ impl Path {
 
     pub(crate) open spec fn then(self, act: Act, w: World) -> Self {
         Path { worlds: self.worlds.push(w), acts: self.acts.push(act) }
+    }
+}
+
+/// One path after the other.
+proof fn joined(first: Path, then: Path) -> (out: Path)
+    requires
+        first.legal(),
+        then.legal(),
+        first.worlds.last() == then.worlds.first(),
+    ensures
+        out.legal(),
+        out.worlds.first() == first.worlds.first(),
+        out.worlds.last() == then.worlds.last(),
+    decreases then.acts.len(),
+{
+    if then.acts.len() == 0 {
+        first
+    } else {
+        let w = then.worlds[1];
+        let act = then.acts[0];
+        assert(then.steps(0));
+        longer(first, act, w);
+        let rest = Path { worlds: then.worlds.drop_first(), acts: then.acts.drop_first() };
+        assert forall|i: int| 0 <= i < rest.acts.len() implies #[trigger] rest.steps(i) by {
+            assert(then.steps(i + 1));
+        }
+        joined(first.then(act, w), rest)
     }
 }
 
@@ -210,6 +240,7 @@ proof fn asks_for(w: World, log: Log, old: Core, from: u64, new: Core, connectio
         out.0.legal(),
         out.0.worlds.first() == w,
         models(out.0.worlds.last(), out.1, new, connection),
+        out.0.worlds.last().down == w.down,
 {
     hide(State::inv);
     if new.names == old.names {
@@ -292,6 +323,7 @@ proof fn takes_turn(
         path.worlds.first() == w,
         path.acts == seq![Act::Write(ns_text(old.names@[at].ns), new.next_id)],
         models(path.worlds.last(), log, new, connection),
+        path.worlds.last().down == w.down,
         ({
             let ns = ns_text(old.names@[at].ns);
             carried((path.worlds.last().names)(ns).up.last(), log(ns), ns, out)
@@ -365,6 +397,7 @@ proof fn ends(w: World, log: Log, old: Core, from: u64, new: Core, connection: u
         path.legal(),
         path.worlds.first() == w,
         models(path.worlds.last(), log, new, connection),
+        path.worlds.last().down.len() == 0,
 {
     hide(State::inv);
     broadcast use new_filled;
@@ -418,6 +451,7 @@ proof fn leaves(path: Path, names: Names<Handle, Message, Waiter>, at: int) -> (
         out.legal(),
         out.worlds.first() == path.worlds.first(),
         out.worlds.last().inv(),
+        out.worlds.last().down == path.worlds.last().down,
         forall|ns: Ns| #[trigger] same_client((out.worlds.last().names)(ns), (path.worlds.last().names)(ns)),
         forall|ns: Ns, i: int| #[trigger] is_at(names, ns, i)
             ==> (out.worlds.last().names)(ns).client == Client::<Msg>::new(),
@@ -502,12 +536,16 @@ pub(crate) proof fn follows(w: World, log: Log, old: Core, from: u64, change: Ch
         old.wf(),
         new.wf(),
         change.made(new, old, connection),
-        change.honest(w),
+        change.environment(w),
+        w.down.len() == 0,
         connection > from,
     ensures
         out.0.legal(),
         out.0.worlds.first() == w,
         models(out.0.worlds.last(), out.1, new, connection),
+        // The server's packets go straight through, so none waits between
+        // changes.
+        out.0.worlds.last().down.len() == 0,
         change matches Change::Told(event, _) ==> writes(old, event, out.0, log),
 {
     match change {
@@ -518,18 +556,128 @@ pub(crate) proof fn follows(w: World, log: Log, old: Core, from: u64, change: Ch
     }
 }
 
+/// The server reads on until it read `count` more packets of `ns`. That
+/// changes nothing that the core shows.
+proof fn reads(path: Path, log: Log, core: Core, from: u64, ns: Ns, count: nat) -> (out: Path)
+    requires
+        path.legal(),
+        models(path.worlds.last(), log, core, from),
+        count <= (path.worlds.last().names)(ns).up.len(),
+    ensures
+        out.legal(),
+        out.worlds.first() == path.worlds.first(),
+        models(out.worlds.last(), log, core, from),
+        out.worlds.last().down == path.worlds.last().down,
+        out.worlds.last().turns == path.worlds.last().turns,
+        forall|other: Ns| (#[trigger] (out.worlds.last().names)(other)).client == (path.worlds.last().names)(other).client,
+        forall|other: Ns| (#[trigger] (out.worlds.last().names)(other)).down == (path.worlds.last().names)(other).down,
+        ({
+            let (s, t) = ((path.worlds.last().names)(ns), (out.worlds.last().names)(ns));
+            server_view(t.member) == read_on(server_view(s.member), s.up, count)
+        }),
+    decreases path.worlds.last().up.len(),
+{
+    hide(State::inv);
+    let w = path.worlds.last();
+    let s = (w.names)(ns);
+    if count == 0 {
+        return path;
+    }
+    assert(w.up.len() > 0) by {
+        broadcast use vstd::seq_lib::group_to_multiset_ensures;
+        assert(w.up.to_multiset().count(ns) > 0);
+    }
+    let first = w.up.first();
+    let next = w.after(Act::Serve, w.turns);
+    world_server_is_modeled(w, ns, true);
+    assert(next.takes_turns(w, Act::Serve));
+    assert(w.next(next, Act::Serve));
+    world_next(w, next, Act::Serve);
+    server_acts(w, log, core, from, Act::Serve, next);
+    longer(path, Act::Serve, next);
+    let longer_path = path.then(Act::Serve, next);
+    if first == ns {
+        assert(w.up[0] == ns);
+        model_server_keeps_its_side(s, Label::Serve);
+        assert((next.names)(ns).up == s.up.drop_first());
+        reads(longer_path, log, core, from, ns, (count - 1) as nat)
+    } else {
+        reads(longer_path, log, core, from, ns, count)
+    }
+}
+
+/// E lets the server send the next packet of `ns`, so the model's server can:
+/// it reads on as far as the rules need, then sends it as the only packet on
+/// the way.
+proof fn sends(w: World, log: Log, core: Core, from: u64, ns: Ns, kind: In) -> (out: Path)
+    requires
+        models(w, log, core, from),
+        w.down.len() == 0,
+        !(kind is Ack),
+        assumed_server_sends((w.names)(ns), heard(kind)),
+    ensures
+        out.legal(),
+        out.worlds.first() == w,
+        models(out.worlds.last(), log, core, from),
+        out.worlds.last().down == seq![ns],
+        (out.worlds.last().names)(ns).down.len() == 1,
+        (out.worlds.last().names)(ns).down.first().kind() == kind,
+        forall|other: Ns| (#[trigger] (out.worlds.last().names)(other)).client == (w.names)(other).client,
+        forall|other: Ns| #[trigger] fits((out.worlds.last().names)(other), log(other), core.next_id, from),
+{
+    hide(State::inv);
+    broadcast use vstd::seq_lib::group_to_multiset_ensures;
+    let s = (w.names)(ns);
+    let packet = heard(kind);
+    let count = choose|count: nat| count <= s.up.len() && #[trigger] server_may_send(read_on(server_view(s.member), s.up, count), packet);
+    let read = reads(Path::at(w), log, core, from, ns, count);
+    let w1 = read.worlds.last();
+    let s1 = (w1.names)(ns);
+    assert(server_may_send(server_view(s1.member), packet));
+    assert(s1.down.len() == 0) by { assert(w1.down.len() == 0); }
+    let label = match packet {
+        Packet::Connect => Label::Answer { accept: true },
+        Packet::ConnectError => Label::Answer { accept: false },
+        Packet::Event => Label::Push,
+        _ => Label::Kick,
+    };
+    let act = Act::One(ns, label);
+    protocol_server_is_modeled(s1);
+    world_server_is_modeled(w1, ns, packet is Connect);
+    let w2 = w1.after(act, w1.turns);
+    assert(w2.takes_turns(w1, act));
+    assert(w1.next(w2, act));
+    world_next(w1, w2, act);
+    longer(read, act, w2);
+    let out = read.then(act, w2);
+    assert(w2.down =~= seq![ns]);
+    assert(sent_down(s1.next(label).down.last()) == packet);
+    assert((w2.names)(ns).down == seq![s1.next(label).down.last()]);
+    assert forall|other: Ns| #[trigger] fits((w2.names)(other), log(other), core.next_id, from) by {
+        assert(fits((w.names)(other), log(other), core.next_id, from));
+    }
+    assert(models(w2, log, core, from)) by {
+        assert forall|other: Ns| #[trigger] state(core.names@, other) == filled((w2.names)(other).client, log(other)) by {
+            assert(state(core.names@, other) == filled((w.names)(other).client, log(other)));
+        }
+    }
+    out
+}
+
 proof fn hears(w: World, log: Log, old: Core, from: u64, event: Event, retry: bool, new: Core, connection: u64) -> (path: Path)
     requires
         models(w, log, old, from),
         old.wf(),
         new.wf(),
         learned(new, old, event, retry, connection),
-        Change::Told(event, retry).honest(w),
+        Change::Told(event, retry).environment(w),
+        w.down.len() == 0,
         connection > from,
     ensures
         path.legal(),
         path.worlds.first() == w,
         models(path.worlds.last(), log, new, connection),
+        path.worlds.last().down.len() == 0,
         writes(old, event, path, log),
 {
     hide(State::inv);
@@ -552,11 +700,11 @@ proof fn hears(w: World, log: Log, old: Core, from: u64, event: Event, retry: bo
                 idle(w, log, old, from, new, connection)
             } else {
                 assert(fits((w.names)(ns), log(ns), old.next_id, from));
-                assert((w.names)(ns).down.len() > 0) by {
-                    broadcast use vstd::seq_lib::group_to_multiset_ensures;
-                    assert(w.down.contains(ns));
-                }
-                acts(w, log, old, from, Act::Deliver(connection), log, new, connection)
+                let sent = sends(w, log, old, from, ns, kind_of(packet));
+                let w2 = sent.worlds.last();
+                assert(fits((w2.names)(ns), log(ns), old.next_id, from));
+                let delivered = acts(w2, log, old, from, Act::Deliver(connection), log, new, connection);
+                joined(sent, delivered)
             }
         },
         Event::Receipt(receipt) => {
