@@ -8,6 +8,8 @@
 # named       The axiom gives a meaning to a name that only the proofs use.
 # waits       The loop may run forever, so Verus proves no end. The design
 #             lists what ends each wait.
+# assumed     The theorems take it of the environment, as a premise. The
+#             assumptions of docs/spec.md say why it holds.
 
 client.rs SocketBuilder::namespace = plain
 client.rs SocketBuilder::auth = what_a_server_would_close_over_never_reaches_the_shared_engine
@@ -121,6 +123,7 @@ spec/outside.rs assume core::mem::take::<T> = documented
 spec/outside.rs assume core::mem::replace::<T> = documented
 spec/outside.rs assume std::collections::VecDeque::<T, A>::front = documented
 spec/outside.rs assume std::collections::VecDeque::<T, A>::is_empty = documented
+spec/session.rs assumed State::assumed_receipt = assumed
 text.rs trim = texts_split_as_the_specification_says
 text.rs cut = texts_split_as_the_specification_says
 text.rs digits = texts_split_as_the_specification_says

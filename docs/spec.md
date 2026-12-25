@@ -65,7 +65,7 @@ A7 leaves the pace to the application. Behind a full receiver the queues fill up
 
 ## Assumptions
 
-- A receipt means that the server has processed every message up to that one. The answer to a POST and the Pong after a WebSocket Ping mean this on servers that handle packets in order. No protocol rule says so, so each [profile](profiles/) says why its server does it. Without it, `step_receipt` in [`invariant.rs`](../sioc/src/spec/invariant.rs) and `progress_ends` fail, so C1 and A8 rest on it.
+- R1: a receipt means that the server has processed every message up to that one. `State::assumed_receipt` in [`session.rs`](../sioc/src/spec/session.rs) states it, and the [trusted list](../sioc/tests/fixtures/trusted.txt) names it. The answer to a POST and the Pong after a WebSocket Ping mean this on servers that handle packets in order. No protocol rule says so, so each [profile](profiles/) says why its server does it. Without it, `step_receipt` in [`invariant.rs`](../sioc/src/spec/invariant.rs) and `progress_ends` fail, so C1 and A8 rest on it.
 - A connection keeps the order of what each side sends, and the client reaches the server again in the end.
 - The application goes on reading each receiver, or drops it.
 - The server keeps reading, however much it sends. In the end it answers CONNECT and is done with DISCONNECT.

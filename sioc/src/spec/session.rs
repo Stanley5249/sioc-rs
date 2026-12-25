@@ -125,6 +125,14 @@ impl State {
         self.client.wire is Disconnecting && self.client.wire->Disconnecting_0 <= receipt
     }
 
+    /// R1, which the theorems assume of the server and the engine: a receipt
+    /// that covers the DISCONNECT the client waits for comes only once the
+    /// server is done with it. No protocol rule says so, so `docs/spec.md` says
+    /// why each server keeps it.
+    pub open spec fn assumed_receipt(self, receipt: u64) -> bool {
+        self.acknowledges(receipt) ==> self.member is Done
+    }
+
     pub open spec fn enabled(self, label: Label) -> bool {
         match label {
             Label::Connect(id) => self.client.socket is None && id > self.last,
@@ -134,8 +142,7 @@ impl State {
             Label::Write(_) => self.client.ready(),
             Label::Deliver(connection) => self.down.len() > 0
                 && (self.down.first() is Connect ==> connection > self.connection),
-            // Assumed of the server and the engine, see `docs/spec.md`.
-            Label::Receipt(receipt) => self.acknowledges(receipt) ==> self.member is Done,
+            Label::Receipt(receipt) => self.assumed_receipt(receipt),
             Label::Lose => true,
             Label::Serve { .. } => self.up.len() > 0,
             Label::Forget => self.member is Leaving,

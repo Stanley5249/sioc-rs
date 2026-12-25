@@ -64,6 +64,15 @@ fn trusted(text: &str) -> Vec<String> {
             names.push(format!("assume {path}"));
         } else if let Some(name) = word_after(code, "axiom fn ") {
             names.push(format!("axiom {name}"));
+        } else if let Some(name) =
+            word_after(code, "spec fn ").filter(|name| name.starts_with("assumed_"))
+        {
+            let path = if owner.is_empty() {
+                name.into()
+            } else {
+                format!("{owner}::{name}")
+            };
+            names.push(format!("assumed {path}"));
         }
         for escape in ["assume(", "admit(", "assume_new("] {
             assert!(
@@ -133,7 +142,7 @@ fn every_trusted_item_is_listed_with_what_checks_it() {
     for check in checks.iter().flat_map(|checks| checks.split(", ")) {
         let is_test = tests.contains(&format!("fn {check}()"));
         assert!(
-            is_test || ["plain", "documented", "named", "waits"].contains(&check),
+            is_test || ["plain", "documented", "named", "waits", "assumed"].contains(&check),
             "no test has the name {check}"
         );
     }
