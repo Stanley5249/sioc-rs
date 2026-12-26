@@ -33,7 +33,7 @@ Not implemented: `volatile`, `compress`, the `retries` and `ackTimeout` options,
 | An ack that cannot come | Fails only with a timeout, or when the connection drops | Also tells an event that never left, as `AckError::NotSent`, from one that did, as `Lost` | Only the first is safe to send again (A5) |
 | Ack timeout | Removes the buffered event | Stops waiting for the reply. The event may still be delivered | The sender already accepted the event, so retrying can duplicate it |
 | Binary placeholders | Builds placeholders from the actual binary values | Checks indices before sending or collecting attachments | Rust callers can construct raw packets or reuse a placeholder |
-| Decoding a server packet | socket.io-parser reads a character with `Number`, so a space before the payload is the id 0, and accepts a packet without a payload, an ACK without an id, an id beyond 2^53 and a placeholder index written `0.0` | Refuses a packet without a payload, an ACK without an id, DISCONNECT with an id, CONNECT without a string `sid`, an id beyond u64 and a placeholder index that is not an integer. A space before the payload is no id | No server writes these. `just test-differential` lists every difference |
+| Decoding a server packet | socket.io-parser reads a character with `Number`, so a space before the payload is the id 0, and accepts a packet without a payload, an ACK without an id, an id beyond 2^53 and a placeholder index written `0.0` | Refuses a packet without a payload, an ACK without an id, DISCONNECT with an id, CONNECT without a string `sid`, an id beyond u64 and a placeholder index that is not an integer. A space before the payload is no id | No server writes these. `just test-differential` lists every difference, and [the differences of decoding](#the-differences-of-decoding) weighs each against the protocol |
 | Reserved event names | `emit` throws, and the decoder refuses one from the server | A typed `emit` does not compile, a raw packet fails, and one from the server ends the connection | The name is a constant, and the server closes the connection on one (C4) |
 | DISCONNECT before confirmation | Ends the socket | Ignored until CONNECT | A late DISCONNECT may belong to the previous socket. Servers refuse CONNECT with CONNECT_ERROR |
 | Local disconnect during CONNECT | Leaves without waiting | A replacement waits for the outstanding response or session loss. Late success triggers DISCONNECT | A confirmation carries no request id (P1) |
@@ -41,6 +41,25 @@ Not implemented: `volatile`, `compress`, the `retries` and `ackTimeout` options,
 | An ack held across a reconnection | Answers on the current connection | Fails with `SocketError::Closed` | Servers that count ack ids per socket would match it to a new request (C2) |
 | Unsent events when the engine drops | Lost with the write buffer | Return to their namespace's buffer and go out after the next CONNECT | Only events still in the manager for live handles can return. Submission to the engine rules out replay (A3) |
 | Unsent events at server termination | Packets in the write buffer still go out | Dropped | The server closes the connection on a packet for a namespace it left (C3) |
+
+### The differences of decoding
+
+`decode` reads exactly the packets that `wire::accepts` describes, which follows the [Socket.IO protocol](https://github.com/socketio/socket.io-protocol). Where socket.io-parser reads a packet otherwise, the protocol settles most cases. The reasons are those of [`differential.rs`](../sioc/src/parser/differential.rs).
+
+| Difference | Protocol | sioc |
+| --- | --- | --- |
+| The parser reads a leading space as type 0 | The type is one digit | Follows the protocol |
+| The parser reads a space as the id 0 | The id is digits | Follows the protocol |
+| sioc needs a payload | An EVENT is a non-empty array and an ACK an array, both mandatory. CONNECT carries the session id, and CONNECT_ERROR an object | Follows the protocol |
+| sioc needs the id of an ack | An ACK answers an id | Follows the protocol |
+| sioc needs the sid of CONNECT | The server answers with the session id (SIO-S1) | Follows the protocol |
+| sioc needs a message of CONNECT_ERROR that is a string | The payload is an object, whose message is a string. python-socketio sends a bare string, which sioc also reads | Follows the protocol |
+| sioc refuses DISCONNECT with an id | Silent. DISCONNECT has no payload, and only an event asks for an ack | Stricter |
+| sioc needs the index of a placeholder as an integer | Silent. Every example writes `"num":0` | Stricter |
+| sioc refuses an id over u64 | Silent | A limit of sioc |
+| sioc drops an id from a packet that has none | CONNECT, DISCONNECT and CONNECT_ERROR ask for no ack | Reads the packet and drops the id |
+| JavaScript rounds an id past 2^53 | Silent | Reads the id exactly |
+| The parser replaces a placeholder with more keys whole | Silent | Keeps the other keys |
 
 ## Engine and engine.io-client
 

@@ -6,7 +6,10 @@ use std::sync::Arc;
 
 use bytestring::ByteString;
 #[cfg(verus_only)]
-use {super::packet::batch, crate::spec::engine::*, vstd::prelude::*};
+use {
+    super::packet::batch, crate::spec::engine::*, crate::spec::protocol::engineio::Requests,
+    vstd::prelude::*,
+};
 
 use super::io::{self, Http, Polled, Ports, Socket};
 use super::packet::{Handshake, MAX_BATCH, Packet, unpack};
@@ -33,7 +36,7 @@ pub(super) async fn handshake(
 /// meanwhile, like `Socket._probe`, and moves the session over once the probe
 /// answers and no request is left. A failed probe keeps polling.
 #[cfg_attr(verus_only, verus_spec(requires
-    !getting(http), !posting(http), got(http) =~= seq![], posted(http) =~= seq![], probes(http) == 0,
+    requests(http) == Requests::new(), got(http) =~= seq![], posted(http) =~= seq![],
     sent(ports.server_tx) =~= seq![], taken(ports.client_rx) =~= seq![],
 ))]
 pub(super) async fn run(
@@ -71,7 +74,7 @@ pub(super) async fn run(
 /// Polls until the server took Close, or returns the WebSocket that takes over.
 #[cfg_attr(verus_only, verifier::exec_allows_no_decreases_clause, verus_spec(out =>
     requires
-        old(polling).wf(), linked(old(polling).session, *old(ports)), old(polling).socket is None,
+        old(polling).wf(), linked(old(polling).session, *old(ports)), old(polling).socket is None, !probed(http),
         old(polling).session.log().read =~= seq![], old(polling).session.log().out =~= seq![],
         old(polling).getting == getting(http), old(polling).posting == posting(http),
         got(http) =~= seq![], posted(http) =~= seq![],
@@ -92,6 +95,8 @@ async fn poll(
     }
     #[cfg_attr(verus_only, verus_spec(invariant
         idled ==> polling.posting,
+        // EIO-C9: polling pauses once the probe answered.
+        polling.socket is Some <==> probed(http),
         polling.wf(),
         linked(polling.session, *ports),
         polling.socket is Some ==> flushed(polling.socket->0),
@@ -115,6 +120,8 @@ async fn poll(
         if let Some(socket) = polling.done() {
             io::upgraded();
             proof! {
+                // EIO-C9 and EIO-C10: the probe answered and no request is left.
+                assert(requests(http).may_upgrade());
                 // The WebSocket takes over with nothing left behind.
                 assert(!getting(http) && !posting(http));
                 assert(polling.session.log().read + polling.unread@ =~= polling.session.log().read);
@@ -564,5 +571,69 @@ mod tests {
     async fn answer_or_hang_up(socket: &mut TcpStream, body: &str) -> std::io::Result<()> {
         let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
         socket.write_all((head + body).as_bytes()).await
+    }
+
+    /// The answer to a POST waits behind a few rounds of room at most, though
+    /// room is ready every time. With a fixed order it would wait until Tokio
+    /// stops the task for its budget.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_passes_room_that_is_always_ready() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        use super::super::session::Signal;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let mut http = Http::new(&config(&url, 4), "1").unwrap();
+        // Room at the manager is free every time, as nobody holds the permit.
+        let (server_tx, _server_rx) = mpsc::channel(1);
+        let (_client_tx, client_rx) = mpsc::channel(1);
+        let mut ports = Ports {
+            server_tx,
+            client_rx,
+            receipts_tx: watch::channel(0).0,
+            timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
+        };
+        let answered = Arc::new(AtomicBool::new(false));
+        let server = tokio::spawn({
+            let answered = answered.clone();
+            async move {
+                let mut post = accept(&listener, "POST").await;
+                expect_post(&mut post, "4x").await;
+                answer(&mut post, "ok").await;
+                answered.store(true, Ordering::Release);
+                post
+            }
+        });
+        http.post("4x".into());
+        let wants = Wants {
+            room: true,
+            take: false,
+            send: false,
+            until: None,
+        };
+        let (mut counting, mut rooms) = (false, 0);
+        let waits = async {
+            loop {
+                if !counting && answered.load(Ordering::Acquire) {
+                    // Let the answer reach the request before counting.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    counting = true;
+                }
+                match http.next(&mut ports, &wants).await {
+                    Polled::Signal(Signal::Room) => rooms += usize::from(counting),
+                    Polled::Posted(answer) => break assert_eq!(&answer.unwrap()[..], b"ok"),
+                    _ => panic!("only room and the POST are ready"),
+                }
+            }
+        };
+        let passed = tokio::time::timeout(Duration::from_secs(5), waits).await;
+        assert!(passed.is_ok(), "the answer never passed the room");
+        assert!(
+            rooms < 64,
+            "the answer waited behind {rooms} rounds of room"
+        );
+        drop(server.await.unwrap());
     }
 }

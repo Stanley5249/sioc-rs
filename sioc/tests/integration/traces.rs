@@ -246,6 +246,8 @@ fn profile(server: &str) -> &'static [&'static str] {
             // so its last packet can be a piece of what the client sent.
             "SIO-B3: client EVENT without a named array",
             "SIO-C1, SIO-B2: client sends Event while Idle",
+            // A cut right after the Engine.IO type leaves no Socket.IO type.
+            "SIO-F1: unknown type (in)",
             // PY-2: handlers run in tasks of their own, so their acks and
             // events can leave after the namespace ended.
             "SIO-B2: server sends Ack while Idle",
