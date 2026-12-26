@@ -9,6 +9,7 @@ use bytestring::ByteString;
 use tokio::time::Instant;
 #[cfg(verus_only)]
 use {
+    super::io::room,
     super::packet::{all_sent, batch},
     crate::spec::engine::*,
     crate::spec::outside::nanos,
@@ -219,6 +220,7 @@ impl Session {
             final(self).log() == old(self).log() && final(self).ends() == old(self).ends(),
             final(self).owes() == old(self).owes(),
             old(self).waits() is None ==> final(self).waits() is None,
+            room(*old(ports)) ==> final(self).waits() is None,
     ))]
     pub(crate) fn deliver(&mut self, ports: &mut Ports) {
         ports.deliver(&mut self.inbox);
@@ -321,7 +323,7 @@ impl Session {
             !(signal is HungUp) ==> final(self).is_open() == old(self).is_open(),
             final(self).closed() == old(self).closed(),
             old(self).packs() ==> final(self).packs(),
-            signal is Message ==> final(self).unsent().len() > 0,
+            signal is Message ==> final(self).unsent().len() > old(self).unsent().len(),
             !(signal is Message) ==> final(self).unsent() == old(self).unsent() && final(self).owes() == old(self).owes(),
     ))]
     pub(crate) fn on_signal(&mut self, signal: Signal) -> Result<(), SessionError> {
@@ -343,7 +345,7 @@ impl Session {
             final(self).log().out == old(self).log().out,
             final(self).log().work == old(self).settled().push(Work::Message(message)),
             messages(final(self).log().work) == messages(old(self).log().work).push(message),
-            final(self).unsent().len() > 0, final(self).packs(),
+            final(self).unsent().len() > old(self).unsent().len(), final(self).packs(),
     ))]
     fn take(&mut self, message: ClientMessage) {
         proof! {

@@ -7,8 +7,8 @@ use std::sync::Arc;
 use bytestring::ByteString;
 #[cfg(verus_only)]
 use {
-    super::packet::batch, crate::spec::engine::*, crate::spec::protocol::engineio::Requests,
-    vstd::prelude::*,
+    super::io::room, super::packet::batch, super::session::Signal, crate::spec::engine::*,
+    crate::spec::protocol::engineio::Requests, vstd::prelude::*,
 };
 
 use super::io::{self, Http, Polled, Ports, Socket};
@@ -92,9 +92,17 @@ async fn poll(
         // The last wait gave the POST its turn, and none of the requests
         // answered since.
         let ghost mut idled = false;
+        // What `quiet` was at the last wait, unless a request answered it.
+        let ghost mut last: Option<nat> = None;
+        // The last wait found room at the manager, which no delivery used yet.
+        let ghost mut roomed = false;
     }
     #[cfg_attr(verus_only, verus_spec(invariant
         idled ==> polling.posting,
+        // Each wait that no request ends lowers `quiet`, so only so many can
+        // follow each other, whatever order `Http::next` takes.
+        last is Some ==> polling.quiet() + if roomed { 0nat } else { 1 } <= last->0,
+        roomed ==> room(*ports) && polling.session.waits() is Some,
         // EIO-C9: polling pauses once the probe answered.
         polling.socket is Some <==> probed(http),
         polling.wf(),
@@ -109,6 +117,7 @@ async fn poll(
     ))]
     loop {
         polling.session.deliver(ports);
+        proof! { roomed = false; }
         if polling.session.is_read() {
             proof_decl! { let ghost all = polling.session.log().read + polling.unread@; }
             if let Some(packet) = polling.unread.pop_front() {
@@ -153,8 +162,14 @@ async fn poll(
             // inbox or the deadline can end this wait.
             assert(idled ==> !wants.send && !wants.take);
         }
+        proof_decl! { let ghost at = polling.quiet(); }
+        proof! { assert(last is Some ==> at < last->0); }
         let polled = http.next(ports, &wants).await;
-        proof! { idled = polled is Idle || polled is Signal && idled; }
+        proof! {
+            idled = polled is Idle || polled is Signal && idled;
+            last = if polled is Idle || polled is Signal { Some(at) } else { None };
+            roomed = polled matches Polled::Signal(Signal::Room);
+        }
         match polled {
             Polled::Signal(signal) => polling.session.on_signal(signal)?,
             Polled::Got(body) => {
@@ -229,6 +244,16 @@ struct Polling {
 verus! {
 
 impl Polling {
+    /// How many waits in a row can still end without a request: a packet that
+    /// waits for the manager, a message that the batch can take, the POST and
+    /// the manager hanging up.
+    spec fn quiet(self) -> nat {
+        let waiting = self.unread@.len() + if self.session.waits() is Some { 1nat } else { 0 };
+        let unsent = self.session.unsent().len();
+        let batch = if self.posting { 0nat } else if unsent < MAX_BATCH { 2 * (MAX_BATCH - unsent) as nat + 2 } else { 2 };
+        2 * waiting + batch + if self.session.is_open() { 1nat } else { 0 }
+    }
+
     spec fn wf(self) -> bool {
         &&& self.session.wf()
         // A receipt still waits for a POST, and so does Close.
