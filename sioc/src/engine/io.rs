@@ -101,6 +101,7 @@ impl Ports {
             || sent(final(self).server_tx) + waiting(*final(inbox)) == sent(old(self).server_tx) + waiting(*old(inbox)),
         taken(final(self).client_rx) == taken(old(self).client_rx),
         reported(final(self).receipts_tx) == reported(old(self).receipts_tx),
+        room(*old(self)) ==> *final(inbox) is None,
     ))]
     pub(super) fn deliver(&mut self, inbox: &mut Option<ServerMessage>) {
         if let Some(message) = inbox.take()
@@ -185,6 +186,11 @@ impl Ports {
         }
     }
 }
+
+/// The manager has room for one more message. The engine is the only sender,
+/// so room that `reserve` found stays until the engine sends: a fact of
+/// Tokio's bounded channel that the contracts below state, not a proof.
+pub(crate) uninterp spec fn room(ports: Ports) -> bool;
 
 } // verus!
 
@@ -284,6 +290,7 @@ impl Http {
         out is Probed ==> probes(*old(self)) > 0,
         out is Idle ==> wants.send,
         out matches Polled::Probed(Ok(socket)) ==> flushed(socket),
+        out matches Polled::Signal(Signal::Room) ==> room(*final(ports)),
     ))]
     pub(super) async fn next(&mut self, ports: &mut Ports, wants: &Wants) -> Polled {
         if let Some(signal) = ports.ready(wants) {
