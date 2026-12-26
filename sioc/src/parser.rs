@@ -201,6 +201,12 @@ impl Decoder {
                 },
                 _ => false,
             },
+            // Complete: only a packet out of the rules is refused.
+            out is Err ==> match (old(self).waits(), message) {
+                (None, ServerMessage::Text(text)) => !wire::accepts(ns_text(text), MAX_ATTACHMENTS as nat),
+                (Some(_), ServerMessage::Binary(_)) => false,
+                _ => true,
+            },
     ))]
     pub(crate) fn add(
         &mut self,
@@ -237,6 +243,8 @@ impl Decoder {
 #[cfg_attr(verus_only, verus_spec(out => ensures
     out is Ok ==> out->Ok_0.remaining <= MAX_ATTACHMENTS,
     out is Ok ==> wire::parse(ns_text(*text)) is Some && reads(out->Ok_0, wire::parse(ns_text(*text))->0),
+    // Complete: every packet that a server may send is read.
+    out is Ok <==> wire::accepts(ns_text(*text), MAX_ATTACHMENTS as nat),
 ))]
 fn decode(text: &ByteString) -> Result<Pending, SessionError> {
     let Some((kind, mut rest)) = text::pop(text.as_str()) else {
@@ -284,7 +292,7 @@ fn decode(text: &ByteString) -> Result<Pending, SessionError> {
     }
 
     let packet = match kind {
-        '0' => Decoded::Connect(serde_json::from_str(data.as_str())?),
+        '0' => Decoded::Connect(connect(data.as_str())?),
         '1' if data.as_str().is_empty() && id.is_none() => Decoded::Disconnect,
         '1' => return Err(protocol("unexpected data on DISCONNECT")),
         '2' | '5' => Decoded::Event(DynEvent {
@@ -302,7 +310,7 @@ fn decode(text: &ByteString) -> Result<Pending, SessionError> {
             };
             Decoded::Ack(id, ack)
         }
-        '4' => Decoded::ConnectError(serde_json::from_str(data.as_str())?),
+        '4' => Decoded::ConnectError(refusal(data.as_str())?),
         _ => return Err(protocol("unknown Socket.IO packet type")),
     };
     Ok(Pending {
@@ -398,6 +406,16 @@ impl<'a> Payload<'a> {
     }
 }
 
+#[cfg_attr(verus_only, verus_verify(external_body), verus_spec(out => ensures out is Ok <==> wire::is_connect(data@)))]
+fn connect(data: &str) -> Result<Connect, serde_json::Error> {
+    serde_json::from_str(data)
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body), verus_spec(out => ensures out is Ok <==> wire::is_refusal(data@)))]
+fn refusal(data: &str) -> Result<ConnectError, serde_json::Error> {
+    serde_json::from_str(data)
+}
+
 #[cfg_attr(verus_only, verus_verify(external_body), verus_spec(out => ensures
     out == wire::names_reserved(json@),
 ))]
@@ -463,7 +481,7 @@ const fn same(a: &[u8], b: &[u8]) -> bool {
 /// Checks what the protocol asks of an event or ack before either peer waits
 /// for attachments. An ack is any array.
 #[cfg_attr(verus_only, verus_spec(out => ensures
-    out is Ok ==> wire::well_formed(data@, attachments as nat, event),
+    out is Ok <==> wire::well_formed(data@, attachments as nat, event),
 ))]
 fn check_payload(data: &str, attachments: usize, event: bool) -> Result<(), SessionError> {
     if !is_array(data) {
@@ -623,7 +641,10 @@ mod tests {
         for packet in [
             "🦀[]",
             "0not json",
+            "0{}",
+            r#"0{"sid":1}"#,
             "4[]",
+            r#"4{"message":1}"#,
             "3[]",
             "1/a,{}",
             "2",

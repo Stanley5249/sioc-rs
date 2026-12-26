@@ -125,6 +125,14 @@ pub uninterp spec fn fits(data: Seq<char>, attachments: nat) -> bool;
 /// Whether an event has a name that Socket.IO keeps for itself.
 pub uninterp spec fn names_reserved(data: Seq<char>) -> bool;
 
+/// Whether the data reads as the payload of CONNECT, an object with a string
+/// `sid` (SIO-S1).
+pub uninterp spec fn is_connect(data: Seq<char>) -> bool;
+
+/// Whether the data reads as the payload of CONNECT_ERROR: an object with a
+/// string `message`, or a bare string as python-socketio sends.
+pub uninterp spec fn is_refusal(data: Seq<char>) -> bool;
+
 pub open spec fn is_namespace(s: Seq<char>) -> bool {
     s.len() > 0 && s[0] == '/' && !s.contains(',') && !s.contains('\x1e')
 }
@@ -169,6 +177,35 @@ pub open spec fn parse(s: Seq<char>) -> Option<Frame> {
             }
         },
         None => None,
+    }
+}
+
+/// The packets that the client reads from a server, at most `limit`
+/// attachments each. The JSON is judged by `is_connect`, `is_refusal`,
+/// `is_array`, `is_named`, `fits` and `names_reserved`, whose code is tested
+/// rather than proved.
+pub open spec fn accepts(s: Seq<char>, limit: nat) -> bool {
+    match parse(s) {
+        Some(frame) => {
+            &&& frame.attachments <= limit
+            &&& (s[0] == '5' || s[0] == '6') ==> frame.attachments > 0
+            &&& frame.sent_by_server()
+        },
+        None => false,
+    }
+}
+
+impl Frame {
+    /// What the protocol lets a server put in a packet of this type.
+    pub open spec fn sent_by_server(self) -> bool {
+        match self.kind {
+            '0' => is_connect(self.data),
+            '1' => self.id is None && self.data.len() == 0,
+            '2' => well_formed(self.data, self.attachments, true) && !names_reserved(self.data),
+            '3' => self.id is Some && well_formed(self.data, self.attachments, false),
+            '4' => is_refusal(self.data),
+            _ => false,
+        }
     }
 }
 
@@ -284,6 +321,17 @@ pub proof fn round_trip(frame: Frame)
         cut_at(frame.ns, rest, ',');
     }
     lead_at(id, frame.data);
+}
+
+/// A packet in its usual form is read exactly when its type allows what it
+/// holds, so the client reads back every packet that it could write.
+pub proof fn reads_its_form(frame: Frame, limit: nat)
+    requires
+        frame.valid(),
+    ensures
+        accepts(frame.text(), limit) == (frame.attachments <= limit && frame.sent_by_server()),
+{
+    round_trip(frame);
 }
 
 } // verus!
