@@ -793,7 +793,7 @@ impl<H: Handle, M, W: Waiter> Core<H, M, W> {
         write
     }
 
-    /// The server has processed every message up to `receipt`.
+    /// R1 lets the client treat each DISCONNECT through `receipt` as complete.
     #[cfg_attr(verus_only, verus_spec(requires old(self).wf(), ensures
         final(self).wf(),
         final(self).held == old(self).held,

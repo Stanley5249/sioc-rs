@@ -107,8 +107,9 @@ pub(crate) enum ServerMessage {
 pub(crate) struct ClientMessage {
     pub text: String,
     pub attachments: Vec<Bytes>,
-    /// Asks the engine to report this id through [`Engine::receipts`] once
-    /// the server has processed the message. Ids only increase.
+    /// Asks the engine to report the transport receipt through
+    /// [`Engine::receipts`]. Ids only increase. Server processing depends on
+    /// R1.
     pub receipt: Option<u64>,
 }
 

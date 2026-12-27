@@ -315,7 +315,7 @@ fn cost(out: &Out) -> usize {
 #[cfg_attr(verus_only, verus_verify)]
 enum Read {
     Packet(Packet),
-    /// The server has processed every message up to the one with this receipt.
+    /// A candidate Ping id. Matching it proves transport receipt only (R1).
     /// Without one, the frame only concerns WebSocket itself.
     Receipt(Option<u64>),
 }

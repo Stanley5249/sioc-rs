@@ -149,7 +149,7 @@ impl<M> Client<M> {
         packet is Connect && self.wire is Connecting || packet is Event && self.wire is Connected
     }
 
-    /// The server is done with every message up to `receipt`.
+    /// R1 lets the client treat each DISCONNECT through `receipt` as complete.
     pub open spec fn processed(self, receipt: u64) -> Self {
         match self.wire {
             Wire::Disconnecting(id) if id <= receipt => Self { wire: Wire::Idle, ..self },

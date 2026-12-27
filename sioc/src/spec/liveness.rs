@@ -104,6 +104,70 @@ impl Goal {
     }
 }
 
+/// A legal run can owe the same CONNECT answer forever.
+pub proof fn silent_server() -> (e: Execution)
+    ensures
+        e.legal(),
+        !e.fair(),
+        forall|i: nat| !#[trigger] e.loses(i),
+        forall|i: nat| i >= 1 ==> !Goal::Connects.reached(#[trigger] (e.states)(i)),
+        forall|i: nat| i >= 3 ==> Duty::Answer.is_owed(#[trigger] (e.states)(i)),
+{
+    let start = State::new();
+    let requested = start.next(Label::Connect(1));
+    let sent = requested.next(Label::Write(0));
+    let waiting = sent.next(Label::Serve);
+    let e = Execution {
+        states: |i: nat| if i == 0 { start } else if i == 1 { requested }
+            else if i == 2 { sent } else { waiting },
+        labels: |i: nat| if i == 0 { Some(Label::Connect(1)) }
+            else if i == 1 { Some(Label::Write(0)) }
+            else if i == 2 { Some(Label::Serve) } else { None },
+    };
+    assert(e.legal());
+    assert(!e.will_answer(Duty::Answer, 3));
+    e
+}
+
+/// An infinite stream of incoming events can starve a continuously ready
+/// write if the scheduler always chooses the read.
+pub proof fn starved_write() -> (e: Execution)
+    ensures
+        e.legal(),
+        !e.fair(),
+        forall|i: nat| !#[trigger] e.loses(i),
+        forall|i: nat| i >= 6 ==> Duty::Write.is_owed(#[trigger] (e.states)(i))
+            && !Goal::Arrives(0).reached((e.states)(i)),
+        forall|i: nat| i >= 6 ==> #[trigger] (e.labels)(i) ==
+            Some(if i % 2 == 0 { Label::Push } else { Label::Deliver(1) }),
+{
+    let start = State::new();
+    let requested = start.next(Label::Connect(1));
+    let sent = requested.next(Label::Write(0));
+    let asking = sent.next(Label::Serve);
+    let joined = asking.next(Label::Answer { accept: true });
+    let connected = joined.next(Label::Deliver(1));
+    let emit = Label::Emit(super::client::Kind::Event);
+    let queued = connected.next(emit);
+    let incoming = queued.next(Label::Push);
+    assert(queued.client.unsent[0].0.number == 0);
+    assert(pending(queued, 0));
+    assert(incoming.next(Label::Deliver(1)).down =~= queued.down);
+    assert(incoming.next(Label::Deliver(1)) == queued);
+    let e = Execution {
+        states: |i: nat| if i == 0 { start } else if i == 1 { requested }
+            else if i == 2 { sent } else if i == 3 { asking } else if i == 4 { joined }
+            else if i == 5 { connected } else if i % 2 == 0 { queued } else { incoming },
+        labels: |i: nat| Some(if i == 0 { Label::Connect(1) } else if i == 1 { Label::Write(0) }
+            else if i == 2 { Label::Serve } else if i == 3 { Label::Answer { accept: true } }
+            else if i == 4 { Label::Deliver(1) } else if i == 5 { emit }
+            else if i % 2 == 0 { Label::Push } else { Label::Deliver(1) }),
+    };
+    assert(e.legal());
+    assert(!e.will_answer(Duty::Write, 6));
+    e
+}
+
 pub open spec fn answer_at(s: State, k: int) -> bool {
     0 <= k < s.down.len() && (s.down[k] is Connect || s.down[k] is Refuse)
 }

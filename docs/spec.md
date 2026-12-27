@@ -18,7 +18,7 @@ The last column names the theorem in [`rules.rs`](../sioc/src/spec/rules.rs) or 
 | P4 | Attachments directly follow the packet that announces them (SIO-F3). | `Decoder::add`, `Session::take`, `websocket::run`, `polling::run` |
 | P5 | A ping gets a pong, and pings that arrive together may share one. A session ends when no ping came for `pingInterval + pingTimeout` (EIO-C6, EIO-C7). | `Session::new`, `Session::on_packet`, `Session::wants`, tests |
 | P6 | Polling has at most one GET and one POST in flight, a session probes WebSocket at most once, and an upgrade loses no packet (EIO-C3, EIO-C4, EIO-C5, EIO-C9). | `Http::get`, `Http::post`, `Http::probe`, `polling::run`, `Session::upgrade` |
-| C1 | CONNECT for a name waits until the server has processed the DISCONNECT before it, because Node closes the connection otherwise. | `server_gets_what_fits` |
+| C1 | Given R1, CONNECT for a name waits until the server has processed the DISCONNECT before it, because Node closes the connection otherwise. | `server_gets_what_fits` |
 | C2 | A reply goes only to the connection that asked, because some servers count ack ids per connection. | `server_gets_what_fits`, `Core::reply` |
 | C3 | Once the client reads that the server ended a namespace, it sends nothing more for the old socket. | `server_gets_what_fits` |
 | C4 | A payload, name or auth value that makes a server close the whole connection is refused before it is sent. Only its size is not checked. | `Payload`, `Core::connect`, tests |
@@ -29,7 +29,7 @@ The last column names the theorem in [`rules.rs`](../sioc/src/spec/rules.rs) or 
 | A5 | An ack that will not come fails. `NotSent` means that the event never left, and `Lost` that the server may have handled it. | `Core::next_message`, `fate`, tests |
 | A6 | A socket ends once and for one reason. No handle waits for a client that is gone. | `socket_gets_its_own`, `Handle::end`, `Core::shut_down`, tests |
 | A7 | A full receiver pauses reads for every namespace instead of losing packets. They go on once it takes a packet or is dropped. | `Core::receive`, `Core::retry_held`, the arguments of `room`, `Session::finish`, `all_come`, tests |
-| A8 | A name can connect again right after it disconnected. A name and a connection that nobody uses are released. | `settled`, `all_come`, `Core::step` |
+| A8 | Given R1, a name can connect again right after it disconnected. A name and a connection that nobody uses are released. | `settled`, `all_come`, `Core::step` |
 | A9 | Channel capacities bound entries, and the sender limits each outgoing batch. Neither limits an incoming polling GET: the engine reads the whole body and decodes its packets before delivery. Outstanding ack handles have no fixed limit. | `Session::has_room`, `websocket::run`, tests |
 
 C4 leaves out the size, because the server announces `maxPayload` after the client may already hold packets, and servers before 4.5 announce none. The server closes the connection over a larger packet.
@@ -78,6 +78,16 @@ The [build inventory](../spec/inventory.py) lists the Rust compiler's control fl
 - The server keeps the server rules of [`protocol.md`](protocol.md), over a connection that keeps EIO-T1. `assumed_server_sends` in [`socketio.rs`](../sioc/src/spec/protocol/socketio.rs) states it: a packet for a namespace is one that the rules allow once the server read on, in order, as far as the client wrote. `Change::environment` in [`link.rs`](../sioc/src/spec/link.rs) asks only this and R1, and `follows` builds the steps of the model's server from it: the server reads as far as it must, sends the packet and the client hears it. Against a server that breaks the rules, the client's side of the protocol still holds, and `Core::receive` ignores a packet out of place.
 - The functions marked `external_body` do what their contracts say, together with the helpers marked `external` that they call. Most sit in [`engine/io.rs`](../sioc/src/engine/io.rs), [`manager/io.rs`](../sioc/src/manager/io.rs) and [`text.rs`](../sioc/src/text.rs), are a few lines long and only call another crate. The few that also decide something, such as which direction of a WebSocket goes first, have a test that fails with a wrong decision. [`trusted.txt`](../sioc/tests/fixtures/trusted.txt) lists all of them and names that test, together with the contracts of other crates and the axioms below. A test compares the list with source declarations and checks that named tests have test attributes. It scans Rust tokens for direct uses of `assume`, `admit` and `assume_new`. It does not expand macros.
 - Verus, its standard library and the compiler are sound, and [`outside.rs`](../sioc/src/spec/outside.rs) describes the types of other crates correctly. Its contracts repeat what the documentation of those crates says, or promise nothing about the result. The axioms in `sioc/src/spec` give a meaning to a name that only the proofs use, or say how Rust reads a `u64` and that a text takes at most `isize::MAX` bytes.
+
+### What an early receipt allows
+
+`early_receipt` in [rules.rs](../sioc/src/spec/rules.rs) checks the case where the server has read DISCONNECT but still holds the namespace. If a replacement socket is waiting, the receipt lets the client write CONNECT immediately. The model excludes that receipt under R1. `reuse_can_wait` constructs a reachable state with a replacement socket waiting for that receipt. If the server finishes the old disconnect before handling the next CONNECT, the two steps leave the same state as finishing before the receipt. This covers one namespace and that pair of steps. It does not establish how a server schedules its handlers. `receipt_cannot_decide` constructs two reachable states with the same client, queues and receipt. The server has finished in only one. Any decision based on the client and receipt alone gets one of these states wrong.
+
+### Why progress needs a server
+
+`silent_server` in [liveness.rs](../sioc/src/spec/liveness.rs) constructs an infinite legal execution. The server reads CONNECT and never answers. No packet is lost, yet the socket never connects or ends. The fairness premise of `comes` excludes this execution. A transport heartbeat alone does not require a namespace answer.
+
+`starved_write` constructs a different legal execution. The server accepts CONNECT and keeps sending events. The client delivers every incoming event while its first outgoing event stays queued forever. The run violates write fairness. This is a counterexample in the model without R3. It says nothing about the probability of that schedule in Tokio.
 
 ## What is not proved
 

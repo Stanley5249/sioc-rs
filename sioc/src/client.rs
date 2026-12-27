@@ -416,8 +416,9 @@ impl SocketBuilder<'_> {
     /// arrives on the receiver, and events emitted before it wait in the
     /// send buffer. Keep a [`SocketSender`] alive, because dropping the last
     /// one disconnects the namespace. A name can connect again right after it
-    /// disconnected, and its CONNECT then waits until the server has processed
-    /// the earlier one.
+    /// disconnected. CONNECT waits for a polling response or a matching
+    /// WebSocket Pong. Safe reuse depends on the server processing the
+    /// earlier DISCONNECT before handling the new CONNECT.
     ///
     /// # Errors
     ///

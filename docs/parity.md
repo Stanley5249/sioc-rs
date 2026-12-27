@@ -37,7 +37,7 @@ Not implemented: `volatile`, `compress`, the `retries` and `ackTimeout` options,
 | Reserved event names | `emit` throws, and the decoder refuses one from the server | A typed `emit` does not compile, a raw packet fails, and one from the server ends the connection | The name is a constant, and the server closes the connection on one (C4) |
 | DISCONNECT before confirmation | Ends the socket | Ignored until CONNECT | A late DISCONNECT may belong to the previous socket. Servers refuse CONNECT with CONNECT_ERROR |
 | Local disconnect during CONNECT | Leaves without waiting | A replacement waits for the outstanding response or session loss. Late success triggers DISCONNECT | A confirmation carries no request id (P1) |
-| CONNECT after a local disconnect | Sent as soon as the transport is writable | Waits until the server has processed DISCONNECT | The server closes the connection if it reads both at once (C1) |
+| CONNECT after a local disconnect | Sent as soon as the transport is writable | Waits for a transport receipt and relies on server ordering (R1) | The server closes the connection if it reads both at once (C1) |
 | An ack held across a reconnection | Answers on the current connection | Fails with `SocketError::Closed` | Servers that count ack ids per socket would match it to a new request (C2) |
 | Unsent events when the engine drops | Lost with the write buffer | Return to their namespace's buffer and can be sent after the next CONNECT | Only events still in the manager for live handles can return. Submission to the engine rules out replay (A3) |
 | Unsent events at server termination | Packets in the write buffer still go out | Dropped | The server closes the connection on a packet for a namespace it left (C3) |

@@ -82,6 +82,93 @@ pub proof fn server_gets_what_fits(s: State)
     inv(s);
 }
 
+/// The premise of `early_receipt` occurs in a legal run. The first socket
+/// leaves, the server reads DISCONNECT and a second socket asks to connect.
+pub proof fn reuse_can_wait() -> (waiting: State)
+    ensures
+        reachable(waiting),
+        waiting.member is Leaving,
+        waiting.acknowledges(1),
+        waiting.client.socket == Some(2u64),
+{
+    let start = State::new();
+    assert(run(Seq::empty()) == Some(start));
+    assert(reachable(start));
+    reaches(start, Label::Connect(1));
+    let first = start.next(Label::Connect(1));
+    reaches(first, Label::Write(0));
+    let sent = first.next(Label::Write(0));
+    reaches(sent, Label::Serve);
+    let asking = sent.next(Label::Serve);
+    let answer = Label::Answer { accept: true };
+    reaches(asking, answer);
+    let joined = asking.next(answer);
+    reaches(joined, Label::Deliver(1));
+    let connected = joined.next(Label::Deliver(1));
+    reaches(connected, Label::Leave);
+    let closing = connected.next(Label::Leave);
+    reaches(closing, Label::Write(1));
+    let sent = closing.next(Label::Write(1));
+    reaches(sent, Label::Serve);
+    let leaving = sent.next(Label::Serve);
+    reaches(leaving, Label::Connect(2));
+    leaving.next(Label::Connect(2))
+}
+
+/// Forget changes only the server. No predicate on the local state and
+/// transport receipt can decide whether R1 permits that receipt.
+pub proof fn receipt_cannot_decide(decide: spec_fn(super::client::Client<Msg>, u64) -> bool)
+    ensures
+        exists|s: State| reachable(s) && s.acknowledges(1)
+            && #[trigger] decide(s.client, 1) != s.enabled(Label::Receipt(1)),
+{
+    let waiting = reuse_can_wait();
+    reaches(waiting, Label::Forget);
+    let done = waiting.next(Label::Forget);
+    assert(done.client == waiting.client && done.up == waiting.up && done.down == waiting.down);
+    let witness = if decide(waiting.client, 1) { waiting } else { done };
+    assert(reachable(witness) && witness.acknowledges(1)
+        && decide(witness.client, 1) != witness.enabled(Label::Receipt(1)));
+}
+
+/// C1: a transport receipt can release CONNECT while the server still
+/// holds the name. Compare the two orders when the server finishes before
+/// it handles the next CONNECT. Keep the real server state on the early path.
+pub proof fn early_receipt(s: State, receipt: u64, next: u64)
+    requires
+        reachable(s),
+        s.member is Leaving,
+        s.acknowledges(receipt),
+        s.client.socket is Some,
+    ensures
+        !s.enabled(Label::Receipt(receipt)),
+        !s.client.ready(),
+        ({
+            let early = State { client: s.client.processed(receipt), ..s };
+            let written = early.next(Label::Write(next));
+            let ordered = s.next(Label::Forget).next(Label::Receipt(receipt)).next(Label::Write(next));
+            &&& early.enabled(Label::Write(next))
+            &&& written.member is Leaving
+            &&& written.up == seq![Up::Connect(s.client.socket->0)]
+            &&& !reachable(written)
+            &&& reachable(ordered)
+            &&& ordered == State { member: Member::Absent, ..written }
+        }),
+{
+    inv(s);
+    let early = State { client: s.client.processed(receipt), ..s };
+    let written = early.next(Label::Write(next));
+    assert(s.up.len() == 0);
+    assert(written.up =~= seq![Up::Connect(s.client.socket->0)]);
+    if reachable(written) {
+        server_gets_what_fits(written);
+    }
+    reaches(s, Label::Forget);
+    let done = s.next(Label::Forget);
+    reaches(done, Label::Receipt(receipt));
+    reaches(done.next(Label::Receipt(receipt)), Label::Write(next));
+}
+
 /// P2 and A6: a socket only gets, and is only ended by, what the server meant
 /// for it, even if the name had other sockets before.
 pub proof fn socket_gets_its_own(s: State, connection: u64)
