@@ -25,6 +25,20 @@ pub open spec fn number(s: Seq<char>) -> nat
     if s.len() == 0 { 0 } else { number(s.drop_last()) * 10 + (s.last() as int - '0' as int) as nat }
 }
 
+/// Once a decimal prefix overflows, no suffix can bring it back in range.
+pub proof fn prefix_bound(s: Seq<char>, n: int)
+    requires 0 <= n <= s.len(),
+    ensures number(s.take(n)) <= number(s),
+    decreases s.len(),
+{
+    if n < s.len() {
+        prefix_bound(s.drop_last(), n);
+        assert(s.drop_last().take(n) =~= s.take(n));
+    } else {
+        assert(s.take(n) =~= s);
+    }
+}
+
 pub open spec fn id(digits: Seq<char>) -> Option<u64> {
     if digits.len() > 0 && number(digits) <= u64::MAX { Some(number(digits) as u64) } else { None }
 }
@@ -105,7 +119,11 @@ pub open spec fn well_formed(data: Seq<char>, attachments: nat, event: bool) -> 
 pub uninterp spec fn is_array(data: Seq<char>) -> bool;
 
 /// The text without the white space before it.
-pub uninterp spec fn trimmed(s: Seq<char>) -> Seq<char>;
+pub open spec fn trimmed(s: Seq<char>) -> Seq<char>
+    decreases s.len(),
+{
+    if s.len() > 0 && s[0].is_whitespace() { trimmed(s.drop_first()) } else { s }
+}
 
 /// The inside of an array, up to the end of the text.
 pub open spec fn elements(data: Seq<char>) -> Seq<char> {
@@ -274,7 +292,7 @@ pub proof fn cut_at(a: Seq<char>, b: Seq<char>, separator: char)
     assert(s.skip((a.len() + 1) as int) =~= b);
 }
 
-proof fn lead_at(a: Seq<char>, b: Seq<char>)
+pub proof fn lead_at(a: Seq<char>, b: Seq<char>)
     requires
         all_digits(a),
         b.len() > 0 ==> !is_digit(b[0]),

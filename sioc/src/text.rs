@@ -1,10 +1,14 @@
-//! The string operations of both packet codecs. Verus takes them as they are,
-//! so each only wraps the standard library.
+//! The string operations shared by the two packet codecs.
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use bytes::Bytes;
 #[cfg(verus_only)]
-use {crate::spec::outside::*, crate::spec::wire, vstd::prelude::*, vstd::utf8::encode_utf8};
+use {
+    crate::spec::outside::*,
+    crate::spec::wire,
+    vstd::prelude::*,
+    vstd::utf8::{self, encode_utf8},
+};
 
 /// The first character and the rest.
 #[cfg_attr(verus_only, verus_spec(out => ensures
@@ -20,27 +24,132 @@ pub(crate) fn pop(text: &str) -> Option<(char, &str)> {
 }
 
 /// The text without the white space before it.
-#[cfg_attr(verus_only, verus_verify(external_body), verus_spec(out => ensures out@ == wire::trimmed(text@)))]
+#[cfg_attr(verus_only, verus_spec(out => ensures out@ == wire::trimmed(text@)))]
 pub(crate) fn trim(text: &str) -> &str {
-    text.trim_start()
+    let mut rest = text;
+    #[cfg_attr(verus_only, verus_spec(
+        invariant wire::trimmed(rest@) == wire::trimmed(text@),
+        decreases rest@.len(),
+    ))]
+    loop {
+        match pop(rest) {
+            Some((c, tail)) if c.is_whitespace() => rest = tail,
+            _ => return rest,
+        }
+    }
+}
+
+/// Convert the suffix found by a character scan into a byte boundary.
+#[cfg_attr(verus_only, verus_spec(out =>
+    requires
+        rest@.len() <= text@.len(),
+        rest@ == text@.skip(text@.len() - rest@.len()),
+    ensures
+        out@ == text@.take(text@.len() - rest@.len()),
+        text@ == out@ + rest@,
+))]
+fn before<'a>(text: &'a str, rest: &str) -> &'a str {
+    proof_decl! { let ghost prefix = text@.take(text@.len() - rest@.len()); }
+    proof! {
+        assert(text@ =~= prefix + rest@);
+        utf8::encode_utf8_concat(prefix, rest@);
+    }
+    let at = size(text) - size(rest);
+    proof! {
+        let all = encode_utf8(text@);
+        let suffix = encode_utf8(rest@);
+        utf8::encode_utf8_valid_utf8(text@);
+        utf8::is_char_boundary_start_end_of_seq(all);
+        if at < all.len() {
+            utf8::encode_utf8_valid_utf8(rest@);
+            utf8::is_char_boundary_start_end_of_seq(suffix);
+            utf8::is_char_boundary_iff_not_is_continuation_byte(suffix, 0);
+            assert(all[at as int] == suffix[0]);
+            utf8::is_char_boundary_iff_not_is_continuation_byte(all, at as int);
+        }
+    }
+    let head = text.split_at(at).0;
+    proof! {
+        assert(encode_utf8(head@) =~= encode_utf8(prefix));
+        utf8::encode_utf8_decode_utf8(head@);
+        utf8::encode_utf8_decode_utf8(prefix);
+    }
+    head
 }
 
 /// The text before and after the first `separator`.
-#[cfg_attr(verus_only, verus_verify(external_body), verus_spec(out => ensures
+#[cfg_attr(verus_only, verus_spec(out => ensures
     wire::cut(text@, separator) == match out { Some((a, b)) => Some((a@, b@)), None => None },
     out is Some ==> ((out->0).1)@.len() < text@.len(),
 ))]
 pub(crate) fn cut(text: &str, separator: char) -> Option<(&str, &str)> {
-    text.split_once(separator)
+    let mut rest = text;
+    #[cfg_attr(verus_only, verus_spec(
+        invariant
+            rest@.len() <= text@.len(),
+            rest@ == text@.skip(text@.len() - rest@.len()),
+            forall|i| 0 <= i < text@.len() - rest@.len() ==> #[trigger] text@[i] != separator,
+        decreases rest@.len(),
+    ))]
+    while !rest.is_empty() {
+        let (c, tail) = pop(rest).unwrap();
+        proof! {
+            let i = text@.len() - rest@.len();
+            assert(c == text@[i]);
+            assert(tail@ =~= text@.skip(i + 1));
+        }
+        if c == separator {
+            let head = before(text, rest);
+            proof! {
+                assert(forall|i| 0 <= i < head@.len() ==> head@[i] == text@[i]);
+                assert(text@ =~= head@.push(separator) + tail@);
+                wire::cut_at(head@, tail@, separator);
+            }
+            return Some((head, tail));
+        }
+        rest = tail;
+    }
+    proof! {
+        assert(!text@.contains(separator));
+        wire::cut_none(text@, separator);
+    }
+    None
 }
 
 /// The digits that the text starts with, and the rest.
-#[cfg_attr(verus_only, verus_verify(external_body), verus_spec(out => ensures
+#[cfg_attr(verus_only, verus_spec(out => ensures
     (out.0@, out.1@) == wire::lead(text@),
     wire::all_digits(out.0@),
 ))]
 pub(crate) fn digits(text: &str) -> (&str, &str) {
-    text.split_at(text.bytes().take_while(u8::is_ascii_digit).count())
+    let mut rest = text;
+    #[cfg_attr(verus_only, verus_spec(
+        invariant
+            rest@.len() <= text@.len(),
+            rest@ == text@.skip(text@.len() - rest@.len()),
+            forall|i| 0 <= i < text@.len() - rest@.len() ==> wire::is_digit(#[trigger] text@[i]),
+        decreases rest@.len(),
+    ))]
+    loop {
+        match pop(rest) {
+            Some((c, tail)) if c.is_ascii_digit() => {
+                proof! {
+                    let i = text@.len() - rest@.len();
+                    assert(c == text@[i]);
+                    assert(tail@ =~= text@.skip(i + 1));
+                }
+                rest = tail;
+            }
+            _ => {
+                let head = before(text, rest);
+                proof! {
+                    assert(forall|i| 0 <= i < head@.len() ==> head@[i] == text@[i]);
+                    wire::lead_at(head@, rest@);
+                }
+                return (head, rest);
+            }
+        }
+    }
 }
 
 /// The number that digits stand for, if it fits.
@@ -49,8 +158,39 @@ pub(crate) fn digits(text: &str) -> (&str, &str) {
     ensures out == wire::id(text@),
 ))]
 pub(crate) fn number(text: &str) -> Option<u64> {
-    proof! { broadcast use parsed_number; }
-    text.parse().ok()
+    if text.is_empty() {
+        return None;
+    }
+    let mut rest = text;
+    let mut value = 0u64;
+    #[cfg_attr(verus_only, verus_spec(
+        invariant
+            rest@.len() <= text@.len(),
+            rest@ == text@.skip(text@.len() - rest@.len()),
+            value == wire::number(text@.take(text@.len() - rest@.len())),
+            wire::all_digits(text@), text@.len() > 0,
+        decreases rest@.len(),
+    ))]
+    while !rest.is_empty() {
+        let (digit, tail) = pop(rest).unwrap();
+        proof! {
+            let i = text@.len() - rest@.len();
+            let prefix = text@.take(i + 1);
+            assert(digit == text@[i]);
+            assert(prefix.last() == digit);
+            assert(prefix.drop_last() =~= text@.take(i));
+            assert(tail@ =~= text@.skip(i + 1));
+            wire::prefix_bound(text@, i + 1);
+        }
+        let next = u128::from(value) * 10 + u128::from(digit as u8 - b'0');
+        if next > u128::from(u64::MAX) {
+            return None;
+        }
+        value = next as u64;
+        rest = tail;
+    }
+    proof! { assert(text@.take(text@.len() as int) =~= text@); }
+    Some(value)
 }
 
 /// Allocates nothing, unlike `to_string`, because every request has an id.
@@ -68,11 +208,14 @@ pub(crate) fn push_number(text: &mut String, number: u64) {
 
 /// How many bytes the text takes.
 #[cfg_attr(verus_only, verus_spec(out => ensures
-    out == encode_utf8(text@).len() && out <= isize::MAX,
+    out == encode_utf8(text@).len(),
 ))]
+#[expect(
+    clippy::needless_as_bytes,
+    reason = "the slice length proves the UTF-8 byte count fits in usize"
+)]
 pub(crate) fn size(text: &str) -> usize {
-    proof! { broadcast use text_size; }
-    text.len()
+    text.as_bytes().len()
 }
 
 #[cfg_attr(verus_only, verus_verify(external_body), verus_spec(ensures
@@ -120,6 +263,11 @@ mod tests {
 
     #[test]
     fn texts_split_as_the_specification_says() {
+        assert_eq!(cut("台灣。測試。", '。'), Some(("台灣", "測試。")));
+        assert_eq!(digits("42０3"), ("42", "０3"));
+        for text in ["\t\r\n 0", "\u{2003}\u{3000}9", "\u{200b}a", " \u{a0}"] {
+            assert_eq!(trim(text), text.trim_start());
+        }
         for text in texts(4) {
             let (before, rest) = until(&text, |c| c == ',');
             let after = rest.get(1..).map(String::from_iter);
@@ -146,6 +294,9 @@ mod tests {
         ] {
             assert_eq!(number(text), expected, "{text:?}");
         }
+        let zeros = "0".repeat(4096);
+        assert_eq!(number(&format!("{zeros}42")), Some(42));
+        assert_eq!(number(&format!("18446744073709551616{zeros}")), None);
         for number in [0, 9, 10, 1_000_203, u64::MAX] {
             let mut digits = Vec::new();
             let mut rest = number;

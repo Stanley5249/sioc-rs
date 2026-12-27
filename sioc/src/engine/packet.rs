@@ -336,7 +336,9 @@ pub(crate) fn encode_payload(queue: &mut VecDeque<Packet>, max_payload: u64) -> 
             assert(taken.last() == *packet);
             assert(body@ + next@ =~= batch(taken));
         }
-        if count > 0 && (text::size(&body) as u64) + (text::size(&next) as u64) > max_payload {
+        if count > 0
+            && text::size(&body) as u128 + text::size(&next) as u128 > u128::from(max_payload)
+        {
             break;
         }
         io::trace("sent packet", packet);

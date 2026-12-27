@@ -4,13 +4,11 @@
 use bytestring::ByteString;
 use vstd::prelude::*;
 use vstd::std_specs::cmp::PartialEqSpec;
-use vstd::string::StringSliceAdditionalSpecFns;
 
 use crate::engine::ServerMessage;
 use crate::error::{CloseReason, SessionError, SocketError, TerminalError};
 use crate::packet::{Connect, ConnectError, DynAck, DynEvent, ServerPacket};
 use crate::parser::Decoded;
-use crate::spec::wire;
 
 verus! {
 
@@ -150,38 +148,6 @@ pub assume_specification[ ByteString::slice_ref ](text: &ByteString, part: &str)
 pub assume_specification<'a>[ core::str::Chars::<'a>::as_str ](chars: &core::str::Chars<'a>) -> (out: &'a str)
     ensures
         out@ == vstd::std_specs::iter::IteratorSpec::remaining(chars),
-;
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExParseIntError(core::num::ParseIntError);
-
-/// What `parse` reads.
-pub uninterp spec fn parsed<F>(text: Seq<char>) -> Option<F>;
-
-#[verifier::external_trait_specification]
-pub trait ExFromStr: Sized {
-    type ExternalTraitSpecificationFor: core::str::FromStr;
-
-    type Err;
-}
-
-pub assume_specification<F: core::str::FromStr>[ str::parse::<F> ](text: &str) -> (out: Result<F, F::Err>)
-    ensures
-        parsed::<F>(text@) == match out { Ok(value) => Some(value), Err(_) => None },
-;
-
-pub broadcast axiom fn parsed_number(text: Seq<char>)
-    requires
-        wire::all_digits(text),
-    ensures
-        #[trigger] parsed::<u64>(text) == wire::id(text),
-;
-
-/// Rust allocates at most `isize::MAX` bytes.
-pub broadcast axiom fn text_size(text: &str)
-    ensures
-        #[trigger] text.spec_bytes().len() <= isize::MAX,
 ;
 
 #[verifier::external_type_specification]
