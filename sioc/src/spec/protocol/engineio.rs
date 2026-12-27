@@ -110,13 +110,22 @@ pub(crate) proof fn rules_allow_polling()
 /// The server's side. The client checks each, so none is a premise.
 /// EIO-S1: the first packet of a session.
 pub(crate) open spec fn server_opens(first: Packet) -> bool {
-    first is Open
+    first matches Packet::Open(h) && {
+        &&& ns_text(h.sid).len() > 0
+        &&& h.ping_interval > 0 || h.ping_timeout > 0
+        &&& h.max_payload != Some(0u64)
+    }
 }
 
 /// EIO-S2: the answer to a successful POST. python-engineio writes it in
 /// capitals, which `docs/profiles/python-socketio.md` records.
 pub(crate) open spec fn server_answers_post(body: Seq<char>) -> bool {
     body == seq!['o', 'k']
+}
+
+/// Python also uses uppercase OK.
+pub(crate) open spec fn accepted_post(body: Seq<char>) -> bool {
+    server_answers_post(body) || body == seq!['O', 'K']
 }
 
 /// EIO-S4: the answer to the probe.

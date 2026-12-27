@@ -24,6 +24,8 @@ The [design](design.md) describes the result, and the [protocol comparison](pari
 
 ## Queues
 
+- Polling limits each incoming GET separately. A byte limit alone still lets many short packets fill a much larger queue. The byte limit matches the default WebSocket message limit. Revisit both limits if a supported server needs larger batches.
+- The default polling client refuses redirects because a redirected POST can send application data to a different endpoint. Applications that need redirects can supply their own HTTP client.
 - Queue limits count entries, as discussed in [#12]. A shared byte budget would couple independent queues and still not bound a single read.
 - A full receiver pauses reads, as discussed in [#37]. Ending its namespace, at once or after a time limit, would lose data to protect the application from its own pace.
 - Events and replies share one send buffer. A separate reply capacity in [#43] only made up for the polling order of the old actor.

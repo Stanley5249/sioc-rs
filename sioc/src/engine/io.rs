@@ -194,14 +194,38 @@ pub(crate) uninterp spec fn room(ports: Ports) -> bool;
 
 } // verus!
 
-async fn answer(request: reqwest::RequestBuilder) -> Result<Bytes, SessionError> {
-    Ok(request.send().await?.error_for_status()?.bytes().await?)
+const MAX_GET: usize = 64 * 1024 * 1024;
+
+async fn answer(request: reqwest::RequestBuilder, limit: usize) -> Result<Bytes, SessionError> {
+    let mut response = request.send().await?;
+    if response.status() != reqwest::StatusCode::OK {
+        return Err(TerminalError::HttpStatus(response.status().as_u16()).into());
+    }
+    let oversized = || SessionError::Protocol("polling response too large");
+    if response
+        .content_length()
+        .is_some_and(|len| len > limit as u64)
+    {
+        return Err(oversized());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > limit - body.len() {
+            return Err(oversized());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body.into())
 }
 
 /// Opens a polling session.
 #[cfg_attr(verus_only, verus_verify(external_body))]
 pub(crate) async fn get(config: &Config) -> Result<Bytes, SessionError> {
-    answer(config.http.get(config.url(Transport::Polling, None)?)).await
+    answer(
+        config.http.get(config.url(Transport::Polling, None)?),
+        MAX_GET,
+    )
+    .await
 }
 
 /// The requests of a polling session.
@@ -244,7 +268,7 @@ impl Http {
             got(*final(self)) == got(*old(self)), posted(*final(self)) == posted(*old(self)),
     ))]
     pub(super) fn get(&mut self) {
-        let answer = answer(self.client.get(self.url.clone()));
+        let answer = answer(self.client.get(self.url.clone()), MAX_GET);
         self.requests.push(answer.map(Polled::Got).boxed());
     }
 
@@ -255,7 +279,7 @@ impl Http {
             got(*final(self)) == got(*old(self)), posted(*final(self)) == posted(*old(self)).push(body@),
     ))]
     pub(super) fn post(&mut self, body: String) {
-        let answer = answer(self.client.post(self.url.clone()).body(body));
+        let answer = answer(self.client.post(self.url.clone()).body(body), 2);
         self.requests.push(answer.map(Polled::Posted).boxed());
     }
 
@@ -443,4 +467,103 @@ pub(crate) fn pong(data: Bytes) -> Option<u64> {
 #[cfg_attr(verus_only, verus_verify(external_body))]
 pub(crate) fn warn(message: &'static str, error: &SessionError) {
     tracing::warn!(%error, "{message}");
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::client::ClientBuilder;
+    use crate::error::CloseReason;
+
+    #[tokio::test]
+    async fn polling_rejects_redirects_and_oversized_handshakes() {
+        for (head, expected) in [
+            (
+                "307 Temporary Redirect\r\nLocation: /other\r\nContent-Length: 0".to_owned(),
+                TerminalError::HttpStatus(307),
+            ),
+            (
+                format!("200 OK\r\nContent-Length: {}", MAX_GET + 1),
+                TerminalError::Protocol,
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let client = ClientBuilder::new(url.parse().unwrap())
+                .reconnection(None)
+                .open()
+                .unwrap();
+            let (tx, _rx) = client.socket().connect().unwrap();
+            let exchange = async {
+                let mut socket = request(&listener).await;
+                let response = format!("HTTP/1.1 {head}\r\nConnection: close\r\n\r\n");
+                socket.write_all(response.as_bytes()).await.unwrap();
+                tokio::select! {
+                    reason = tx.closed() => assert!(matches!(reason, CloseReason::Connection(error) if error == expected)),
+                    _ = listener.accept() => panic!("followed a polling redirect"),
+                }
+                client.join().await;
+            };
+            tokio::time::timeout(Duration::from_secs(5), exchange)
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn request(listener: &TcpListener) -> tokio::net::TcpStream {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await.unwrap());
+        }
+        socket
+    }
+
+    #[tokio::test]
+    async fn polling_checks_status_and_bounds_each_response() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        for (status, reply, expected) in [
+            (200, "Content-Length: 2\r\n\r\nok", true),
+            (201, "Content-Length: 2\r\n\r\nok", false),
+            (206, "Content-Length: 2\r\n\r\nok", false),
+            (302, "Content-Length: 2\r\n\r\nok", false),
+            (400, "Content-Length: 2\r\n\r\nok", false),
+            (200, "Content-Length: 3\r\n\r\n", false),
+            (
+                200,
+                "Transfer-Encoding: chunked\r\n\r\n1\r\no\r\n1\r\nk\r\n0\r\n\r\n",
+                true,
+            ),
+            (
+                200,
+                "Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n1\r\nx\r\n",
+                false,
+            ),
+        ] {
+            let server = async {
+                let mut socket = request(&listener).await;
+                let response = format!("HTTP/1.1 {status} test\r\nConnection: close\r\n{reply}");
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket
+            };
+            let exchange = async { tokio::join!(answer(client.post(&url), 2), server) };
+            let (result, _socket) = tokio::time::timeout(Duration::from_secs(5), exchange)
+                .await
+                .expect("reject oversized responses before EOF");
+            if expected {
+                assert_eq!(result.unwrap(), "ok");
+            } else if status == 200 {
+                assert!(matches!(result, Err(SessionError::Protocol(_))));
+            } else {
+                assert!(
+                    matches!(result, Err(SessionError::Failure(TerminalError::HttpStatus(code))) if code == status)
+                );
+            }
+        }
+    }
 }

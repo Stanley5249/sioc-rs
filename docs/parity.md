@@ -2,7 +2,7 @@
 
 The references are [socket.io-client 4.8.4](https://github.com/socketio/socket.io/tree/socket.io-client@4.8.4/packages/socket.io-client/lib) and [engine.io-client 6.6.7](https://github.com/socketio/socket.io/blob/11a6f561a757264c3231c3383c4cdbf37bcf52de/packages/engine.io-client/lib/socket.ts).
 
-Most differences come from two Rust choices. A full application channel waits instead of growing. A polling GET body is buffered separately. And the application reads events from a receiver in its own loop instead of registering callbacks. Ids such as A7 refer to the rules of the [specification](spec.md).
+A full application channel waits instead of growing. The application reads events from a receiver in its own loop instead of registering callbacks. Ids such as A7 refer to the rules of the [specification](spec.md).
 
 ## Manager and socket.io-client
 
@@ -76,6 +76,7 @@ Not implemented: WebTransport, `rememberUpgrade`, and `tryAllTransports`.
 | Behavior | engine.io-client | sioc | Reason |
 | --- | --- | --- | --- |
 | Polling POST response | Accepts a successful HTTP request | Accepts only the body `ok` or `OK` | The protocol specifies `ok` and python-engineio sends `OK` |
+| Polling responses | Uses the browser or Node transport | Limits bytes and packets per GET, requires HTTP 200 and refuses redirects by default | Bounds buffering and checks EIO-S2 |
 | Polling batch size | Limits bytes | Also limits each POST to 16 packets | python-engineio rejects larger batches |
 | Session query | Copies the query and sets `sid` once connected | Reserves `EIO`, `transport` and `sid` even on the first request | A stale `sid` would address a different session |
 | A ping while a pong is unsent | Writes a pong for each ping | Keeps the one unsent pong | The server needs one pong per window (P5) |

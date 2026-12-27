@@ -151,7 +151,10 @@ impl ClientBuilder {
         Self {
             url,
             path: "socket.io/".to_owned(),
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("the default HTTP client can initialize"),
             connector: Connector(Box::new(|url| engine::connect(url).boxed())),
             transport: Transport::default(),
             channels: ChannelConfig::default(),
@@ -169,6 +172,9 @@ impl ClientBuilder {
 
     /// Sets the HTTP client for polling. Closing a polling session waits for
     /// the server to answer the Close request, up to 30 seconds.
+    /// The default client refuses redirects. A custom client controls its own
+    /// redirect policy. Polling requires HTTP 200 and accepts at most 64 MiB
+    /// and 65,536 packets per GET, including the handshake.
     pub fn http_client(mut self, client: reqwest::Client) -> Self {
         self.http = client;
         self

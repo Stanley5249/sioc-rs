@@ -39,7 +39,7 @@ Server
 
 ## Queues and backpressure
 
-- `ChannelConfig` bounds entries, not bytes. The polling engine reads and decodes one whole GET before its packets enter the channel (A9).
+- `ChannelConfig` bounds entries, not bytes. The polling engine checks the declared length and counts bytes as it reads each GET. It limits the number of packets it decodes before they enter the channel (A9).
 - An accepted packet keeps its send slot until the engine takes it or the client drops it, also while the client reconnects.
 - `Core` holds at most one packet for a full receiver, and the driver reads nothing more from the engine until it is delivered (A7). Writes, receipts and commands from handles go on.
 - The end of a session waits behind the packets read before it, so a slow receiver still gets them. The engine meanwhile takes no message, because `Core` keeps the unsent ones for the next connection (A3).

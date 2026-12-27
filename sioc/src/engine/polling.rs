@@ -19,6 +19,19 @@ use super::session::{Session, Wants};
 use super::{Config, websocket};
 use crate::error::SessionError;
 
+#[cfg_attr(verus_only, verus_spec(out => ensures
+    out == crate::spec::protocol::engineio::accepted_post(body@),
+))]
+fn accepted_post(body: &str) -> bool {
+    proof! {
+        reveal_strlit("ok");
+        reveal_strlit("OK");
+        assert("ok"@ =~= seq!['o', 'k']);
+        assert("OK"@ =~= seq!['O', 'K']);
+    }
+    body == "ok" || body == "OK"
+}
+
 /// Sends the first GET. The server may batch packets after Open, which the
 /// session delivers first.
 #[cfg_attr(verus_only, verus_verify)]
@@ -26,10 +39,10 @@ pub(super) async fn handshake(
     config: &Config,
 ) -> Result<(Handshake, VecDeque<Packet>), SessionError> {
     let mut packets = unpack(io::get(config).await?)?;
-    let Some(Packet::Open(handshake)) = packets.pop_front() else {
+    let Some(first) = packets.pop_front() else {
         return Err(SessionError::Protocol("expected an Open packet"));
     };
-    Ok((handshake, packets))
+    Ok((first.into_handshake()?, packets))
 }
 
 /// Polls until the session ends. When the server offers WebSocket, probes it
@@ -198,7 +211,7 @@ async fn poll(
             Polled::Posted(answer) => {
                 // python-engineio sends uppercase OK.
                 let answer = ByteString::try_from(answer?).unwrap_or_default();
-                if answer.as_str() != "ok" && answer.as_str() != "OK" {
+                if !accepted_post(answer.as_str()) {
                     return Err(SessionError::Protocol("unexpected polling response"));
                 }
                 polling.posting = false;

@@ -7,6 +7,7 @@ Follow the [installation instructions](../README.md#installation) for 0.6. Remov
 - Replace `Client::builder(url)` with `ClientBuilder::new(url)`. Pass a `url::Url`. The connection opens with the first namespace and closes when the last one disconnects.
 - Remove `.await` from `client.connect(ns)` and `client_tx.disconnect()`. Use `client.socket().connect()` for the root namespace. Replace `connect_with` with `client.socket().namespace(ns).auth(&value).connect()`. Auth must serialize to a JSON object.
 - Namespace names must start with `/` and cannot contain a comma or U+001E. Trying to open a namespace twice returns `SocketError::NamespaceConflict`.
+- Use the final polling URL. The default HTTP client refuses redirects, and polling requires HTTP 200. Each GET has separate byte and packet limits documented on `ClientBuilder::http_client`.
 - If you reconnect a namespace on the same session, the server must finish the earlier disconnect before handling the next CONNECT. A WebSocket Pong alone cannot confirm this.
 - Each handshake has a 20-second timeout. The client retries connection failures indefinitely with backoff. Use `.timeout(None)` to disable the deadline or `.reconnection(None)` to disable retries. A new `ServerPacket::Connect` confirms each reconnection.
 - In 0.5, a lost connection ended the receiver. Now the receiver stays open while the client reconnects, and the server sees a new session. If your state belongs to one server session, such as a joined room, set `.reconnection(None)` or treat each later `Connect` as a fresh start.

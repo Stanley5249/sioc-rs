@@ -30,7 +30,7 @@ The last column names the theorem in [`rules.rs`](../sioc/src/spec/rules.rs) or 
 | A6 | A socket ends once and for one reason. No handle waits for a client that is gone. | `socket_gets_its_own`, `Handle::end`, `Core::shut_down`, tests |
 | A7 | A full receiver pauses reads for every namespace instead of losing packets. They go on once it takes a packet or is dropped. | `Core::receive`, `Core::retry_held`, the arguments of `room`, `Session::finish`, `all_come`, tests |
 | A8 | Given R1, a name can connect again right after it disconnected. A name and a connection that nobody uses are released. | `settled`, `all_come`, `Core::step` |
-| A9 | Channel capacities bound entries, and the sender limits each outgoing batch. Neither limits an incoming polling GET: the engine reads the whole body and decodes its packets before delivery. Outstanding ack handles have no fixed limit. | `Session::has_room`, `websocket::run`, tests |
+| A9 | Channel capacities bound entries, and the sender limits each outgoing batch. The engine separately limits the bytes and packet count of each polling GET before delivery. It reads at most two bytes into the POST response buffer. Outstanding ack handles have no fixed limit. | `Session::has_room`, `websocket::run`, tests |
 
 C4 leaves out the size, because the server announces `maxPayload` after the client may already hold packets, and servers before 4.5 announce none. The server closes the connection over a larger packet.
 
@@ -64,6 +64,8 @@ The [build inventory](../spec/inventory.py) lists the Rust compiler's control fl
    - The engine: [`engine.rs`](../sioc/src/spec/engine.rs) keeps a log of each channel and connection. At every step of both loops, what was read is with the manager or waits for room there, unless the manager is gone, and what was taken from the manager is with the server or waits in the [`Session`](../sioc/src/engine/session.rs), all in order. While the WebSocket loop waits, it flushes what the socket still holds.
 2. **Loom exhausts** the interleavings of the real core, its lock and its wakeups for up to two threads in [`wake.rs`](../sioc/src/manager/wake.rs).
 3. **Tests compare** the real driver and handles with the proved core, for every script of five actions, in [`conformance.rs`](../sioc/src/manager/conformance.rs). In [`faults.rs`](../sioc/tests/integration/e2e/faults.rs) a relay cuts, stalls and splits the connections to a real server, and the client must recover with A2, A5 and A7 intact. `just trace-e2e` records what each real server sends and reads during the end-to-end tests, and [`traces.rs`](../sioc/tests/integration/traces.rs) checks the trace against the server rules and the client's SIO-C1 and SIO-B2. What a server does beyond them must be in its [profile](profiles/). The other tests cover the public handles, time and real servers.
+
+The client requires HTTP 200 for polling and checks each POST body against EIO-S2 or the Python exception before reporting a receipt. The default polling client refuses redirects. The HTTP status and response size checks run in the I/O layer and have tests. Verus checks which decoded POST bodies, Open packets and probe replies the client accepts. An Open needs a nonempty session id, a positive heartbeat window and a positive payload limit when present.
 
 ## Assumptions
 

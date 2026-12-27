@@ -244,8 +244,11 @@ async fn survive(args: &[&str], transport: Transport) {
     // Otherwise the relay did no harm and the test shows nothing.
     assert!(connections >= 2 * NAMESPACES * SEEDS.count());
     assert!(lost > 0);
-    // Requests that the relay cut can keep the server from ending on its own,
-    // so dropping it here kills it.
+    // A cut request can keep the JS server alive, so let Drop kill it.
+    // Killing uv leaves its Python child with the test's output pipes.
+    if std::env::var("SIOC_SERVER").as_deref() == Ok("python-socketio") {
+        server.stop().await;
+    }
 }
 
 #[tokio::test]

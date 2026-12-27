@@ -9,6 +9,7 @@ use serde::Deserialize;
 use {
     crate::spec::engine::holds,
     crate::spec::outside::{base64, ns_text},
+    crate::spec::protocol::engineio::{server_answers_probe, server_opens},
     crate::spec::wire,
     vstd::prelude::*,
     vstd::utf8::encode_utf8,
@@ -52,6 +53,10 @@ pub(crate) enum Packet {
     Upgrade,
     Noop,
 }
+
+/// A9 also bounds the queue of decoded packets in one GET.
+#[cfg_attr(verus_only, verus_verify)]
+const MAX_INCOMING: usize = 65_536;
 
 /// Python-engineio refuses a POST with more packets.
 #[cfg_attr(verus_only, verus_verify)]
@@ -124,6 +129,35 @@ pub(crate) open spec fn parts(body: Seq<char>) -> Seq<Seq<char>>
 
 #[cfg_attr(verus_only, verus_verify)]
 impl Packet {
+    #[cfg_attr(verus_only, verus_spec(out => ensures
+        out is Ok <==> server_opens(self),
+        out is Ok ==> self == Packet::Open(out->Ok_0),
+    ))]
+    pub(super) fn into_handshake(self) -> Result<Handshake, SessionError> {
+        let Self::Open(h) = self else {
+            return Err(SessionError::Protocol("expected an Open packet"));
+        };
+        if text::pop(h.sid.as_str()).is_none()
+            || (h.ping_interval == 0 && h.ping_timeout == 0)
+            || matches!(h.max_payload, Some(0))
+        {
+            return Err(SessionError::Protocol("invalid Open parameters"));
+        }
+        Ok(h)
+    }
+
+    #[cfg_attr(verus_only, verus_spec(out => ensures out == server_answers_probe(*self)))]
+    pub(super) fn answers_probe(&self) -> bool {
+        proof! {
+            reveal_strlit("probe");
+            assert("probe"@ =~= seq!['p','r','o','b','e']);
+        }
+        match self {
+            Self::Pong(data) => data.as_str() == "probe",
+            _ => false,
+        }
+    }
+
     /// Decodes a text frame. Like engine.io-parser, a packet type that takes no
     /// data ignores any.
     #[cfg_attr(verus_only, verus_spec(out => ensures out is Ok ==> out->Ok_0.is_read(ns_text(*text))))]
@@ -195,6 +229,7 @@ impl Packet {
 
 #[cfg_attr(verus_only, verus_spec(out => ensures out is Ok ==> {
     let (packets, parts) = (out->Ok_0@, parts(ns_text(*body)));
+    &&& packets.len() <= MAX_INCOMING
     &&& packets.len() == parts.len()
     &&& forall|i| 0 <= i < packets.len() ==> (#[trigger] packets[i]).is_read(parts[i])
 }))]
@@ -203,6 +238,7 @@ fn decode_payload(body: &ByteString) -> Result<VecDeque<Packet>, SessionError> {
     let mut rest = Some(body.as_str());
     #[cfg_attr(verus_only, verus_spec(
         invariant
+            packets@.len() <= MAX_INCOMING,
             packets@.len() <= parts(ns_text(*body)).len(),
             parts(ns_text(*body)).skip(packets@.len() as int) =~= match rest {
                 Some(rest) => parts(rest@),
@@ -213,6 +249,9 @@ fn decode_payload(body: &ByteString) -> Result<VecDeque<Packet>, SessionError> {
         decreases match rest { Some(rest) => rest@.len() + 1, None => 0 },
     ))]
     while let Some(text) = rest {
+        if packets.len() >= MAX_INCOMING {
+            return Err(SessionError::Protocol("too many polling packets"));
+        }
         proof_decl! { let ghost left = parts(ns_text(*body)).skip(packets@.len() as int); }
         let (part, more) = match text::cut(text, SEPARATOR) {
             Some((part, more)) => (part, Some(more)),
@@ -335,6 +374,21 @@ mod tests {
     }
 
     #[test]
+    fn polling_limits_decoded_packets_independently_of_bytes() {
+        let mut body = "6\x1e".repeat(MAX_INCOMING - 1);
+        body.push('6');
+        assert_eq!(
+            decode_payload(&body.clone().into()).unwrap().len(),
+            MAX_INCOMING
+        );
+        body.push_str("\x1e6");
+        assert!(matches!(
+            decode_payload(&body.into()),
+            Err(SessionError::Protocol(_))
+        ));
+    }
+
+    #[test]
     fn handshake_needs_every_field_but_the_payload_limit() {
         for (limit, expected) in [(r#","maxPayload":3"#, Some(3)), ("", None)] {
             let open = format!(
@@ -343,6 +397,7 @@ mod tests {
             let Ok(Packet::Open(handshake)) = Packet::decode(&open.into()) else {
                 panic!("expected an Open packet");
             };
+            assert!(Packet::Open(handshake.clone()).into_handshake().is_ok());
             assert_eq!(
                 (handshake.ping_timeout, handshake.max_payload),
                 (2, expected)
@@ -351,10 +406,17 @@ mod tests {
         for invalid in [
             "0",
             "0{",
+            r#"0{"sid":"","upgrades":[],"pingInterval":1,"pingTimeout":2}"#,
+            r#"0{"sid":"s","upgrades":[],"pingInterval":0,"pingTimeout":0}"#,
+            r#"0{"sid":"s","upgrades":[],"pingInterval":1,"pingTimeout":2,"maxPayload":0}"#,
             r#"0{"sid":"s"}"#,
             r#"0{"sid":"s","upgrades":[],"pingInterval":"1","pingTimeout":2}"#,
         ] {
-            assert!(Packet::decode(&ByteString::from_static(invalid)).is_err());
+            assert!(
+                Packet::decode(&ByteString::from_static(invalid))
+                    .and_then(Packet::into_handshake)
+                    .is_err()
+            );
         }
     }
 }
