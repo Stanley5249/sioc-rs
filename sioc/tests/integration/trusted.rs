@@ -3,6 +3,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
+
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 const LIST: &str = include_str!("../fixtures/trusted.txt");
 
@@ -74,12 +76,6 @@ fn trusted(text: &str) -> Vec<String> {
             };
             names.push(format!("assumed {path}"));
         }
-        for escape in ["assume(", "admit(", "assume_new("] {
-            assert!(
-                !code.contains(escape),
-                "a proof must not skip a step: {code}"
-            );
-        }
         is_marked |= code.contains("external_body")
             || code.contains("verifier::external)")
             || code.contains("verifier::external]");
@@ -109,12 +105,77 @@ fn trusted(text: &str) -> Vec<String> {
     names
 }
 
+/// Verus code also lives inside macros. Inspect their token trees so a
+/// comment or line break cannot hide a proof escape.
+fn inspect(tokens: TokenStream, tests: &mut Vec<String>) -> Result<(), String> {
+    let mut test = false;
+    let mut tokens = tokens.into_iter().peekable();
+    while let Some(token) = tokens.next() {
+        match token {
+            TokenTree::Ident(name) => {
+                let name = name.to_string();
+                if matches!(
+                    name.trim_start_matches("r#"),
+                    "assume" | "admit" | "assume_new"
+                ) {
+                    return Err(name);
+                }
+                if name == "fn"
+                    && test
+                    && let Some(TokenTree::Ident(name)) = tokens.peek()
+                {
+                    tests.push(name.to_string());
+                    test = false;
+                }
+            }
+            TokenTree::Punct(mark) if mark.as_char() == '#' => {
+                if let Some(TokenTree::Group(attr)) = tokens.peek()
+                    && attr.delimiter() == Delimiter::Bracket
+                {
+                    let attr = attr.stream().to_string().replace(' ', "");
+                    test |=
+                        attr == "test" || attr == "tokio::test" || attr.starts_with("tokio::test(");
+                }
+            }
+            TokenTree::Group(group) => {
+                inspect(group.stream(), tests)?;
+                if group.delimiter() == Delimiter::Brace {
+                    test = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn trust_checks_read_tokens_inside_proofs() {
+    let mut tests = Vec::new();
+    for source in [
+        "proof! { assume (false); }",
+        "verus! { proof fn f() { admit\n(); } }",
+        "vstd::assume_new /* gap */ (x)",
+        "use vstd::prelude::assume as unchecked;",
+    ] {
+        assert!(inspect(source.parse().unwrap(), &mut tests).is_err());
+    }
+    let source = r#"
+        // #[test] fn comment() {}
+        fn helper() { let _ = "assume(false)"; }
+        #[tokio::test(start_paused = true)] async fn real() {}
+        #[test] #[ignore] fn ignored() {}
+    "#;
+    inspect(source.parse().unwrap(), &mut tests).unwrap();
+    assert_eq!(tests, ["real", "ignored"]);
+}
+
 /// Reviewers see a new line in the list, so nobody trusts code by accident.
 #[test]
 fn every_trusted_item_is_listed_with_what_checks_it() {
     let root = Path::new(ROOT);
     let mut found = Vec::new();
-    let mut tests = String::new();
+    let mut tests = Vec::new();
     for path in sources(&root.join("src")) {
         let text = fs::read_to_string(&path).unwrap();
         let file = path.strip_prefix(root.join("src")).unwrap();
@@ -124,7 +185,8 @@ fn every_trusted_item_is_listed_with_what_checks_it() {
                 .into_iter()
                 .map(|name| format!("{file} {name}")),
         );
-        tests += &text;
+        inspect(text.parse().unwrap(), &mut tests)
+            .unwrap_or_else(|name| panic!("{file} uses {name} to skip a proof"));
     }
 
     let lines = LIST
@@ -140,7 +202,7 @@ fn every_trusted_item_is_listed_with_what_checks_it() {
     assert!(new.is_empty(), "not in fixtures/trusted.txt: {new:#?}");
     assert_eq!(listed, found, "fixtures/trusted.txt lists something else");
     for check in checks.iter().flat_map(|checks| checks.split(", ")) {
-        let is_test = tests.contains(&format!("fn {check}()"));
+        let is_test = tests.iter().any(|name| name == check);
         assert!(
             is_test || ["plain", "documented", "named", "waits", "assumed"].contains(&check),
             "no test has the name {check}"

@@ -1628,6 +1628,7 @@ dependencies = [
  "fastrand",
  "futures-util",
  "loom",
+ "proc-macro2",
  "reqwest",
  "rustls",
  "rustls-platform-verifier",

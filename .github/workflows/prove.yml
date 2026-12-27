@@ -5,7 +5,13 @@ on:
     branches: [main, dev]
     paths: &paths
       - .github/workflows/prove.yml
+      - Cargo.toml
+      - Cargo.lock
+      - sioc/Cargo.toml
       - sioc/src/**
+      - sioc-macros/**
+      - sioc/tests/fixtures/trusted.txt
+      - sioc/tests/integration/trusted.rs
       - spec/**
   pull_request:
     paths: *paths
@@ -31,6 +37,13 @@ jobs:
         with:
           manifest-path: spec/pixi.toml
           locked: true
-          global-environments: cargo-nextest
+          global-environments: |
+            cargo-nextest
+            uv
+      - run: uv run spec/inventory.py
+      - run: cargo nextest run --locked -p sioc --test integration -E 'test(/^trusted::/)'
       - run: cargo nextest run --locked --release -p sioc --lib --run-ignored all --ignore-default-filter -E 'test(/^manager::wake::/)'
       - run: pixi run --locked --manifest-path spec/pixi.toml verus
+      - run: pixi run --locked --manifest-path spec/pixi.toml verus rustls-tls
+      - run: pixi run --locked --manifest-path spec/pixi.toml verus native-tls
+      - run: pixi run --locked --manifest-path spec/pixi.toml verus rustls-tls,native-tls

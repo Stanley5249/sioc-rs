@@ -28,7 +28,8 @@ Set `RUST_LOG=sioc=trace` in an application whose `tracing` subscriber reads it,
 
 ### Optional checks
 
-- `just prove` proves that the code follows the [specification](docs/spec.md). Run it after a change in `sioc/src`. It needs [pixi](https://pixi.sh/latest/installation/), which installs the rest.
+- `just prove` proves that the code follows the [specification](docs/spec.md). Run it after a change in `sioc/src`. It needs [pixi](https://pixi.sh/latest/installation/), which installs the rest. To check a TLS feature as CI does, run `pixi run --manifest-path spec/pixi.toml verus rustls-tls`, replacing `rustls-tls` with `native-tls` or `rustls-tls,native-tls` for the other builds.
+- Run `uv run spec/inventory.py` to compare the production builds with the scope of `just prove`. Add `--details` to list each function, branch, cycle, pending return and dependency. The script reads rustc's textual MIR, which can change between compiler releases.
 - `just msrv` needs the Rust toolchain named by `msrv` in the `justfile`.
 - `just deny` needs [cargo-deny](https://embarkstudios.github.io/cargo-deny/cli/index.html).
 - `just coverage` runs the Bun tests too. Install [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov#installation) and run `rustup component add llvm-tools-preview`.
