@@ -348,6 +348,13 @@ mod tests {
                 (2, expected)
             );
         }
-        assert!(Packet::decode(&r#"0{"sid":"s"}"#.into()).is_err());
+        for invalid in [
+            "0",
+            "0{",
+            r#"0{"sid":"s"}"#,
+            r#"0{"sid":"s","upgrades":[],"pingInterval":"1","pingTimeout":2}"#,
+        ] {
+            assert!(Packet::decode(&ByteString::from_static(invalid)).is_err());
+        }
     }
 }

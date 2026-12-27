@@ -39,7 +39,7 @@ Server
 
 ## Queues and backpressure
 
-- Every queue that the server or the application can fill is bounded (A9). `ChannelConfig` sets the sizes. They count entries, so the application must account for large payloads.
+- `ChannelConfig` bounds entries, not bytes. The polling engine reads and decodes one whole GET before its packets enter the channel (A9).
 - An accepted packet keeps its send slot until the engine takes it or the client drops it, also while the client reconnects.
 - `Core` holds at most one packet for a full receiver, and the driver reads nothing more from the engine until it is delivered (A7). Writes, receipts and commands from handles go on.
 - The end of a session waits behind the packets read before it, so a slow receiver still gets them. The engine meanwhile takes no message, because `Core` keeps the unsent ones for the next connection (A3).
@@ -51,7 +51,7 @@ Server
 
 - The engine opens with the first namespace and closes after the last one. Opening includes the handshake.
 - After a lost connection the driver waits for the backoff, opens a new engine, and `Core` connects every live namespace again. Unsent events stay with their socket, and replies end (A3).
-- The engine reports a receipt once the server has processed a DISCONNECT. The answer to the POST or the Pong to a Ping sent after the packet shows that.
+- The engine reports the POST response or the matching Pong for a Ping sent after DISCONNECT. Safe namespace reuse assumes the server finishes the disconnect before acknowledging it (R1).
 - The decoder takes every attachment that a packet announced, also when its namespace ended in between, because the next packet starts after them (P4).
 - A session starts with polling and probes a WebSocket next to it. A failed probe leaves polling running.
 
@@ -97,4 +97,4 @@ The logs alone must show what the client did with each packet and each connectio
 | `debug` | An engine that opened or upgraded, and a Socket.IO packet that crossed another on its way and was ignored | `engine/io.rs`, `manager/io.rs` |
 | `warn` | A lost connection, a failed upgrade, a close that timed out and an Engine.IO packet out of place | `engine/io.rs` |
 
-Payloads, auth values, session ids, URLs and the query of a namespace never appear.
+Payloads, auth values, session ids, URLs, namespaces and ack ids never appear.

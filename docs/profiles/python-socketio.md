@@ -21,5 +21,7 @@ A `just trace-e2e` run of 2026-12-25 checked about 37,000 server packets and 31,
 
 | Id | Fact | Evidence | Needed for |
 | --- | --- | --- | --- |
-| PY-4 | The Engine.IO layer handles the packets of a POST one after the other and before it answers, because python-socketio turns off its async handlers. DISCONNECT is handled inline. | `socketio/base_server.py` line 33, `socketio/async_server.py` lines 724 to 726 | the receipt assumption |
+| PY-4 | The Engine.IO layer handles the packets of a POST one after the other and before it answers, because python-socketio turns off its async handlers. DISCONNECT is handled inline. | `socketio/base_server.py` line 33, `socketio/async_server.py` lines 724 to 726 | the receipt assumption over polling only |
 | PY-5 | CONNECT_ERROR held a bare string in an older release. 5.19.0 sends an object in the traces, and `sioc` accepts both. | 38eb456, `parser::tests::decodes_every_form_of_a_refusal` | SIO-S1 |
+
+In the WebSocket case of `reused_namespace_keeps_the_session` on 2026-12-27, Uvicorn's `WSProtocol.handle_ping` wrote each of five Pongs before `AsyncServer._handle_disconnect` started. The client reused the namespace without losing the session. Neither the POST evidence nor this test proves R1 for WebSocket.

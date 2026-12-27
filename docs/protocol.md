@@ -36,7 +36,7 @@ A new revision of either document needs a new pin here and a check of every row.
 | EIO-C10 | client | MUST | The upgrade packet finishes an upgrade. | Upgrade, line 258 | `Requests::may_upgrade`, `Session::upgrade` |
 | EIO-C11 | client | SHOULD | `maxPayload` limits how many packets one POST carries. | Packet encoding, line 334 | `encode_payload` |
 | EIO-S1 | server | MUST | An accepted session starts with an open packet that holds `sid`, `upgrades`, `pingInterval`, `pingTimeout` and `maxPayload`. | Handshake, line 198 | `server_opens`, checked by `polling::handshake` |
-| EIO-S2 | server | MUST | A successful POST gets HTTP 200 with the body `ok`. | HTTP long-polling, line 104 | `server_answers_post`, checked by `poll` |
+| EIO-S2 | server | MUST | A successful POST gets HTTP 200 with the body `ok`. | HTTP long-polling, line 104 | `server_answers_post` models the body; the client uses HTTP error status handling rather than requiring exactly 200, and accepts Python’s `OK` |
 | EIO-S3 | server | Prose | The server pings every `pingInterval`. | Heartbeat, line 237 | E, timed |
 | EIO-S4 | server | MUST | During an upgrade the server answers a pending GET with noop and the probe with a pong that holds `probe`. | Upgrade, line 253 | `server_answers_probe`, checked by `websocket::probe` |
 | EIO-S5 | server | MUST | A request with an unknown `sid`, a second POST or a second GET gets HTTP 400 and may end the session. | HTTP long-polling, lines 102, 106, 125 and 129 | E, Lose |

@@ -17,6 +17,6 @@ None in a `just trace-e2e` run of 2026-12-25 on each of the three versions, whic
 | --- | --- | --- | --- |
 | N-1 | A packet for a namespace that has a socket is handled on the next tick, and a CONNECT for such a namespace closes the whole connection. | `socket.io@4.8.4` `dist/client.js` lines 205 to 219 | C1 |
 | N-2 | A POST is answered with `ok` right after its packets are handed to the namespaces. The tick that handles them runs before the server reads another request. | `engine.io@6.6.13` `build/transports/polling.js` lines 143 to 157, with N-1 | the receipt assumption |
-| N-3 | `ws` answers a WebSocket Ping after it handed on the messages before it, in the same way. | Hypothesis: from how `ws` parses frames in order, not yet traced | the receipt assumption |
+| N-3 | The WebSocket Pong can be queued before the server begins closing the namespace. | In the Node fixture on 2026-12-27, `ws.pong` returned before `Socket._onclose` started for all five numbered Pings in `reused_namespace_keeps_the_session`. The reuse test passed. | The transport response does not establish R1. |
 | N-4 | A packet for a namespace without a socket that is not CONNECT closes the connection. | `socket.io@4.8.4` `dist/client.js` line 217 | SIO-S2 |
 | N-5 | Engine.IO before 6.2 sends no `maxPayload`. | a24e878, `polling::handshake` | EIO-S1 |

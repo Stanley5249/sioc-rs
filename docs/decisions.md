@@ -32,7 +32,7 @@ The [design](design.md) describes the result, and the [protocol comparison](pari
 ## Sessions
 
 - Only sockets that stayed open replay their events. Keeping them for the next `connect` of the same name could send them under new credentials.
-- A receipt shows that the server has processed DISCONNECT. Waiting for the write or the flush is not enough, because Node defers DISCONNECT to the next tick, handles CONNECT at once and then closes the whole connection.
+- Namespace reuse assumes the server has processed DISCONNECT by the time its receipt arrives (R1). Waiting for the write or the flush is not enough, because Node defers DISCONNECT to the next tick, handles CONNECT at once and then closes the whole connection.
 - Ack ids never repeat, also across namespaces. Reused ids let a late reply resolve a new request.
 - A fresh connection from idle resets the retry budget. Otherwise a cancelled attempt costs the next namespace one of its retries.
 - Backoff doubles a `Duration`. Verus hardly reasons about floats, and a limit below a millisecond used to round down to zero.

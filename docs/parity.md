@@ -2,7 +2,7 @@
 
 The references are [socket.io-client 4.8.4](https://github.com/socketio/socket.io/tree/socket.io-client@4.8.4/packages/socket.io-client/lib) and [engine.io-client 6.6.7](https://github.com/socketio/socket.io/blob/11a6f561a757264c3231c3383c4cdbf37bcf52de/packages/engine.io-client/lib/socket.ts).
 
-Most differences come from two Rust choices. Every queue is bounded, so a full queue waits instead of growing. And the application reads events from a receiver in its own loop instead of registering callbacks. Ids such as A7 refer to the rules of the [specification](spec.md).
+Most differences come from two Rust choices. A full application channel waits instead of growing. A polling GET body is buffered separately. And the application reads events from a receiver in its own loop instead of registering callbacks. Ids such as A7 refer to the rules of the [specification](spec.md).
 
 ## Manager and socket.io-client
 
@@ -21,7 +21,7 @@ Not implemented: `volatile`, `compress`, the `retries` and `ackTimeout` options,
 | Behavior | socket.io-client | sioc | Reason |
 | --- | --- | --- | --- |
 | When the engine opens | When the manager is created | With the first namespace, and it closes after the last | No connection for a client without namespaces |
-| A full receiver | Runs handlers as packets arrive | Holds one packet and reads nothing more until the application reads | Bounded memory without losing events (A7) |
+| A full receiver | Runs handlers as packets arrive | Holds one packet and reads nothing more until the application reads | Backpressure on the application channel without losing events (A7) |
 | Events emitted before the server confirms | Queued in `sendBuffer` without a limit | Wait in a buffer bounded by the sender capacity | Bounded memory |
 | `sendBuffer` across `disconnect()` | Replayed by the next `connect()` of the same `Socket` | Discarded, because each `connect` returns new handles | Handles stay one-shot |
 | Lifecycle signal | `Socket.active` and `Socket.disconnected` | `SocketSender::closed()` resolves to a `CloseReason` when the socket is no longer active, and a reconnection arrives as another `ServerPacket::Connect` | The receive loop sees reconnections in order with events |
@@ -39,7 +39,7 @@ Not implemented: `volatile`, `compress`, the `retries` and `ackTimeout` options,
 | Local disconnect during CONNECT | Leaves without waiting | A replacement waits for the outstanding response or session loss. Late success triggers DISCONNECT | A confirmation carries no request id (P1) |
 | CONNECT after a local disconnect | Sent as soon as the transport is writable | Waits until the server has processed DISCONNECT | The server closes the connection if it reads both at once (C1) |
 | An ack held across a reconnection | Answers on the current connection | Fails with `SocketError::Closed` | Servers that count ack ids per socket would match it to a new request (C2) |
-| Unsent events when the engine drops | Lost with the write buffer | Return to their namespace's buffer and go out after the next CONNECT | Only events still in the manager for live handles can return. Submission to the engine rules out replay (A3) |
+| Unsent events when the engine drops | Lost with the write buffer | Return to their namespace's buffer and can be sent after the next CONNECT | Only events still in the manager for live handles can return. Submission to the engine rules out replay (A3) |
 | Unsent events at server termination | Packets in the write buffer still go out | Dropped | The server closes the connection on a packet for a namespace it left (C3) |
 
 ### The differences of decoding

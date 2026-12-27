@@ -131,8 +131,8 @@ impl State {
 
     /// R1, which the theorems assume of the server and the engine: a receipt
     /// that covers the DISCONNECT the client waits for comes only once the
-    /// server is done with it. No protocol rule says so, so `docs/spec.md` says
-    /// why each server keeps it.
+    /// server is done with it. No protocol rule says so. The server profiles distinguish
+    /// polling evidence from the unproved WebSocket premise.
     pub open spec fn assumed_receipt(self, receipt: u64) -> bool {
         self.acknowledges(receipt) ==> self.member is Done
     }

@@ -265,7 +265,7 @@ pub(crate) open spec fn framed(outs: Seq<Out>) -> Seq<Frame>
     if outs.len() == 0 { Seq::empty() } else { framed(outs.drop_last()) + frame(outs.last()) }
 }
 
-/// Whether the frames carry exactly these packets and receipts, in order.
+/// The packets arrive in order. A Pong can be unsolicited or superseded, so not every Pong is reported.
 pub(crate) open spec fn tell(frames: Seq<Frame>, packets: Seq<Packet>, receipts: Seq<u64>) -> bool
     decreases frames.len(),
 {
@@ -282,7 +282,7 @@ pub(crate) open spec fn tell(frames: Seq<Frame>, packets: Seq<Packet>, receipts:
             },
             Frame::Pong(data) => match receipt_of(data) {
                 Some(receipt) => {
-                    receipts.len() > 0 && receipts.last() == receipt && tell(before, packets, receipts.drop_last())
+                    tell(before, packets, receipts) || (receipts.len() > 0 && receipts.last() == receipt && tell(before, packets, receipts.drop_last()))
                 },
                 None => tell(before, packets, receipts),
             },

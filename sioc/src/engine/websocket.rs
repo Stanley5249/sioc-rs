@@ -144,6 +144,10 @@ async fn exchange(
 ) -> Result<(), SessionError> {
     // The frames since the last flush. Never waits to fill a batch.
     let mut batch = 0_usize;
+    let mut pings = Pings {
+        first: None,
+        last: None,
+    };
     proof_decl! {
         let ghost start = (fed(socket), session.log().out, frames(socket), session.log().read, reported(ports.receipts_tx));
         let ghost mut said = Seq::<Out>::empty();
@@ -157,6 +161,7 @@ async fn exchange(
         // The server gets what the session says.
         session.log().out =~= start.1 + said,
         fed(socket) =~= start.0 + framed(said),
+        pings.sent_in(said),
         batch == 0 ==> flushed(socket),
         // The session and the manager get what the server says.
         frames(socket) =~= start.2 + heard,
@@ -171,6 +176,7 @@ async fn exchange(
             linked(*session, *ports),
             session.log().out =~= start.1 + said,
             fed(socket) =~= start.0 + framed(said),
+            pings.sent_in(said),
             batch == 0 ==> flushed(socket),
             frames(socket) =~= start.2 + heard,
             session.log().read =~= start.3 + packets,
@@ -183,7 +189,14 @@ async fn exchange(
                     said = said.push(out);
                 }
                 batch = batch.saturating_add(cost(&out));
+                let ping = match &out {
+                    Out::Receipt(id) => Some(*id),
+                    Out::Packet(_) => None,
+                };
                 feed(&mut socket, out)?;
+                if let Some(id) = ping {
+                    pings.sent(id);
+                }
             }
         }
         let send = session.has_out();
@@ -206,7 +219,12 @@ async fn exchange(
             }
             Streamed::Frame(frame) => match read(frame)? {
                 Read::Packet(packet) => session.on_packet(packet)?,
-                Read::Receipt(Some(receipt)) => ports.report(receipt),
+                Read::Receipt(Some(receipt)) => {
+                    if pings.answer(receipt) {
+                        proof! { assert(said.contains(Out::Receipt(receipt))); }
+                        ports.report(receipt);
+                    }
+                }
                 Read::Receipt(None) => {}
             },
         }
@@ -226,6 +244,57 @@ async fn exchange(
             heard = all.0;
             packets = all.1;
             receipts = all.2;
+        }
+    }
+}
+
+/// Keep the oldest pending Ping for progress and the newest for peers that
+/// coalesce Pongs. Receipt IDs increase, and acknowledging one also covers all
+/// earlier IDs.
+#[cfg_attr(verus_only, verus_verify)]
+struct Pings {
+    first: Option<u64>,
+    last: Option<u64>,
+}
+
+#[cfg(verus_only)]
+verus! {
+impl Pings {
+    spec fn sent_in(self, sent: Seq<Out>) -> bool {
+        &&& match self.first { None => true, Some(id) => sent.contains(Out::Receipt(id)) }
+        &&& match self.last { None => true, Some(id) => sent.contains(Out::Receipt(id)) }
+    }
+}
+}
+
+#[cfg_attr(verus_only, verus_verify)]
+impl Pings {
+    #[cfg_attr(verus_only, verus_spec(ensures
+        final(self).first == (if old(self).first is None { Some(id) } else { old(self).first }),
+        final(self).last == Some(id),
+    ))]
+    fn sent(&mut self, id: u64) {
+        if self.first.is_none() {
+            self.first = Some(id);
+        }
+        self.last = Some(id);
+    }
+
+    #[cfg_attr(verus_only, verus_spec(accepted => ensures
+        accepted == (old(self).last == Some(id) || old(self).first == Some(id)),
+        final(self).last == (if old(self).last == Some(id) { None } else { old(self).last }),
+        final(self).first == (if old(self).last == Some(id) { None } else if old(self).first == Some(id) { old(self).last } else { old(self).first }),
+    ))]
+    fn answer(&mut self, id: u64) -> bool {
+        if self.last == Some(id) {
+            self.first = None;
+            self.last = None;
+            true
+        } else if self.first == Some(id) {
+            self.first = self.last;
+            true
+        } else {
+            false
         }
     }
 }
@@ -301,4 +370,27 @@ fn feed(socket: &mut Socket, what: Out) -> Result<(), SessionError> {
         socket.feed(Frame::Close(None))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Pings;
+
+    #[test]
+    fn receipts_match_only_outstanding_pings() {
+        let mut pings = Pings {
+            first: None,
+            last: None,
+        };
+        for id in [4, 7, 11] {
+            pings.sent(id);
+        }
+        assert!(!pings.answer(6));
+        assert!(pings.answer(4));
+        assert!(!pings.answer(4));
+        pings.sent(12);
+        assert!(pings.answer(12));
+        assert!(!pings.answer(11));
+        assert!(!pings.answer(12));
+    }
 }

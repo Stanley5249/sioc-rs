@@ -93,6 +93,13 @@ async fn messages_pings_and_close_cross_the_websocket() {
     let (engine, mut server) = serve(handshake_packet(60_000, 60_000)).await;
     let mut engine = engine.unwrap();
 
+    // A server can send a Pong without being asked. The following Engine.IO
+    // heartbeat confirms the engine has consumed it before we inspect the
+    // watch.
+    server
+        .send(Frame::Pong(Bytes::copy_from_slice(&7_u64.to_be_bytes())))
+        .await
+        .unwrap();
     server.send(Frame::text("4hello")).await.unwrap();
     server.send(Frame::binary(&b"\x01"[..])).await.unwrap();
     server.send(Frame::text("2")).await.unwrap();
@@ -105,6 +112,8 @@ async fn messages_pings_and_close_cross_the_websocket() {
         Some(ServerMessage::Binary(Bytes::from_static(b"\x01")))
     );
     assert_eq!(next(&mut server).await.unwrap(), Frame::text("3"));
+
+    assert_eq!(*engine.receipts.borrow(), 0);
 
     let message = ClientMessage {
         text: "x".into(),

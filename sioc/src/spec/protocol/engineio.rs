@@ -124,7 +124,7 @@ pub(crate) open spec fn server_answers_probe(packet: Packet) -> bool {
     packet matches Packet::Pong(data) && ns_text(data) == seq!['p', 'r', 'o', 'b', 'e']
 }
 
-/// EIO-F1: a packet reads back from its text.
+/// EIO-F1: the modeled packet reads back. Open models its type, not its handshake JSON.
 pub(crate) proof fn packet_round_trip(packet: Packet)
     ensures
         packet.is_read(packet.text()),
