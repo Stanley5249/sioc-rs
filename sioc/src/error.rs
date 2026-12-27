@@ -11,6 +11,8 @@ use tokio::sync::oneshot;
 use tokio::time::error::Elapsed;
 use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::tungstenite::error::ProtocolError;
+#[cfg(verus_only)]
+use vstd::prelude::*;
 
 use crate::packet::ConnectError;
 
@@ -214,7 +216,14 @@ pub(crate) enum SessionError {
     Protocol(&'static str),
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl SessionError {
+    #[cfg_attr(verus_only, verus_spec(out => ensures
+        out == match self {
+            Self::Failure(error) => *error,
+            Self::Protocol(_) => TerminalError::Protocol,
+        },
+    ))]
     pub(crate) fn summary(&self) -> TerminalError {
         match self {
             Self::Failure(error) => *error,
@@ -249,7 +258,22 @@ impl From<reqwest::Error> for SessionError {
     }
 }
 
+#[cfg(verus_only)]
+verus! {
+
+impl vstd::std_specs::convert::FromSpecImpl<serde_json::Error> for SessionError {
+    open spec fn obeys_from_spec() -> bool { true }
+
+    closed spec fn from_spec(_error: serde_json::Error) -> Self {
+        Self::Protocol("invalid packet JSON")
+    }
+}
+
+} // verus!
+
+#[cfg_attr(verus_only, verus_verify)]
 impl From<serde_json::Error> for SessionError {
+    #[cfg_attr(verus_only, verus_verify)]
     fn from(_: serde_json::Error) -> Self {
         Self::Protocol("invalid packet JSON")
     }

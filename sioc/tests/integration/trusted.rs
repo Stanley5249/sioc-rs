@@ -105,7 +105,11 @@ fn trusted(text: &str) -> Vec<String> {
 
 /// Verus code also lives inside macros. Inspect their token trees so a
 /// comment or line break cannot hide a proof escape.
-fn inspect(tokens: TokenStream, tests: &mut Vec<String>) -> Result<(), String> {
+fn inspect(
+    tokens: TokenStream,
+    tests: &mut Vec<String>,
+    models: &mut Vec<String>,
+) -> Result<(), String> {
     let mut test = false;
     let mut tokens = tokens.into_iter().peekable();
     while let Some(token) = tokens.next() {
@@ -117,6 +121,18 @@ fn inspect(tokens: TokenStream, tests: &mut Vec<String>) -> Result<(), String> {
                     "axiom" | "assume" | "admit" | "assume_new"
                 ) {
                     return Err(name);
+                }
+                if name == "uninterp" {
+                    for expected in ["spec", "fn"] {
+                        if !matches!(tokens.next(), Some(TokenTree::Ident(word)) if word == expected)
+                        {
+                            return Err(name);
+                        }
+                    }
+                    let Some(TokenTree::Ident(symbol)) = tokens.next() else {
+                        return Err(name);
+                    };
+                    models.push(symbol.to_string());
                 }
                 if name == "fn"
                     && test
@@ -136,7 +152,7 @@ fn inspect(tokens: TokenStream, tests: &mut Vec<String>) -> Result<(), String> {
                 }
             }
             TokenTree::Group(group) => {
-                inspect(group.stream(), tests)?;
+                inspect(group.stream(), tests, models)?;
                 if group.delimiter() == Delimiter::Brace {
                     test = false;
                 }
@@ -150,6 +166,7 @@ fn inspect(tokens: TokenStream, tests: &mut Vec<String>) -> Result<(), String> {
 #[test]
 fn trust_checks_read_tokens_inside_proofs() {
     let mut tests = Vec::new();
+    let mut models = Vec::new();
     for source in [
         "verus! { broadcast axiom /* gap */ fn impossible() ensures false; }",
         "proof! { assume (false); }",
@@ -157,16 +174,18 @@ fn trust_checks_read_tokens_inside_proofs() {
         "vstd::assume_new /* gap */ (x)",
         "use vstd::prelude::assume as unchecked;",
     ] {
-        assert!(inspect(source.parse().unwrap(), &mut tests).is_err());
+        assert!(inspect(source.parse().unwrap(), &mut tests, &mut models).is_err());
     }
     let source = r#"
         // #[test] fn comment() {}
+        verus! { pub uninterp /* gap */ spec fn abstract_value<T>(t: T) -> int; }
         fn helper() { let _ = "assume(false)"; }
         #[tokio::test(start_paused = true)] async fn real() {}
         #[test] #[ignore] fn ignored() {}
     "#;
-    inspect(source.parse().unwrap(), &mut tests).unwrap();
+    inspect(source.parse().unwrap(), &mut tests, &mut models).unwrap();
     assert_eq!(tests, ["real", "ignored"]);
+    assert_eq!(models, ["abstract_value"]);
 }
 
 /// Reviewers see a new line in the list, so nobody trusts code by accident.
@@ -175,6 +194,7 @@ fn every_trusted_item_is_listed_with_what_checks_it() {
     let root = Path::new(ROOT);
     let mut found = Vec::new();
     let mut tests = Vec::new();
+    let mut models = Vec::new();
     for path in sources(&root.join("src")) {
         let text = fs::read_to_string(&path).unwrap();
         let file = path.strip_prefix(root.join("src")).unwrap();
@@ -184,16 +204,21 @@ fn every_trusted_item_is_listed_with_what_checks_it() {
                 .into_iter()
                 .map(|name| format!("{file} {name}")),
         );
-        inspect(text.parse().unwrap(), &mut tests)
+        inspect(text.parse().unwrap(), &mut tests, &mut models)
             .unwrap_or_else(|name| panic!("{file} uses {name} to skip a proof"));
+        found.extend(models.drain(..).map(|name| format!("{file} model {name}")));
     }
 
     for path in sources(&root.join("../sioc-macros/src")) {
         let text = fs::read_to_string(&path).unwrap();
-        inspect(text.parse().unwrap(), &mut Vec::new())
+        inspect(text.parse().unwrap(), &mut Vec::new(), &mut models)
             .unwrap_or_else(|name| panic!("{} uses {name} to skip a proof", path.display()));
     }
 
+    assert!(
+        models.is_empty(),
+        "unexpected derive crate models: {models:?}"
+    );
     let lines = LIST
         .lines()
         .filter(|line| !line.is_empty() && !line.starts_with('#'));
@@ -206,11 +231,17 @@ fn every_trusted_item_is_listed_with_what_checks_it() {
         .collect();
     assert!(new.is_empty(), "not in fixtures/trusted.txt: {new:#?}");
     assert_eq!(listed, found, "fixtures/trusted.txt lists something else");
-    for check in checks.iter().flat_map(|checks| checks.split(", ")) {
-        let is_test = tests.iter().any(|name| name == check);
-        assert!(
-            is_test || ["plain", "documented", "waits", "assumed"].contains(&check),
-            "no test has the name {check}"
-        );
+    for (name, check) in listed.iter().zip(checks) {
+        if name.contains(" model ") {
+            assert_eq!(check, "abstract", "{name}");
+            continue;
+        }
+        for check in check.split(", ") {
+            let is_test = tests.iter().any(|name| name == check);
+            assert!(
+                is_test || ["plain", "documented", "waits", "assumed"].contains(&check),
+                "no test has the name {check}"
+            );
+        }
     }
 }

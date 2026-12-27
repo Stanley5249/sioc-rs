@@ -9,7 +9,6 @@ use vstd::prelude::*;
 
 use crate::ack::AckSender;
 use crate::engine::ClientMessage;
-use crate::error::{SessionError, TerminalError};
 use crate::manager::core::{self, Write};
 use crate::manager::driver::{Event, Io};
 use crate::manager::io::{Lock, Ready};
@@ -146,8 +145,6 @@ pub assume_specification<T: Send + 'static, F: Future<Output = T> + Send + 'stat
 ) -> AbortHandle;
 
 pub assume_specification<T>[ <mpsc::Sender<T> as Clone>::clone ](tx: &mpsc::Sender<T>) -> mpsc::Sender<T>;
-
-pub assume_specification[ SessionError::summary ](error: &SessionError) -> TerminalError;
 
 #[verifier::external_type_specification]
 #[verifier::external_body]

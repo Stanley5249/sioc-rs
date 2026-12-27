@@ -156,8 +156,6 @@ pub struct ExJsonError(serde_json::Error);
 
 pub assume_specification<'a, T: serde::Deserialize<'a>>[ serde_json::from_str::<T> ](text: &'a str) -> Result<T, serde_json::Error>;
 
-pub assume_specification[ <SessionError as From<serde_json::Error>>::from ](error: serde_json::Error) -> SessionError;
-
 pub assume_specification[ ByteString::from_static ](text: &'static str) -> (out: ByteString)
     ensures
         ns_text(out) == text@,

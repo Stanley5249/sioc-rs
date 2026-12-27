@@ -1,6 +1,7 @@
-# Everything that Verus takes without a proof, in the order of the sources, and
-# what checks it. A name is a test that fails with a wrong decision. Otherwise:
+# Explicit trust boundaries and their checks. Abstract symbols come last
+# for each source file. Each check names a test or one of these categories:
 #
+# abstract    A symbol with no definition. Contracts constrain its value.
 # plain       The function decides nothing. It calls another crate, sets a field
 #             or logs.
 # documented  The contract repeats what the documentation of another crate says,
@@ -76,10 +77,18 @@ spec/driver.rs assume JoinSet::<T>::new = documented
 spec/driver.rs assume JoinSet::<T>::is_empty = documented
 spec/driver.rs assume JoinSet::<T>::spawn = documented
 spec/driver.rs assume <mpsc::Sender<T> as Clone>::clone = documented
-spec/driver.rs assume SessionError::summary = documented
 spec/driver.rs assume std::sync::Mutex::<T>::new = documented
 spec/driver.rs assume tokio::sync::Notify::new = documented
 spec/driver.rs assume OwnedPermit::<T>::send = documented
+spec/driver.rs model shut = abstract
+spec/driver.rs model known = abstract
+spec/driver.rs model delivered = abstract
+spec/driver.rs model closed = abstract
+spec/driver.rs model asked_by = abstract
+spec/driver.rs model engine = abstract
+spec/driver.rs model holding = abstract
+spec/driver.rs model last = abstract
+spec/driver.rs model carries = abstract
 spec/engine.rs assume mpsc::channel::<T> = documented
 spec/engine.rs assume watch::channel::<T> = documented
 spec/engine.rs assume <url::Url as Clone>::clone = documented
@@ -91,6 +100,27 @@ spec/engine.rs assume <bytes::Bytes as From<Utf8Bytes>>::from = documented
 spec/engine.rs assume core::future::pending::<T> = documented
 spec/engine.rs assume Box::<T>::pin = documented
 spec/engine.rs assume tokio::time::timeout::<F> = documented
+spec/engine.rs model shared_value = abstract
+spec/engine.rs model is_text = abstract
+spec/engine.rs model got = abstract
+spec/engine.rs model posted = abstract
+spec/engine.rs model getting = abstract
+spec/engine.rs model posting = abstract
+spec/engine.rs model probes = abstract
+spec/engine.rs model probed = abstract
+spec/engine.rs model fed = abstract
+spec/engine.rs model flushed = abstract
+spec/engine.rs model frames = abstract
+spec/engine.rs model taken = abstract
+spec/engine.rs model sent = abstract
+spec/engine.rs model gone = abstract
+spec/engine.rs model reported = abstract
+spec/engine.rs model utf8 = abstract
+spec/engine.rs model to_utf8 = abstract
+spec/engine.rs model decoded = abstract
+spec/engine.rs model asking = abstract
+spec/engine.rs model receipt_of = abstract
+spec/engine.rs model renewed = abstract
 spec/outside.rs assume std::process::abort = documented
 spec/outside.rs assume core::time::Duration::as_nanos = documented
 spec/outside.rs assume core::time::Duration::saturating_mul = documented
@@ -102,7 +132,6 @@ spec/outside.rs assume <ByteString as From<String>>::from = documented
 spec/outside.rs assume ByteString::slice_ref = documented
 spec/outside.rs assume core::str::Chars::<'a>::as_str = documented
 spec/outside.rs assume serde_json::from_str::<T> = documented
-spec/outside.rs assume <SessionError as From<serde_json::Error>>::from = documented
 spec/outside.rs assume ByteString::from_static = documented
 spec/outside.rs assume String::with_capacity = documented
 spec/outside.rs assume <ByteString as Clone>::clone = documented
@@ -111,7 +140,16 @@ spec/outside.rs assume core::mem::take::<T> = documented
 spec/outside.rs assume core::mem::replace::<T> = documented
 spec/outside.rs assume std::collections::VecDeque::<T, A>::front = documented
 spec/outside.rs assume std::collections::VecDeque::<T, A>::is_empty = documented
+spec/outside.rs model nanos = abstract
+spec/outside.rs model ns_text = abstract
+spec/outside.rs model base64 = abstract
+spec/outside.rs model packed = abstract
 spec/protocol/socketio.rs assumed assumed_server_sends = assumed
 spec/session.rs assumed State::assumed_receipt = assumed
+spec/wire.rs model is_array = abstract
+spec/wire.rs model fits = abstract
+spec/wire.rs model names_reserved = abstract
+spec/wire.rs model is_connect = abstract
+spec/wire.rs model is_refusal = abstract
 text.rs push_base64 = base64_has_one_text_for_the_same_bytes
 text.rs from_base64 = base64_has_one_text_for_the_same_bytes
