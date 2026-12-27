@@ -12,7 +12,7 @@
 | [Conventions](docs/conventions.md) | How to write code, tests and documentation |
 | [Protocol comparison](docs/parity.md) | Differences from the JavaScript client |
 | [Contributing](CONTRIBUTING.md) | Checks, debugging, commits, pull requests and releases |
-| [Examples](examples/AGENTS.md) | Rules for the examples |
+| [Examples](examples/README.md#updating-an-example) | How to update an example |
 
 Read the ones that your change touches before you start.
 
