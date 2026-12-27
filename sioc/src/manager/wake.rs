@@ -7,8 +7,9 @@
 use loom::sync::Arc;
 use loom::thread;
 
+use self::shared::Shared;
 use super::conformance::{Inbox, NAMES};
-use super::core::{Core, Step, Write};
+use super::core::{Step, Write};
 use crate::parser::Decoded;
 
 #[expect(clippy::duplicate_mod, reason = "Loom replaces its lock and wakeup")]
@@ -35,7 +36,7 @@ mod sync {
     }
 }
 
-type Shared = shared::Shared<Core<Inbox, (), ()>>;
+type Core = super::core::Core<Inbox, (), ()>;
 
 /// Takes one step per lock like the driver until the core has nothing to do,
 /// and returns whether it is done for good.
@@ -59,13 +60,13 @@ fn settle(shared: &Shared) -> bool {
     }
 }
 
-type Change = fn(&mut Core<Inbox, (), ()>);
+type Change = fn(&mut Core);
 
 /// Each thread makes its changes to socket 1 while the driver runs.
 fn no_wakeup_is_lost<const N: usize>(threads: [&'static [Change]; N]) {
     loom::model(move || {
         let shared = Arc::new(Shared::new(Core::new()));
-        let connect = |core: &mut Core<_, _, _>| core.connect(NAMES[0].into(), Inbox::new());
+        let connect = |core: &mut Core| core.connect(NAMES[0].into(), Inbox::new());
         assert_eq!(shared.with(connect).unwrap(), 1);
         assert!(!settle(&shared));
         let threads = threads.map(|changes| {

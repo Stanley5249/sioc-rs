@@ -6,6 +6,8 @@
 //! in the order of submission, the held packet and the engine they share.
 
 use std::collections::{BTreeMap, VecDeque};
+#[cfg(not(verus_only))]
+use std::marker::{Sized as HandleModel, Sized as WaiterModel};
 
 use bytestring::ByteString;
 #[cfg(verus_only)]
@@ -29,7 +31,7 @@ verus! { broadcast use group_core; }
 /// The manager's end of a `SocketSender` and `SocketReceiver` pair. The core
 /// never looks inside, so tests can use plain values.
 #[cfg_attr(verus_only, verus_verify)]
-pub(crate) trait Handle: Sized {
+pub(crate) trait Handle: HandleModel {
     /// The payload of each CONNECT, empty for none.
     #[cfg_attr(verus_only, verus_spec(auth => ensures auth == auth_of(*self)))]
     fn auth(&self) -> ByteString;
@@ -53,7 +55,7 @@ pub(crate) trait Handle: Sized {
 
 /// Resolves one request.
 #[cfg_attr(verus_only, verus_verify)]
-pub(crate) trait Waiter: Sized {
+pub(crate) trait Waiter: WaiterModel {
     /// From now on the server may see the request, whatever happens next.
     #[cfg_attr(verus_only, verus_spec(ensures left(*final(self)), request(*final(self)) == request(*old(self))))]
     fn submitted(&mut self);

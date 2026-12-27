@@ -64,8 +64,6 @@ fn trusted(text: &str) -> Vec<String> {
             let (_, path) = call.split_once("[ ").expect("rustfmt puts spaces there");
             let (path, _) = path.split_once(" ](").expect("rustfmt puts spaces there");
             names.push(format!("assume {path}"));
-        } else if let Some(name) = word_after(code, "axiom fn ") {
-            names.push(format!("axiom {name}"));
         } else if let Some(name) =
             word_after(code, "spec fn ").filter(|name| name.starts_with("assumed_"))
         {
@@ -116,7 +114,7 @@ fn inspect(tokens: TokenStream, tests: &mut Vec<String>) -> Result<(), String> {
                 let name = name.to_string();
                 if matches!(
                     name.trim_start_matches("r#"),
-                    "assume" | "admit" | "assume_new"
+                    "axiom" | "assume" | "admit" | "assume_new"
                 ) {
                     return Err(name);
                 }
@@ -153,6 +151,7 @@ fn inspect(tokens: TokenStream, tests: &mut Vec<String>) -> Result<(), String> {
 fn trust_checks_read_tokens_inside_proofs() {
     let mut tests = Vec::new();
     for source in [
+        "verus! { broadcast axiom /* gap */ fn impossible() ensures false; }",
         "proof! { assume (false); }",
         "verus! { proof fn f() { admit\n(); } }",
         "vstd::assume_new /* gap */ (x)",
@@ -189,6 +188,12 @@ fn every_trusted_item_is_listed_with_what_checks_it() {
             .unwrap_or_else(|name| panic!("{file} uses {name} to skip a proof"));
     }
 
+    for path in sources(&root.join("../sioc-macros/src")) {
+        let text = fs::read_to_string(&path).unwrap();
+        inspect(text.parse().unwrap(), &mut Vec::new())
+            .unwrap_or_else(|name| panic!("{} uses {name} to skip a proof", path.display()));
+    }
+
     let lines = LIST
         .lines()
         .filter(|line| !line.is_empty() && !line.starts_with('#'));
@@ -204,7 +209,7 @@ fn every_trusted_item_is_listed_with_what_checks_it() {
     for check in checks.iter().flat_map(|checks| checks.split(", ")) {
         let is_test = tests.iter().any(|name| name == check);
         assert!(
-            is_test || ["plain", "documented", "named", "waits", "assumed"].contains(&check),
+            is_test || ["plain", "documented", "waits", "assumed"].contains(&check),
             "no test has the name {check}"
         );
     }

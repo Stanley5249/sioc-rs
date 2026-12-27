@@ -6,7 +6,7 @@ use bytestring::ByteString;
 use vstd::prelude::*;
 use vstd::std_specs::btree::btree_map_wf;
 
-use super::core::{Core, Engine, Handle, Kind, Name, Step, Waiter, Wire, Write};
+use super::core::{Core, Engine, Kind, Name, Step, Wire, Write};
 use crate::packet::{DynAck, ServerPacket};
 use crate::parser::Decoded;
 use crate::spec::client::{self as spec, Client, In, Out, stays};
@@ -17,28 +17,42 @@ use crate::spec::wire;
 
 verus! {
 
+pub(crate) trait HandleModel: Sized {
+    spec fn inbox(self) -> Seq<ServerPacket>;
+    spec fn reach(self) -> Option<u64>;
+    spec fn ended(self) -> bool;
+    spec fn auth_of(self) -> ByteString;
+}
+
+pub(crate) trait WaiterModel: Sized {
+    spec fn request(self) -> int;
+    spec fn left(self) -> bool;
+    spec fn gave_up(self) -> bool;
+    spec fn answer(self) -> DynAck;
+}
+
 /// Every packet that the receiver of a handle ever took.
-pub(crate) uninterp spec fn inbox<H>(handle: H) -> Seq<ServerPacket>;
+pub(crate) open spec fn inbox<H: HandleModel>(handle: H) -> Seq<ServerPacket> { handle.inbox() }
 
 /// The connection that a handle's waiting replies can reach.
-pub(crate) uninterp spec fn reach<H>(handle: H) -> Option<u64>;
+pub(crate) open spec fn reach<H: HandleModel>(handle: H) -> Option<u64> { handle.reach() }
 
 /// A6: the application learns that the socket ended, and nobody waits for it.
-pub(crate) uninterp spec fn ended<H>(handle: H) -> bool;
+pub(crate) open spec fn ended<H: HandleModel>(handle: H) -> bool { handle.ended() }
 
 /// The payload of the CONNECT that a handle asks for.
-pub(crate) uninterp spec fn auth_of<H>(handle: H) -> ByteString;
+pub(crate) open spec fn auth_of<H: HandleModel>(handle: H) -> ByteString { handle.auth_of() }
 
 /// Which request a waiter belongs to.
-pub(crate) uninterp spec fn request<W>(waiter: W) -> int;
+pub(crate) open spec fn request<W: WaiterModel>(waiter: W) -> int { waiter.request() }
 
 /// Whether the server may have seen the waiter's request.
-pub uninterp spec fn left<W>(waiter: W) -> bool;
+pub(crate) open spec fn left<W: WaiterModel>(waiter: W) -> bool { waiter.left() }
 
-pub(crate) uninterp spec fn gave_up<W>(waiter: W) -> bool;
+pub(crate) open spec fn gave_up<W: WaiterModel>(waiter: W) -> bool { waiter.gave_up() }
 
 /// The ack that a waiter got.
-pub(crate) uninterp spec fn answer<W>(waiter: W) -> DynAck;
+pub(crate) open spec fn answer<W: WaiterModel>(waiter: W) -> DynAck { waiter.answer() }
 
 pub(crate) open spec fn asks(id: Option<u64>) -> spec::Kind {
     match id {
@@ -84,12 +98,12 @@ pub(crate) open spec fn shown(packet: Decoded, connection: u64, out: ServerPacke
 }
 
 /// The server may have seen every request that waits for an ack.
-pub(crate) open spec fn all_left<W>(acks: BTreeMap<u64, W>) -> bool {
+pub(crate) open spec fn all_left<W: WaiterModel>(acks: BTreeMap<u64, W>) -> bool {
     btree_map_wf(&acks) && forall|id| #[trigger] acks@.dom().contains(id) ==> left(acks@[id])
 }
 
 /// Only waiters that gave up are gone.
-pub(crate) open spec fn pruned<W>(old: Map<u64, W>, new: Map<u64, W>) -> bool {
+pub(crate) open spec fn pruned<W: WaiterModel>(old: Map<u64, W>, new: Map<u64, W>) -> bool {
     &&& new.dom().subset_of(old.dom())
     &&& forall|id| #[trigger] old.dom().contains(id) ==> if new.dom().contains(id) {
         new[id] == old[id]
@@ -99,13 +113,13 @@ pub(crate) open spec fn pruned<W>(old: Map<u64, W>, new: Map<u64, W>) -> bool {
 }
 
 /// P3: an id keeps its own waiter.
-pub(crate) open spec fn registered<W>(old: Map<u64, W>, id: u64, waiter: W, new: Map<u64, W>) -> bool {
+pub(crate) open spec fn registered<W: WaiterModel>(old: Map<u64, W>, id: u64, waiter: W, new: Map<u64, W>) -> bool {
     &&& gave_up(waiter) || new.dom().contains(id) && request(new[id]) == request(waiter)
     &&& pruned(old.remove(id), new.remove(id))
 }
 
 impl<M> Write<M> {
-    pub(crate) open spec fn shows<H, W>(self, out: Out<M>, name: Name<H, M, W>) -> bool {
+    pub(crate) open spec fn shows<H: HandleModel, W: WaiterModel>(self, out: Out<M>, name: Name<H, M, W>) -> bool {
         match self {
             Write::Connect(ns, auth) => out is Connect && ns == name.ns && auth == auth_of(name.socket->0.handle),
             Write::Message(message) => out == Out::Message(message),
@@ -114,7 +128,7 @@ impl<M> Write<M> {
     }
 }
 
-impl<H, M, W> View for Name<H, M, W> {
+impl<H: HandleModel, M, W: WaiterModel> View for Name<H, M, W> {
     type V = Client<M>;
 
     open(crate) spec fn view(&self) -> Client<M> {
@@ -139,7 +153,7 @@ impl<H, M, W> View for Name<H, M, W> {
     }
 }
 
-impl<H, M, W> Name<H, M, W> {
+impl<H: HandleModel, M, W: WaiterModel> Name<H, M, W> {
     pub(crate) open spec fn acks(self) -> Map<u64, W> {
         match self.wire {
             Wire::Connected { acks, .. } => acks@,
@@ -201,7 +215,7 @@ impl<H, M, W> Name<H, M, W> {
 pub(crate) type Names<H, M, W> = Seq<Name<H, M, W>>;
 
 /// No name asks with an id past the counter.
-pub(crate) open spec fn ids_all_below<H, M, W>(names: Names<H, M, W>, next_id: u64) -> bool {
+pub(crate) open spec fn ids_all_below<H: HandleModel, M, W: WaiterModel>(names: Names<H, M, W>, next_id: u64) -> bool {
     forall|i| 0 <= i < names.len() ==> {
         let name = #[trigger] names[i];
         ids_below(name@.unsent, name.acks().dom(), next_id)
@@ -211,35 +225,35 @@ pub(crate) open spec fn ids_all_below<H, M, W>(names: Names<H, M, W>, next_id: u
 pub(crate) type Held = Option<(ByteString, ServerPacket)>;
 
 /// A6: no socket from `start` on is left without an answer.
-pub(crate) open spec fn all_ended<H, M, W>(names: Names<H, M, W>, start: int) -> bool {
+pub(crate) open spec fn all_ended<H: HandleModel, M, W: WaiterModel>(names: Names<H, M, W>, start: int) -> bool {
     forall|i| start <= i < names.len() && (#[trigger] names[i]).socket is Some ==> ended(names[i].socket->0.handle)
 }
 
-pub(crate) open spec fn is_at<H, M, W>(names: Names<H, M, W>, ns: Seq<char>, at: int) -> bool {
+pub(crate) open spec fn is_at<H: HandleModel, M, W: WaiterModel>(names: Names<H, M, W>, ns: Seq<char>, at: int) -> bool {
     0 <= at < names.len() && ns_text(names[at].ns) == ns
 }
 
-pub(crate) open spec fn distinct<H, M, W>(names: Names<H, M, W>) -> bool {
+pub(crate) open spec fn distinct<H: HandleModel, M, W: WaiterModel>(names: Names<H, M, W>) -> bool {
     forall|i, j| 0 <= i < j < names.len() ==> ns_text(#[trigger] names[i].ns) != ns_text(#[trigger] names[j].ns)
 }
 
 /// The names in the order of their turns.
-pub(crate) open spec fn order<H, M, W>(names: Names<H, M, W>) -> Seq<Seq<char>> {
+pub(crate) open spec fn order<H: HandleModel, M, W: WaiterModel>(names: Names<H, M, W>) -> Seq<Seq<char>> {
     names.map_values(|name: Name<H, M, W>| ns_text(name.ns))
 }
 
 /// A1: no name got ahead of another one.
-pub(crate) open spec fn in_order<H, M, W>(new: Names<H, M, W>, old: Names<H, M, W>) -> bool {
+pub(crate) open spec fn in_order<H: HandleModel, M, W: WaiterModel>(new: Names<H, M, W>, old: Names<H, M, W>) -> bool {
     forall|a, b| #[trigger] before(order(new), a, b) ==> before(order(old), a, b)
 }
 
 /// A1: no name got ahead of one that was there, so new ones start last.
-pub(crate) open spec fn keeps_turns<H, M, W>(new: Names<H, M, W>, old: Names<H, M, W>) -> bool {
+pub(crate) open spec fn keeps_turns<H: HandleModel, M, W: WaiterModel>(new: Names<H, M, W>, old: Names<H, M, W>) -> bool {
     forall|a, b| #[trigger] before(order(new), a, b) && order(old).contains(b) ==> before(order(old), a, b)
 }
 
 /// The state of a name, whether or not the core stores it.
-pub(crate) closed spec fn state<H, M, W>(names: Names<H, M, W>, ns: Seq<char>) -> Client<M> {
+pub(crate) closed spec fn state<H: HandleModel, M, W: WaiterModel>(names: Names<H, M, W>, ns: Seq<char>) -> Client<M> {
     if exists|at| is_at(names, ns, at) {
         names[choose|at| is_at(names, ns, at)]@
     } else {
@@ -248,7 +262,7 @@ pub(crate) closed spec fn state<H, M, W>(names: Names<H, M, W>, ns: Seq<char>) -
 }
 
 /// Every packet that the receiver of a name took, and the one held for it.
-pub(crate) closed spec fn arrived<H, M, W>(names: Names<H, M, W>, held: Held, ns: Seq<char>) -> Seq<ServerPacket> {
+pub(crate) closed spec fn arrived<H: HandleModel, M, W: WaiterModel>(names: Names<H, M, W>, held: Held, ns: Seq<char>) -> Seq<ServerPacket> {
     if exists|at| is_at(names, ns, at) {
         came(names[choose|at| is_at(names, ns, at)], held)
     } else {
@@ -256,7 +270,7 @@ pub(crate) closed spec fn arrived<H, M, W>(names: Names<H, M, W>, held: Held, ns
     }
 }
 
-pub(crate) open spec fn came<H, M, W>(name: Name<H, M, W>, held: Held) -> Seq<ServerPacket> {
+pub(crate) open spec fn came<H: HandleModel, M, W: WaiterModel>(name: Name<H, M, W>, held: Held) -> Seq<ServerPacket> {
     match (name.socket, held) {
         (None, _) => Seq::empty(),
         (Some(socket), Some((ns, packet))) if ns_text(ns) == ns_text(name.ns) => inbox(socket.handle).push(packet),
@@ -264,16 +278,16 @@ pub(crate) open spec fn came<H, M, W>(name: Name<H, M, W>, held: Held) -> Seq<Se
     }
 }
 
-pub(crate) open spec fn at_rest<H, M, W>(names: Names<H, M, W>) -> bool {
+pub(crate) open spec fn at_rest<H: HandleModel, M, W: WaiterModel>(names: Names<H, M, W>) -> bool {
     forall|i| 0 <= i < names.len() ==> (#[trigger] names[i])@.wire is Idle
 }
 
 /// The held packet belongs to a socket.
-pub(crate) open spec fn holds<H, M, W>(names: Names<H, M, W>, held: Held) -> bool {
+pub(crate) open spec fn holds<H: HandleModel, M, W: WaiterModel>(names: Names<H, M, W>, held: Held) -> bool {
     held is Some ==> exists|i| #[trigger] is_at(names, ns_text((held->0).0), i) && names[i].socket is Some
 }
 
-impl<H, M, W> Core<H, M, W> {
+impl<H: HandleModel, M, W: WaiterModel> Core<H, M, W> {
     #[verifier::inline]
     pub(crate) open spec fn at(self, ns: Seq<char>) -> Client<M> {
         state(self.names@, ns)
@@ -456,7 +470,7 @@ pub(crate) proof fn lemma_valid<M>(client: Client<M>)
     }
 }
 
-pub(crate) broadcast proof fn found<H, M, W>(names: Names<H, M, W>, held: Held, ns: Seq<char>, at: int)
+pub(crate) broadcast proof fn found<H: HandleModel, M, W: WaiterModel>(names: Names<H, M, W>, held: Held, ns: Seq<char>, at: int)
     requires
         distinct(names),
         #[trigger] is_at(names, ns, at),
@@ -472,7 +486,7 @@ pub(crate) broadcast proof fn found<H, M, W>(names: Names<H, M, W>, held: Held, 
     }
 }
 
-pub(crate) broadcast proof fn state_found<H, M, W>(names: Names<H, M, W>, ns: Seq<char>, at: int)
+pub(crate) broadcast proof fn state_found<H: HandleModel, M, W: WaiterModel>(names: Names<H, M, W>, ns: Seq<char>, at: int)
     requires
         distinct(names),
         #[trigger] is_at(names, ns, at),
@@ -482,7 +496,7 @@ pub(crate) broadcast proof fn state_found<H, M, W>(names: Names<H, M, W>, ns: Se
     found(names, None, ns, at);
 }
 
-pub(crate) broadcast proof fn missing<H, M, W>(names: Names<H, M, W>, ns: Seq<char>)
+pub(crate) broadcast proof fn missing<H: HandleModel, M, W: WaiterModel>(names: Names<H, M, W>, ns: Seq<char>)
     requires
         forall|at| !is_at(names, ns, at),
     ensures
@@ -492,13 +506,13 @@ pub(crate) broadcast proof fn missing<H, M, W>(names: Names<H, M, W>, ns: Seq<ch
 }
 
 /// Whether two lists tell the same about every name but `ns`.
-pub(crate) open spec fn same_but<H, M, W>(new: Names<H, M, W>, old: Names<H, M, W>, ns: Seq<char>) -> bool {
+pub(crate) open spec fn same_but<H: HandleModel, M, W: WaiterModel>(new: Names<H, M, W>, old: Names<H, M, W>, ns: Seq<char>) -> bool {
     &&& forall|other| other != ns ==> #[trigger] state(new, other) == state(old, other)
     &&& forall|held, other| other != ns ==> #[trigger] arrived(new, held, other) == arrived(old, held, other)
 }
 
 /// `same_but` follows if each list has the other's names.
-proof fn matched<H, M, W>(new: Names<H, M, W>, old: Names<H, M, W>, ns: Seq<char>, to: spec_fn(int) -> int, back: spec_fn(int) -> int)
+proof fn matched<H: HandleModel, M, W: WaiterModel>(new: Names<H, M, W>, old: Names<H, M, W>, ns: Seq<char>, to: spec_fn(int) -> int, back: spec_fn(int) -> int)
     requires
         distinct(new),
         distinct(old),
@@ -521,7 +535,7 @@ proof fn matched<H, M, W>(new: Names<H, M, W>, old: Names<H, M, W>, ns: Seq<char
 }
 
 /// Only the name `at` changed.
-pub(crate) proof fn replaced<H, M, W>(new: Names<H, M, W>, old: Names<H, M, W>, at: int)
+pub(crate) proof fn replaced<H: HandleModel, M, W: WaiterModel>(new: Names<H, M, W>, old: Names<H, M, W>, at: int)
     requires
         distinct(old),
         0 <= at < old.len(),
@@ -540,7 +554,7 @@ pub(crate) proof fn replaced<H, M, W>(new: Names<H, M, W>, old: Names<H, M, W>, 
     matched(new, old, ns_text(old[at].ns), |i| i, |i| i);
 }
 
-pub(crate) proof fn removed<H, M, W>(new: Names<H, M, W>, old: Names<H, M, W>, at: int)
+pub(crate) proof fn removed<H: HandleModel, M, W: WaiterModel>(new: Names<H, M, W>, old: Names<H, M, W>, at: int)
     requires
         distinct(old),
         0 <= at < old.len(),
@@ -571,7 +585,7 @@ pub(crate) proof fn removed<H, M, W>(new: Names<H, M, W>, old: Names<H, M, W>, a
     matched(new, old, ns_text(old[at].ns), |i: int| if i < at { i } else { i - 1 }, back);
 }
 
-pub(crate) proof fn pushed<H, M, W>(new: Names<H, M, W>, old: Names<H, M, W>, name: Name<H, M, W>)
+pub(crate) proof fn pushed<H: HandleModel, M, W: WaiterModel>(new: Names<H, M, W>, old: Names<H, M, W>, name: Name<H, M, W>)
     requires
         distinct(old),
         forall|i| !is_at(old, ns_text(name.ns), i),
@@ -602,7 +616,7 @@ pub(crate) proof fn pushed<H, M, W>(new: Names<H, M, W>, old: Names<H, M, W>, na
 }
 
 /// A packet held for one name does not show at another.
-pub(crate) proof fn held_elsewhere<H, M, W>(names: Names<H, M, W>, held: Held, ns: Seq<char>)
+pub(crate) proof fn held_elsewhere<H: HandleModel, M, W: WaiterModel>(names: Names<H, M, W>, held: Held, ns: Seq<char>)
     requires
         distinct(names),
         held is Some ==> ns_text((held->0).0) != ns,
@@ -617,7 +631,7 @@ pub(crate) proof fn held_elsewhere<H, M, W>(names: Names<H, M, W>, held: Held, n
 }
 
 /// What a step of the name `at` leaves to show.
-pub(crate) proof fn changed_one<H, M, W>(new: Core<H, M, W>, old: Core<H, M, W>, at: int)
+pub(crate) proof fn changed_one<H: HandleModel, M, W: WaiterModel>(new: Core<H, M, W>, old: Core<H, M, W>, at: int)
     requires
         old.changed(at),
         new.names@ == old.names@.update(at, new.names@[at]),
@@ -656,7 +670,7 @@ pub(crate) proof fn changed_one<H, M, W>(new: Core<H, M, W>, old: Core<H, M, W>,
 }
 
 /// The name `at` moved to the end.
-pub(crate) proof fn rotated<H, M, W>(new: Core<H, M, W>, old: Core<H, M, W>, at: int)
+pub(crate) proof fn rotated<H: HandleModel, M, W: WaiterModel>(new: Core<H, M, W>, old: Core<H, M, W>, at: int)
     requires
         old.wf(),
         0 <= at < old.names@.len(),
@@ -696,7 +710,7 @@ pub(crate) proof fn rotated<H, M, W>(new: Core<H, M, W>, old: Core<H, M, W>, at:
 
 /// One round of a loop that changes every name: `mid` took the change, and
 /// `new` is tidy again.
-pub(crate) proof fn swept<H, M, W>(
+pub(crate) proof fn swept<H: HandleModel, M, W: WaiterModel>(
     new: Core<H, M, W>,
     mid: Core<H, M, W>,
     head: Core<H, M, W>,
@@ -756,7 +770,7 @@ pub(crate) proof fn swept<H, M, W>(
 }
 
 /// Removing a name leaves the ids of the others alone.
-proof fn tidied_ids<H, M, W>(new: Core<H, M, W>, old: Core<H, M, W>, at: int)
+proof fn tidied_ids<H: HandleModel, M, W: WaiterModel>(new: Core<H, M, W>, old: Core<H, M, W>, at: int)
     requires
         old.changed(at),
         new.next_id >= old.next_id,
@@ -777,7 +791,7 @@ proof fn tidied_ids<H, M, W>(new: Core<H, M, W>, old: Core<H, M, W>, at: int)
 
 /// `tidy` changes nothing that a name shows.
 /// What `tidy` leaves of the names.
-proof fn tidied_wf<H, M, W>(new: Core<H, M, W>, old: Core<H, M, W>, at: int)
+proof fn tidied_wf<H: HandleModel, M, W: WaiterModel>(new: Core<H, M, W>, old: Core<H, M, W>, at: int)
     requires
         old.changed(at),
         new.same_but_names(old),
@@ -803,7 +817,7 @@ proof fn tidied_wf<H, M, W>(new: Core<H, M, W>, old: Core<H, M, W>, at: int)
 }
 
 /// `tidy` changes nothing that a name shows.
-pub(crate) proof fn tidied<H, M, W>(new: Core<H, M, W>, old: Core<H, M, W>, at: int)
+pub(crate) proof fn tidied<H: HandleModel, M, W: WaiterModel>(new: Core<H, M, W>, old: Core<H, M, W>, at: int)
     requires
         old.changed(at),
         new.same_but_names(old),
@@ -819,15 +833,16 @@ pub(crate) proof fn tidied<H, M, W>(new: Core<H, M, W>, old: Core<H, M, W>, at: 
 {
     hide(in_order);
     hide(Core::wf);
+    hide(Name::wf);
     hide(ids_fresh);
     hide(ids_all_below);
-    broadcast use {found, state_found, missing, over_is_new};
-
     tidied_wf(new, old, at);
     let name = ns_text(old.names@[at].ns);
-    assert(is_at(old.names@, name, at));
+    found(old.names@, old.held, name, at);
     if old.names@[at]@.is_over() {
         removed(new.names@, old.names@, at);
+        missing(new.names@, name);
+        over_is_new(old.names@[at]@);
     }
     assert forall|ns| #![trigger new.at(ns)] #![trigger new.arrivals(ns)]
         new.at(ns) == old.at(ns) && new.arrivals(ns) == old.arrivals(ns) by {
@@ -836,11 +851,13 @@ pub(crate) proof fn tidied<H, M, W>(new: Core<H, M, W>, old: Core<H, M, W>, at: 
             let i = choose|i| is_at(old.names@, ns, i);
             found(old.names@, old.held, ns, i);
             found(old.names@, new.held, ns, i);
+        } else {
+            missing(old.names@, ns);
         }
     }
 }
 
-pub(crate) proof fn all_lost<H, M, W>(new: Core<H, M, W>, old: Core<H, M, W>)
+pub(crate) proof fn all_lost<H: HandleModel, M, W: WaiterModel>(new: Core<H, M, W>, old: Core<H, M, W>)
     requires
         new.wf(),
         new.same_but_names(old),
@@ -866,7 +883,7 @@ pub(crate) proof fn all_lost<H, M, W>(new: Core<H, M, W>, old: Core<H, M, W>)
 }
 
 /// The name `at` got a packet, or it is held.
-pub(crate) proof fn delivered<H, M, W>(new: Core<H, M, W>, old: Core<H, M, W>, at: int)
+pub(crate) proof fn delivered<H: HandleModel, M, W: WaiterModel>(new: Core<H, M, W>, old: Core<H, M, W>, at: int)
     requires
         old.wf(),
         old.held is None,

@@ -28,8 +28,6 @@ use crate::{engine, parser};
 #[cfg(verus_only)]
 verus! {
 
-broadcast use {core_sound, core_changes, handle_inbox, handle_reach};
-
 impl SocketBuilder<'_> {
     /// `ClientBuilder::open` checks it.
     pub closed spec fn fits(self) -> bool {

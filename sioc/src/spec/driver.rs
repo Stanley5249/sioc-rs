@@ -15,7 +15,7 @@ use crate::manager::driver::{Event, Io};
 use crate::manager::io::{Lock, Ready};
 use crate::manager::proof::*;
 use crate::manager::{Core, Handle, Message, Waiter};
-use crate::packet::ServerPacket;
+use crate::packet::{DynAck, ServerPacket};
 use crate::parser;
 use crate::spec::client::Client;
 use crate::spec::engine::{max_capacity, sent, shared_value};
@@ -115,51 +115,24 @@ pub assume_specification<T>[ oneshot::Sender::<T>::is_closed ](tx: &oneshot::Sen
 
 // What the core's words mean for the real handle and waiter.
 
-pub(crate) broadcast axiom fn handle_auth(handle: Handle)
-    ensures
-        #[trigger] auth_of(handle) == handle.auth,
-;
-
-pub(crate) broadcast axiom fn handle_inbox(handle: Handle)
-    ensures
-        #[trigger] inbox(handle) == sent(handle.packet_tx),
-;
-
-pub(crate) broadcast axiom fn handle_reach(handle: Handle)
-    ensures
-        #[trigger] reach(handle) == if shared_value(handle.connection) == 0 {
-            None
-        } else {
-            Some(shared_value(handle.connection))
-        },
-;
-
-pub(crate) broadcast axiom fn handle_ended(handle: Handle)
-    ensures
-        #[trigger] ended(handle) == (known(*handle.reason) && shut(*handle.capacity)),
-;
-
-pub(crate) broadcast axiom fn waiter_left(waiter: Waiter)
-    ensures
-        #[trigger] left(waiter) == waiter.submitted,
-;
+impl HandleModel for Handle {
+    open spec fn inbox(self) -> Seq<ServerPacket> { sent(self.packet_tx) }
+    open spec fn reach(self) -> Option<u64> {
+        let connection = shared_value(self.connection);
+        if connection == 0 { None } else { Some(connection) }
+    }
+    open spec fn ended(self) -> bool { known(*self.reason) && shut(*self.capacity) }
+    open spec fn auth_of(self) -> bytestring::ByteString { self.auth }
+}
 
 pub(crate) uninterp spec fn asked_by(tx: Option<AckSender>) -> int;
 
-pub(crate) broadcast axiom fn waiter_request(waiter: Waiter)
-    ensures
-        #[trigger] request(waiter) == asked_by(waiter.tx),
-;
-
-pub(crate) broadcast axiom fn waiter_gave_up(waiter: Waiter)
-    ensures
-        #[trigger] gave_up(waiter) == (waiter.tx is None || closed(waiter.tx->0)),
-;
-
-pub(crate) broadcast axiom fn waiter_answer(waiter: Waiter)
-    ensures
-        #[trigger] answer(waiter) == delivered(waiter.tx->0)->Ok_0,
-;
+impl WaiterModel for Waiter {
+    open spec fn left(self) -> bool { self.submitted }
+    open spec fn request(self) -> int { asked_by(self.tx) }
+    open spec fn gave_up(self) -> bool { self.tx is None || closed(self.tx->0) }
+    open spec fn answer(self) -> DynAck { delivered(self.tx->0)->Ok_0 }
+}
 
 pub assume_specification[ tokio::time::sleep ](delay: ::core::time::Duration) -> Sleep;
 
@@ -195,25 +168,6 @@ pub(crate) struct ExLock<'a>(Lock<'a>);
 
 #[verifier::external_type_specification]
 pub(crate) struct ExReady(Ready);
-
-// What the lock keeps for a core that Verus does not know, because Loom checks
-// the lock with another one.
-
-/// What holds whenever the lock is free.
-pub uninterp spec fn sound<C>(core: C) -> bool;
-
-/// What a handle may change.
-pub uninterp spec fn changes<C>(new: C, old: C) -> bool;
-
-pub(crate) broadcast axiom fn core_sound(core: Core)
-    ensures
-        #[trigger] sound(core) == core.wf(),
-;
-
-pub(crate) broadcast axiom fn core_changes(new: Core, old: Core)
-    ensures
-        #[trigger] changes(new, old) == asked(new, old),
-;
 
 /// A handle lets the client go or acts on one name.
 pub(crate) open spec fn asked(new: Core, old: Core) -> bool {

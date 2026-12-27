@@ -5,7 +5,6 @@
 #             or logs.
 # documented  The contract repeats what the documentation of another crate says,
 #             or promises nothing about the result.
-# named       The axiom gives a meaning to a name that only the proofs use.
 # waits       The loop may run forever, so Verus proves no end. The design
 #             lists what ends each wait.
 # assumed     The theorems take it of the environment, as a premise. The
@@ -72,14 +71,6 @@ spec/driver.rs assume SetOnce::<T>::new = documented
 spec/driver.rs assume SetOnce::<T>::set = documented
 spec/driver.rs assume oneshot::Sender::<T>::send = documented
 spec/driver.rs assume oneshot::Sender::<T>::is_closed = documented
-spec/driver.rs axiom handle_auth = named
-spec/driver.rs axiom handle_inbox = named
-spec/driver.rs axiom handle_reach = named
-spec/driver.rs axiom handle_ended = named
-spec/driver.rs axiom waiter_left = named
-spec/driver.rs axiom waiter_request = named
-spec/driver.rs axiom waiter_gave_up = named
-spec/driver.rs axiom waiter_answer = named
 spec/driver.rs assume tokio::time::sleep = documented
 spec/driver.rs assume JoinSet::<T>::new = documented
 spec/driver.rs assume JoinSet::<T>::is_empty = documented
@@ -88,8 +79,6 @@ spec/driver.rs assume <mpsc::Sender<T> as Clone>::clone = documented
 spec/driver.rs assume SessionError::summary = documented
 spec/driver.rs assume std::sync::Mutex::<T>::new = documented
 spec/driver.rs assume tokio::sync::Notify::new = documented
-spec/driver.rs axiom core_sound = named
-spec/driver.rs axiom core_changes = named
 spec/driver.rs assume OwnedPermit::<T>::send = documented
 spec/engine.rs assume mpsc::channel::<T> = documented
 spec/engine.rs assume watch::channel::<T> = documented

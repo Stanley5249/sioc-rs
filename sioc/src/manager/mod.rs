@@ -72,7 +72,6 @@ pub(crate) struct Waiter {
 impl Waiter {
     #[cfg_attr(verus_only, verus_spec(out => ensures !left(out)))]
     pub(crate) fn new(tx: AckSender) -> Self {
-        proof! { broadcast use waiter_left; }
         Self {
             tx: Some(tx),
             submitted: false,
@@ -94,7 +93,6 @@ impl Drop for Waiter {
 impl self::core::Handle for Handle {
     #[cfg_attr(verus_only, verus_verify)]
     fn auth(&self) -> ByteString {
-        proof! { broadcast use handle_auth; }
         self.auth.clone()
     }
 
@@ -114,7 +112,6 @@ impl self::core::Handle for Handle {
 
     #[cfg_attr(verus_only, verus_verify)]
     fn end(self, reason: CloseReason) {
-        proof! { broadcast use handle_ended; }
         // The core gives up each handle once. The reason comes first, because
         // a sender that finds the buffer closed may ask for it.
         let _ = self.reason.set(reason);
@@ -126,13 +123,11 @@ impl self::core::Handle for Handle {
 impl self::core::Waiter for Waiter {
     #[cfg_attr(verus_only, verus_verify)]
     fn submitted(&mut self) {
-        proof! { broadcast use {waiter_left, waiter_request}; }
         self.submitted = true;
     }
 
     #[cfg_attr(verus_only, verus_verify)]
     fn resolve(mut self, ack: DynAck) {
-        proof! { broadcast use {waiter_gave_up, waiter_answer}; }
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(Ok(ack));
         }
@@ -140,7 +135,6 @@ impl self::core::Waiter for Waiter {
 
     #[cfg_attr(verus_only, verus_verify)]
     fn abandoned(&self) -> bool {
-        proof! { broadcast use waiter_gave_up; }
         match &self.tx {
             Some(tx) => tx.is_closed(),
             None => true,
@@ -149,7 +143,7 @@ impl self::core::Waiter for Waiter {
 }
 
 /// What the handles and the driver share.
-pub(crate) type Shared = self::shared::Shared<Core>;
+pub(crate) use self::shared::Shared;
 
 #[cfg_attr(verus_only, verus_verify)]
 pub(crate) struct ShutdownGuard(pub Arc<Shared>);
