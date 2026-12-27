@@ -354,6 +354,7 @@ async fn the_directions_of_a_websocket_take_turns() {
     let (_client_tx, client_rx) = mpsc::channel(1);
     let mut ports = Ports {
         server_tx,
+        reserved: None,
         client_rx,
         receipts_tx: watch::channel(0).0,
         timer: Box::pin(tokio::time::sleep(Duration::ZERO)),

@@ -83,6 +83,7 @@ pub(crate) fn stopped(error: JoinError) -> SessionError {
 #[cfg_attr(verus_only, verus_verify)]
 pub(crate) struct Ports {
     pub server_tx: mpsc::Sender<ServerMessage>,
+    pub reserved: Option<mpsc::OwnedPermit<ServerMessage>>,
     pub client_rx: mpsc::Receiver<ClientMessage>,
     pub receipts_tx: watch::Sender<u64>,
     /// Set to the deadline before each wait.
@@ -104,10 +105,13 @@ impl Ports {
         room(*old(self)) ==> *final(inbox) is None,
     ))]
     pub(super) fn deliver(&mut self, inbox: &mut Option<ServerMessage>) {
-        if let Some(message) = inbox.take()
-            && let Err(TrySendError::Full(message)) = self.server_tx.try_send(message)
-        {
-            *inbox = Some(message);
+        let permit = self.reserved.take();
+        if let Some(message) = inbox.take() {
+            if let Some(permit) = permit {
+                permit.send(message);
+            } else if let Err(TrySendError::Full(message)) = self.server_tx.try_send(message) {
+                *inbox = Some(message);
+            }
         }
     }
 
@@ -130,6 +134,7 @@ impl Ports {
     ))]
     pub(super) async fn finish(&mut self, message: ServerMessage) {
         self.client_rx.close();
+        drop(self.reserved.take());
         // Fails only once the manager is gone.
         let _ = self.server_tx.send(message).await;
     }
@@ -150,7 +155,10 @@ impl Ports {
             self.timer.as_mut().reset(until);
         }
         tokio::select! {
-            _ = self.server_tx.reserve(), if wants.room => Signal::Room,
+            permit = async { self.server_tx.clone().reserve_owned().await }, if wants.room => {
+                self.reserved = permit.ok();
+                Signal::Room
+            }
             message = self.client_rx.recv(), if wants.take => {
                 message.map_or(Signal::HungUp, Signal::Message)
             }
@@ -181,16 +189,16 @@ impl Ports {
         &&& match signal {
             Some(Signal::Message(_) | Signal::HungUp) => wants.take,
             Some(Signal::Timeout) => wants.until is Some,
-            Some(Signal::Room) => wants.room,
+            Some(Signal::Room) => wants.room && room(self),
             None => true,
         }
     }
 }
 
-/// The manager has room for one more message. The engine is the only sender,
-/// so room that `reserve` found stays until the engine sends: a fact of
-/// Tokio's bounded channel that the contracts below state, not a proof.
-pub(crate) uninterp spec fn room(ports: Ports) -> bool;
+/// A successful wait owns a slot. A failed reservation means the receiver closed.
+pub(crate) open spec fn room(ports: Ports) -> bool {
+    ports.reserved is Some || gone(ports.server_tx)
+}
 
 } // verus!
 
@@ -314,7 +322,6 @@ impl Http {
         out is Probed ==> probes(*old(self)) > 0,
         out is Idle ==> wants.send,
         out matches Polled::Probed(Ok(socket)) ==> flushed(socket),
-        out matches Polled::Signal(Signal::Room) ==> room(*final(ports)),
     ))]
     pub(super) async fn next(&mut self, ports: &mut Ports, wants: &Wants) -> Polled {
         if let Some(signal) = ports.ready(wants) {

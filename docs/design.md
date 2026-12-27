@@ -43,7 +43,7 @@ Server
 - An accepted packet keeps its send slot until the engine takes it or the client drops it, also while the client reconnects.
 - `Core` holds at most one packet for a full receiver, and the driver reads nothing more from the engine until it is delivered (A7). Writes, receipts and commands from handles go on.
 - The end of a session waits behind the packets read before it, so a slow receiver still gets them. The engine meanwhile takes no message, because `Core` keeps the unsent ones for the next connection (A3).
-- A loop that has other inputs never awaits a send. It waits for room as one of its branches.
+- A loop that has other inputs never awaits a send. It waits for room as one of its branches. The engine keeps the channel permit until it hands the waiting message to the manager.
 - Next to its queues, an engine holds one packet for the manager, and over polling the rest of its GET. For the server it holds one message, and over polling about one POST before it.
 - A pong goes out right behind what the engine already took from its queue. If more pings arrive until then, the first one gets the answer (P5).
 

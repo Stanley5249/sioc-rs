@@ -385,6 +385,7 @@ mod tests {
         let http = Http::new(&config, "1").unwrap();
         let ports = Ports {
             server_tx,
+            reserved: None,
             client_rx,
             receipts_tx: watch::channel(0).0,
             timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
@@ -611,6 +612,69 @@ mod tests {
         socket.write_all((head + body).as_bytes()).await
     }
 
+    #[tokio::test]
+    async fn room_reserves_the_slot_until_delivery() {
+        use super::super::session::Signal;
+
+        let config = config("http://127.0.0.1/", 1);
+        let mut http = Http::new(&config, "1").unwrap();
+        let (server_tx, mut receiver) = mpsc::channel(1);
+        let other = server_tx.clone();
+        let (_client_tx, client_rx) = mpsc::channel(1);
+        let mut ports = Ports {
+            server_tx,
+            reserved: None,
+            client_rx,
+            receipts_tx: watch::channel(0).0,
+            timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
+        };
+        let wants = Wants {
+            room: true,
+            take: false,
+            send: false,
+            until: None,
+        };
+        assert!(matches!(
+            http.next(&mut ports, &wants).await,
+            Polled::Signal(Signal::Room)
+        ));
+        assert!(matches!(
+            other.try_reserve(),
+            Err(mpsc::error::TrySendError::Full(_))
+        ));
+        let mut inbox = Some(ServerMessage::Text("first".into()));
+        ports.deliver(&mut inbox);
+        assert!(inbox.is_none());
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            ServerMessage::Text("first".into())
+        );
+        // Cancel after Tokio hands the free slot to the waiting task but
+        // before the task polls the reservation again.
+        let held = other.try_reserve().unwrap();
+        {
+            let mut waiting = std::pin::pin!(http.next(&mut ports, &wants));
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            drop(held);
+            assert!(matches!(
+                other.try_reserve(),
+                Err(mpsc::error::TrySendError::Full(_))
+            ));
+        }
+        assert!(ports.reserved.is_none());
+        assert!(other.try_reserve().is_ok());
+
+        drop(receiver);
+        assert!(matches!(
+            http.next(&mut ports, &wants).await,
+            Polled::Signal(Signal::Room)
+        ));
+        assert!(ports.reserved.is_none());
+        inbox = Some(ServerMessage::Text("last".into()));
+        ports.deliver(&mut inbox);
+        assert!(inbox.is_none());
+    }
+
     /// The answer to a POST waits behind a few rounds of room at most, though
     /// room is ready every time. With a fixed order it would wait until Tokio
     /// stops the task for its budget.
@@ -624,11 +688,12 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let mut http = Http::new(&config(&url, 4), "1").unwrap();
-        // Room at the manager is free every time, as nobody holds the permit.
+        // Return the permit after each wait so room stays ready.
         let (server_tx, _server_rx) = mpsc::channel(1);
         let (_client_tx, client_rx) = mpsc::channel(1);
         let mut ports = Ports {
             server_tx,
+            reserved: None,
             client_rx,
             receipts_tx: watch::channel(0).0,
             timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
@@ -660,7 +725,10 @@ mod tests {
                     counting = true;
                 }
                 match http.next(&mut ports, &wants).await {
-                    Polled::Signal(Signal::Room) => rooms += usize::from(counting),
+                    Polled::Signal(Signal::Room) => {
+                        drop(ports.reserved.take().unwrap());
+                        rooms += usize::from(counting);
+                    }
                     Polled::Posted(answer) => break assert_eq!(&answer.unwrap()[..], b"ok"),
                     _ => panic!("only room and the POST are ready"),
                 }

@@ -176,6 +176,7 @@ pub(crate) async fn open(config: Arc<Config>) -> Result<Engine, SessionError> {
     let transport = config.transport;
     let ports = Ports {
         server_tx,
+        reserved: None,
         client_rx,
         receipts_tx,
         timer: Box::pin(tokio::time::sleep(Duration::from_millis(0))),
