@@ -6,7 +6,11 @@ use std::sync::Arc;
 
 use bytestring::ByteString;
 #[cfg(verus_only)]
-use {super::packet::batch, crate::spec::engine::*, vstd::prelude::*};
+use {
+    super::packet::{MAX_POLL_PACKETS, batch},
+    crate::spec::engine::*,
+    vstd::prelude::*,
+};
 
 use super::io::{self, Http, Polled, Ports, Socket};
 use super::packet::{Handshake, MAX_BATCH, Packet, unpack};
@@ -18,7 +22,7 @@ use crate::error::SessionError;
 
 /// Sends the first GET. The server may batch packets after Open, which the
 /// session delivers first.
-#[cfg_attr(verus_only, verus_verify)]
+#[cfg_attr(verus_only, verus_spec(out => ensures out is Ok ==> (out->Ok_0).1@.len() < MAX_POLL_PACKETS))]
 pub(super) async fn handshake(
     config: &Config,
 ) -> Result<(Handshake, VecDeque<Packet>), SessionError> {
@@ -33,6 +37,7 @@ pub(super) async fn handshake(
 /// meanwhile, like `Socket._probe`, and moves the session over once the probe
 /// answers and no request is left. A failed probe keeps polling.
 #[cfg_attr(verus_only, verus_spec(requires
+    unread@.len() < MAX_POLL_PACKETS,
     !getting(http), !posting(http), got(http) =~= seq![], posted(http) =~= seq![],
     sent(ports.server_tx) =~= seq![], taken(ports.client_rx) =~= seq![],
 ))]
@@ -209,6 +214,7 @@ verus! {
 impl Polling {
     spec fn wf(self) -> bool {
         &&& self.session.wf()
+        &&& self.unread@.len() <= MAX_POLL_PACKETS
         // A receipt still waits for a POST, and so does Close.
         &&& !self.posting ==> self.session.packs() && !self.session.closed()
         &&& self.session.closed() ==> self.session.unsent().len() == 0

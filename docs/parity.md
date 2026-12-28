@@ -57,6 +57,7 @@ Not implemented: WebTransport, `rememberUpgrade`, and `tryAllTransports`.
 | --- | --- | --- | --- |
 | Polling POST response | Accepts a successful HTTP request | Accepts only the body `ok` or `OK` | The protocol specifies `ok` and python-engineio sends `OK` |
 | Polling batch size | Limits bytes | Also limits each POST to 16 packets | python-engineio rejects larger batches |
+| Polling GET | Decodes the whole response | Rejects a response over the packet limit | Bounds the queue behind a full receiver (A9) |
 | Session query | Copies the query and sets `sid` once connected | Reserves `EIO`, `transport` and `sid` even on the first request | A stale `sid` would address a different session |
 | A ping while a pong is unsent | Writes a pong for each ping | Keeps the one unsent pong | The server needs one pong per window (P5) |
 | A stalled manager | Never stalls | A manager that takes no message for a whole ping window times the session out | Bounded channels between the layers |

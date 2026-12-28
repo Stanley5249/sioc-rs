@@ -42,6 +42,8 @@ pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 #[non_exhaustive]
 pub enum Transport {
     /// HTTP long-polling, upgraded to WebSocket when the server offers it.
+    /// A GET response with more than 65,536 packets fails the handshake or
+    /// ends the session. The client rejects the whole response.
     #[default]
     Polling,
     /// WebSocket from the start.

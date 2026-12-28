@@ -57,6 +57,8 @@ pub(crate) enum Packet {
 #[cfg_attr(verus_only, verus_verify)]
 pub(crate) const MAX_BATCH: usize = 16;
 #[cfg_attr(verus_only, verus_verify)]
+pub(crate) const MAX_POLL_PACKETS: usize = 65_536;
+#[cfg_attr(verus_only, verus_verify)]
 pub(crate) const SEPARATOR: char = '\x1e';
 
 #[cfg(verus_only)]
@@ -193,16 +195,46 @@ impl Packet {
     }
 }
 
+/// A9: check the whole GET before allocating or delivering any packets.
+#[cfg_attr(verus_only, verus_spec(out => ensures out == (parts(body@).len() <= MAX_POLL_PACKETS)))]
+fn fits_poll(body: &str) -> bool {
+    let mut rest = body;
+    let mut left = MAX_POLL_PACKETS;
+    #[cfg_attr(verus_only, verus_spec(
+        invariant left > 0, parts(body@).len() + left == parts(rest@).len() + MAX_POLL_PACKETS,
+        decreases left,
+    ))]
+    loop {
+        let Some((_, tail)) = text::cut(rest, SEPARATOR) else {
+            return true;
+        };
+        if left == 1 {
+            proof! { assert(parts(tail@).len() >= 1); }
+            return false;
+        }
+        left -= 1;
+        rest = tail;
+    }
+}
+
 #[cfg_attr(verus_only, verus_spec(out => ensures out is Ok ==> {
     let (packets, parts) = (out->Ok_0@, parts(ns_text(*body)));
+    &&& packets.len() <= MAX_POLL_PACKETS
     &&& packets.len() == parts.len()
     &&& forall|i| 0 <= i < packets.len() ==> (#[trigger] packets[i]).is_read(parts[i])
 }))]
 fn decode_payload(body: &ByteString) -> Result<VecDeque<Packet>, SessionError> {
+    if !fits_poll(body.as_str()) {
+        return Err(SessionError::Protocol(
+            "too many packets in a polling response",
+        ));
+    }
     let mut packets = VecDeque::new();
     let mut rest = Some(body.as_str());
     #[cfg_attr(verus_only, verus_spec(
         invariant
+            parts(ns_text(*body)).len() <= MAX_POLL_PACKETS,
+            packets@.len() <= MAX_POLL_PACKETS,
             packets@.len() <= parts(ns_text(*body)).len(),
             parts(ns_text(*body)).skip(packets@.len() as int) =~= match rest {
                 Some(rest) => parts(rest@),
@@ -311,6 +343,22 @@ pub(crate) fn encode_payload(queue: &mut VecDeque<Packet>, max_payload: u64) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_polling_limit_counts_packets_including_open() {
+        let mut body =
+            String::from(r#"0{"sid":"s","upgrades":[],"pingInterval":1,"pingTimeout":2}"#);
+        body.push_str(&"\x1e6".repeat(MAX_POLL_PACKETS - 1));
+        let packets = unpack(Bytes::from(body.clone())).unwrap();
+        assert_eq!(packets.len(), MAX_POLL_PACKETS);
+        assert!(matches!(packets.front(), Some(Packet::Open(_))));
+        assert!(packets.iter().skip(1).all(|p| matches!(p, Packet::Noop)));
+        body.push_str("\x1e6");
+        assert!(matches!(
+            unpack(Bytes::from(body)),
+            Err(SessionError::Protocol(_))
+        ));
+    }
 
     #[test]
     fn payloads_round_trip_text_and_binary() {

@@ -16,7 +16,7 @@ use vstd::future::*;
 use vstd::prelude::*;
 
 use crate::engine::io::{Http, Ports, Socket};
-use crate::engine::packet::{Packet, batch, parts};
+use crate::engine::packet::{MAX_POLL_PACKETS, Packet, batch, parts};
 use crate::engine::session::{Out, Session};
 use crate::engine::{ClientMessage, Config, Connector, ServerMessage, Transport};
 use crate::error::SessionError;
@@ -391,6 +391,7 @@ pub(crate) open spec fn carry(posts: Seq<Seq<char>>, out: Seq<Out>) -> bool
 /// Whether the body of a GET holds these packets.
 pub(crate) open spec fn holds(body: bytes::Bytes, packets: Seq<Packet>) -> bool {
     let parts = parts(decoded(body));
+    &&& packets.len() <= MAX_POLL_PACKETS
     &&& packets.len() == parts.len()
     &&& forall|i| 0 <= i < packets.len() ==> (#[trigger] packets[i]).is_read(parts[i])
 }

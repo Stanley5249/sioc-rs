@@ -30,7 +30,7 @@ The last column names the theorem in [`rules.rs`](../sioc/src/spec/rules.rs) or 
 | A6 | A socket ends once and for one reason. No handle waits for a client that is gone. | `socket_gets_its_own`, `Handle::end`, `Core::shut_down`, tests |
 | A7 | A full receiver pauses reads for every namespace instead of losing packets. They go on once it takes a packet or is dropped. | `Core::receive`, `Core::retry_held`, the arguments of `room`, `Session::finish`, `all_come`, tests |
 | A8 | A name can connect again right after it disconnected. A name and a connection that nobody uses are released. After cancelling an attempt, the driver checks for shutdown before waiting again. | `settled`, `all_come`, `Core::step`, `driver::run`, tests |
-| A9 | Every queue is bounded. Only requests that wait for an ack are not, because the application holds their handles. | `Session::has_room`, `websocket::run`, tests |
+| A9 | Every queue is bounded. Only requests that wait for an ack are not, because the application holds their handles. | `Session::has_room`, `websocket::run`, `decode_payload`, `Polling::wf`, tests |
 
 C4 leaves out the size, because the server announces `maxPayload` after the client may already hold packets, and servers before 4.5 announce none. The server closes the connection over a larger packet.
 
@@ -44,6 +44,7 @@ A7 leaves the pace to the application. Behind a full receiver the queues fill up
 
 ## Differences from the documents
 
+- A polling response over the [packet limit](../sioc/src/engine/mod.rs) ends the session before any packet in that response is accepted (A9). The limit also applies to the handshake.
 - The Engine.IO document pauses polling before it opens the WebSocket. This client probes first and pauses polling once the server answers, like the JavaScript client. Otherwise a proxy that blocks WebSocket would hold up every packet until the probe fails. P6 states what the pause is for.
 - The documents set no limit for attachments. A received packet with more than `MAX_ATTACHMENTS` ends the connection, because the limit bounds what a server can make the client hold.
 - An event with an ack id must get a reply. Only the application can give one, so this client passes the id on and does not check that a reply follows.
