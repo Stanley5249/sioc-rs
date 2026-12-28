@@ -23,6 +23,8 @@ pub struct World {
 }
 
 pub enum Act {
+    /// A runtime step with no change to the protocol.
+    Stutter,
     /// The application or the server acts on one name.
     One(Ns, Label),
     /// The name takes its turn.
@@ -240,7 +242,7 @@ impl Run {
     }
 }
 
-proof fn always(run: Run, i: nat)
+pub(super) proof fn always(run: Run, i: nat)
     requires
         run.legal(),
     ensures
@@ -299,7 +301,7 @@ pub open spec fn later(helps: spec_fn(nat) -> bool, k: nat) -> bool {
 }
 
 /// If each answer to a chore brings a goal closer, the goal comes.
-proof fn runs_out(rank: spec_fn(nat) -> int, done: spec_fn(nat) -> bool, helps: spec_fn(nat) -> bool, i: nat) -> (j: nat)
+pub(super) proof fn runs_out(rank: spec_fn(nat) -> int, done: spec_fn(nat) -> bool, helps: spec_fn(nat) -> bool, i: nat) -> (j: nat)
     requires
         forall|k: nat| i <= k ==> #[trigger] rank(k) >= 0,
         forall|k: nat| i <= k && !#[trigger] done(k) ==> done(k + 1) || rank(k + 1) <= rank(k),
@@ -344,24 +346,24 @@ proof fn stays_near(rank: spec_fn(nat) -> int, done: spec_fn(nat) -> bool, i: na
     stays_near(rank, done, i + 1, j)
 }
 
-proof fn serves(run: Run, ns: Ns, i: nat)
-    requires
-        run.legal(),
-        run.fair(),
-    ensures
-        run.of(ns).will_answer(Duty::Serve, i),
+/// In either FIFO, the first packet for this name moves toward the head.
+/// Appending packets cannot move it back.
+proof fn fifo(run: Run, ns: Ns, i: nat, duty: Duty)
+    requires run.legal(), run.fair(), duty is Serve || duty is Deliver,
+    ensures run.of(ns).will_answer(duty, i),
 {
     hide(State::inv);
     broadcast use vstd::seq_lib::group_to_multiset_ensures;
     let e = run.of(ns);
-    let up = |k: nat| (run.worlds)(k).up;
-    let rank = |k: nat| first(up(k), ns);
-    let done = |k: nat| e.answers(Duty::Serve, k);
-    let helps = |k: nat| run.answers(Chore::Serve, k);
-    assert forall|k: nat| i <= k implies #[trigger] rank(k) >= 0 by { first_low(up(k), ns); }
+    let chore = if duty is Serve { Chore::Serve } else { Chore::Deliver };
+    let queue = |k: nat| if duty is Serve { (run.worlds)(k).up } else { (run.worlds)(k).down };
+    let rank = |k: nat| first(queue(k), ns);
+    let done = |k: nat| e.answers(duty, k);
+    let helps = |k: nat| run.answers(chore, k);
+    assert forall|k: nat| i <= k implies #[trigger] rank(k) >= 0 by { first_low(queue(k), ns); }
     assert forall|k: nat| i <= k implies #[trigger] later(helps, k) by {
-        assert(run.will_answer(Chore::Serve, k));
-        let j = choose|j: nat| k <= j && #[trigger] run.answers(Chore::Serve, j);
+        assert(run.will_answer(chore, k));
+        let j = choose|j: nat| k <= j && #[trigger] run.answers(chore, j);
         assert(helps(j));
     }
     assert forall|k: nat| i <= k && !#[trigger] done(k) implies done(k + 1) || rank(k + 1) <= rank(k)
@@ -371,56 +373,22 @@ proof fn serves(run: Run, ns: Ns, i: nat)
         always(run, k + 1);
         assert(run.steps(k));
         assert(w.next(next, act));
-        assert((w.names)(ns).up.len() > 0);
-        assert(w.up.contains(ns));
-        match act {
-            Act::Write(other, _) => first_push(w.up, ns, other),
-            Act::Lose => assert((next.names)(ns).up.len() == 0),
-            _ => {},
+        if duty is Serve {
+            assert((w.names)(ns).up.len() > 0);
+            assert(w.up.contains(ns));
+            if let Act::Write(other, _) = act { first_push(w.up, ns, other); }
+        } else {
+            assert((w.names)(ns).down.len() > 0);
+            assert(w.down.contains(ns));
+            match act {
+                Act::One(other, Label::Kick | Label::Push) => first_push(w.down, ns, other),
+                Act::Serve(_) => first_push(w.down, ns, w.up.first()),
+                _ => {},
+            }
         }
     }
     let j = runs_out(rank, done, helps, i);
-    assert(e.answers(Duty::Serve, j));
-}
-
-proof fn delivers(run: Run, ns: Ns, i: nat)
-    requires
-        run.legal(),
-        run.fair(),
-    ensures
-        run.of(ns).will_answer(Duty::Deliver, i),
-{
-    hide(State::inv);
-    broadcast use vstd::seq_lib::group_to_multiset_ensures;
-    let e = run.of(ns);
-    let down = |k: nat| (run.worlds)(k).down;
-    let rank = |k: nat| first(down(k), ns);
-    let done = |k: nat| e.answers(Duty::Deliver, k);
-    let helps = |k: nat| run.answers(Chore::Deliver, k);
-    assert forall|k: nat| i <= k implies #[trigger] rank(k) >= 0 by { first_low(down(k), ns); }
-    assert forall|k: nat| i <= k implies #[trigger] later(helps, k) by {
-        assert(run.will_answer(Chore::Deliver, k));
-        let j = choose|j: nat| k <= j && #[trigger] run.answers(Chore::Deliver, j);
-        assert(helps(j));
-    }
-    assert forall|k: nat| i <= k && !#[trigger] done(k) implies done(k + 1) || rank(k + 1) <= rank(k)
-        && (helps(k) ==> rank(k + 1) < rank(k)) by {
-        let (w, next, act) = ((run.worlds)(k), (run.worlds)(k + 1), (run.acts)(k));
-        always(run, k);
-        always(run, k + 1);
-        assert(run.steps(k));
-        assert(w.next(next, act));
-        assert((w.names)(ns).down.len() > 0);
-        assert(w.down.contains(ns));
-        match act {
-            Act::One(other, Label::Kick | Label::Push) => first_push(w.down, ns, other),
-            Act::Serve(_) => first_push(w.down, ns, w.up.first()),
-            Act::Lose => assert((next.names)(ns).down.len() == 0),
-            _ => {},
-        }
-    }
-    let j = runs_out(rank, done, helps, i);
-    assert(e.answers(Duty::Deliver, j));
+    assert(e.answers(duty, j));
 }
 
 /// A1: a name that waits to submit gets its turn.
@@ -498,8 +466,7 @@ pub proof fn each_is_fair(run: Run, ns: Ns)
     assert forall|duty: Duty, i: nat| #[trigger] e.will_answer(duty, i) by {
         match duty {
             Duty::Write => writes(run, ns, i),
-            Duty::Deliver => delivers(run, ns, i),
-            Duty::Serve => serves(run, ns, i),
+            Duty::Deliver | Duty::Serve => fifo(run, ns, i, duty),
             Duty::Forget => {
                 assert(run.will_answer(Chore::Forget(ns), i));
                 let j = choose|j: nat| i <= j && #[trigger] run.answers(Chore::Forget(ns), j);

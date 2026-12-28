@@ -95,9 +95,6 @@ pub(crate) struct ExSessionError(SessionError);
 pub(crate) struct ExServerMessage(ServerMessage);
 
 #[verifier::external_type_specification]
-pub(crate) struct ExClientMessage(crate::engine::ClientMessage);
-
-#[verifier::external_type_specification]
 pub struct ExDynAck(DynAck);
 
 #[verifier::external_type_specification]

@@ -9,7 +9,8 @@ use bytestring::ByteString;
 use tokio::time::Instant;
 #[cfg(verus_only)]
 use {
-    super::packet::{all_sent, batch},
+    super::packet::{MAX_BATCH, all_sent, batch},
+    crate::binary::MAX_ATTACHMENTS,
     crate::spec::engine::*,
     crate::spec::outside::nanos,
     vstd::prelude::*,
@@ -130,6 +131,12 @@ impl Session {
         &&& self.log().out + self.unsent() == wire(self.log().work)
         &&& all_sent(self.outbox@)
         &&& self.closed() ==> self.pong is None && self.receipt is None
+    }
+
+    /// At a transport wait, the last message can add a pong, header,
+    /// attachments and receipt to a batch with one free slot.
+    pub(crate) open spec fn bounded(self) -> bool {
+        self.unsent().len() <= MAX_BATCH - 1 + MAX_ATTACHMENTS + 3
     }
 
     /// Whether a packet comes before the receipt.
@@ -322,6 +329,7 @@ impl Session {
             final(self).closed() == old(self).closed(),
             old(self).packs() ==> final(self).packs(),
             signal is Message ==> final(self).unsent().len() > 0,
+            old(self).unsent().len() < MAX_BATCH ==> final(self).bounded(),
             !(signal is Message) ==> final(self).unsent() == old(self).unsent() && final(self).owes() == old(self).owes(),
     ))]
     pub(crate) fn on_signal(&mut self, signal: Signal) -> Result<(), SessionError> {
@@ -344,9 +352,11 @@ impl Session {
             final(self).log().work == old(self).settled().push(Work::Message(message)),
             messages(final(self).log().work) == messages(old(self).log().work).push(message),
             final(self).unsent().len() > 0, final(self).packs(),
+            old(self).unsent().len() < MAX_BATCH ==> final(self).bounded(),
     ))]
     fn take(&mut self, message: ClientMessage) {
         proof! {
+            use_type_invariant(&message);
             one_more(self.log@.work, Work::Pong(self.pong->0));
             one_more(self.log@.work, Work::Close);
             assert(messages(self.log@.work) + seq![] =~= messages(self.log@.work));
@@ -387,6 +397,7 @@ impl Session {
             final(self).is_open() == old(self).is_open(),
             final(self).log().out == old(self).log().out,
             messages(final(self).log().work) == messages(old(self).log().work),
+            final(self).unsent().len() == 1,
             // Nothing is left behind.
             old(self).log().out == wire(old(self).log().work),
     ))]
@@ -414,6 +425,7 @@ impl Session {
             old(self).receipt is None ==> final(self).pong is None,
             old(self).says() ==> final(self).unsent().len() > 0,
             final(self).left() == old(self).left(),
+            final(self).unsent().len() <= old(self).unsent().len() + 1,
             old(self).unsent().len() == 0 && old(self).owes() is Some
                 ==> final(self).outbox@ =~= seq![Packet::Pong(old(self).owes()->0)],
             old(self).unsent().len() > 0 ==> final(self).outbox@.len() >= old(self).outbox@.len() && final(self).phase == old(self).phase,
@@ -474,6 +486,7 @@ impl Session {
         requires old(self).wf(),
         ensures
             final(self).wf(), final(self).reads_like(*old(self)),
+            final(self).unsent().len() <= old(self).unsent().len(),
             out is Some <==> old(self).says(),
             out is Some ==> is_said(out->0) && final(self).left() < old(self).left(),
             final(self).log().out == old(self).log().out + match out { Some(out) => seq![out], None => seq![] },
@@ -503,6 +516,7 @@ impl Session {
         requires old(self).wf(), old(self).says(), old(self).unsent().len() > 0 ==> old(self).packs(),
         ensures
             final(self).wf(), final(self).reads_like(*old(self)),
+            final(self).unsent().len() <= old(self).unsent().len(),
             exists|packets: Seq<Packet>| #![trigger outs(packets)] {
                 &&& packets.len() > 0 && out@ == batch(packets)
                 &&& final(self).log().out == old(self).log().out + outs(packets)
@@ -533,6 +547,7 @@ impl Session {
         ensures
             final(self).wf(), final(self).reads_like(*old(self)),
             final(self).packs(),
+            final(self).unsent().len() <= old(self).unsent().len(),
             out is Some ==> final(self).unsent().len() == 0,
             final(self).log() == (Log { out: old(self).log().out + asked(out), ..old(self).log() }),
             final(self).is_open() == old(self).is_open() && final(self).closed() == old(self).closed(),

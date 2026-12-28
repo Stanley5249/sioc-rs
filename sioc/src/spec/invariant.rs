@@ -201,48 +201,6 @@ pub proof fn kept(unsent: Seq<(Msg, Kind)>)
     }
 }
 
-proof fn step_connect(s: State, label: Label)
-    requires
-        s.inv(),
-        s.enabled(label),
-        label is Connect,
-    ensures
-        s.next(label).inv(),
-{
-    let next = s.next(label);
-    if exists|k| s.confirms(k) {
-        assert(next.confirms(choose|k| s.confirms(k)));
-    }
-}
-
-proof fn step_emit(s: State, label: Label)
-    requires
-        s.inv(),
-        s.enabled(label),
-        label is Emit,
-    ensures
-        s.next(label).inv(),
-{
-    let next = s.next(label);
-    if exists|k| s.confirms(k) {
-        assert(next.confirms(choose|k| s.confirms(k)));
-    }
-}
-
-proof fn step_leave(s: State, label: Label)
-    requires
-        s.inv(),
-        s.enabled(label),
-        label is Leave,
-    ensures
-        s.next(label).inv(),
-{
-    let next = s.next(label);
-    if exists|k| s.confirms(k) {
-        assert(next.confirms(choose|k| s.confirms(k)));
-    }
-}
-
 proof fn step_write(s: State, label: Label)
     requires
         s.inv(),
@@ -262,89 +220,37 @@ proof fn step_write(s: State, label: Label)
     assert(next.calm ==> next.complete()) by { reveal(State::phase); reveal(State::complete); }
 }
 
+proof fn step_handle(s: State, label: Label)
+    requires s.inv(), s.enabled(label), label is Connect || label is Emit || label is Leave,
+    ensures s.next(label).inv(),
+{
+    let next = s.next(label);
+    if exists|k| s.confirms(k) {
+        assert(next.confirms(choose|k| s.confirms(k)));
+    }
+}
+
+proof fn step_server(s: State, label: Label)
+    requires s.inv(), s.enabled(label), label is Kick || label is Push || label is Serve,
+    ensures s.next(label).inv(),
+{
+    let next = s.next(label);
+    if label is Serve {
+        assert(next.down.len() > 0 ==> next.confirms(next.down.len() - 1)
+            || !(s.up.first() is Connect) || !label->accept);
+    } else if exists|k| s.confirms(k) {
+        assert(next.confirms(choose|k| s.confirms(k)));
+    }
+}
+
 proof fn step_deliver(s: State, label: Label)
-    requires
-        s.inv(),
-        s.enabled(label),
-        label is Deliver,
-    ensures
-        s.next(label).inv(),
+    requires s.inv(), s.enabled(label), label is Deliver,
+    ensures s.next(label).inv(),
 {
     let next = s.next(label);
     if exists|k| s.confirms(k) {
         let k = choose|k| s.confirms(k);
         assert(k > 0 ==> next.confirms(k - 1));
-    }
-}
-
-proof fn step_receipt(s: State, label: Label)
-    requires
-        s.inv(),
-        s.enabled(label),
-        label is Receipt,
-    ensures
-        s.next(label).inv(),
-{
-}
-
-proof fn step_lose(s: State, label: Label)
-    requires
-        s.inv(),
-        s.enabled(label),
-        label is Lose,
-    ensures
-        s.next(label).inv(),
-{
-    kept(s.client.unsent);
-}
-
-proof fn step_serve(s: State, label: Label)
-    requires
-        s.inv(),
-        s.enabled(label),
-        label is Serve,
-    ensures
-        s.next(label).inv(),
-{
-    let next = s.next(label);
-    assert(next.down.len() > 0 ==> next.confirms(next.down.len() - 1) || !(s.up.first() is Connect) || !label->accept);
-}
-
-proof fn step_forget(s: State, label: Label)
-    requires
-        s.inv(),
-        s.enabled(label),
-        label is Forget,
-    ensures
-        s.next(label).inv(),
-{
-}
-
-proof fn step_kick(s: State, label: Label)
-    requires
-        s.inv(),
-        s.enabled(label),
-        label is Kick,
-    ensures
-        s.next(label).inv(),
-{
-    let next = s.next(label);
-    if exists|k| s.confirms(k) {
-        assert(next.confirms(choose|k| s.confirms(k)));
-    }
-}
-
-proof fn step_push(s: State, label: Label)
-    requires
-        s.inv(),
-        s.enabled(label),
-        label is Push,
-    ensures
-        s.next(label).inv(),
-{
-    let next = s.next(label);
-    if exists|k| s.confirms(k) {
-        assert(next.confirms(choose|k| s.confirms(k)));
     }
 }
 
@@ -356,17 +262,12 @@ pub proof fn inv_next(s: State, label: Label)
         s.next(label).inv(),
 {
     match label {
-        Label::Connect(_) => step_connect(s, label),
-        Label::Emit(_) => step_emit(s, label),
-        Label::Leave => step_leave(s, label),
+        Label::Connect(_) | Label::Emit(_) | Label::Leave => step_handle(s, label),
+        Label::Kick | Label::Push | Label::Serve { .. } => step_server(s, label),
         Label::Write(_) => step_write(s, label),
         Label::Deliver(_) => step_deliver(s, label),
-        Label::Receipt(_) => step_receipt(s, label),
-        Label::Lose => step_lose(s, label),
-        Label::Serve { .. } => step_serve(s, label),
-        Label::Forget => step_forget(s, label),
-        Label::Kick => step_kick(s, label),
-        Label::Push => step_push(s, label),
+        Label::Lose => kept(s.client.unsent),
+        Label::Receipt(_) | Label::Forget => {},
     }
 }
 

@@ -38,7 +38,7 @@ pub(super) async fn handshake(
 /// answers and no request is left. A failed probe keeps polling.
 #[cfg_attr(verus_only, verus_spec(requires
     unread@.len() < MAX_POLL_PACKETS,
-    !getting(http), !posting(http), got(http) =~= seq![], posted(http) =~= seq![],
+    !getting(http), !posting(http), !probing(http), got(http) =~= seq![], posted(http) =~= seq![],
     sent(ports.server_tx) =~= seq![], taken(ports.client_rx) =~= seq![],
 ))]
 pub(super) async fn run(
@@ -82,7 +82,7 @@ pub(super) async fn run(
         got(http) =~= seq![], posted(http) =~= seq![],
     ensures
         final(polling).session.wf(), linked(final(polling).session, *final(ports)),
-        out matches Ok(Some(socket)) ==> flushed(socket) && !final(polling).session.closed(),
+        out matches Ok(Some(socket)) ==> flushed(socket) && !final(polling).session.closed() && final(polling).session.bounded(),
 ))]
 async fn poll(
     polling: &mut Polling,
@@ -213,7 +213,7 @@ verus! {
 
 impl Polling {
     spec fn wf(self) -> bool {
-        &&& self.session.wf()
+        &&& self.session.wf() && self.session.bounded()
         &&& self.unread@.len() <= MAX_POLL_PACKETS
         // A receipt still waits for a POST, and so does Close.
         &&& !self.posting ==> self.session.packs() && !self.session.closed()

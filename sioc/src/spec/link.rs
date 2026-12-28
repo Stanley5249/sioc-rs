@@ -263,6 +263,10 @@ pub(crate) open spec fn writes(old: Core, event: Event, path: Path, log: Log) ->
             &&& path.acts.len() == 1 && path.acts.last() is Write
             &&& carried((path.worlds.last().names)(ns).up.last(), log(ns), ns, carries(permit))
         },
+        Event::Packet(_, packet) if !(kind_of(packet) is Ack) =>
+            path.acts.len() == 1 && path.acts.first() is Deliver,
+        Event::Receipt(id) => path.acts == seq![Act::Receipt(id)],
+        Event::Retry | Event::Opened | Event::Room => path.acts.len() == 0,
         _ => true,
     }
 }
@@ -508,6 +512,7 @@ pub(crate) proof fn follows(w: World, log: Log, old: Core, from: u64, change: Ch
         out.0.legal(),
         out.0.worlds.first() == w,
         models(out.0.worlds.last(), out.1, new, connection),
+        change is Told ==> out.1 == log,
         change matches Change::Told(event, _) ==> writes(old, event, out.0, log),
 {
     match change {
@@ -593,7 +598,7 @@ proof fn hears(w: World, log: Log, old: Core, from: u64, event: Event, retry: bo
 
 /// A1: the driver asks an open engine for room exactly while the model has a
 /// message to write.
-proof fn asks_for_room(w: World, log: Log, core: Core, connection: u64)
+pub(super) proof fn asks_for_room(w: World, log: Log, core: Core, connection: u64)
     requires
         models(w, log, core, connection),
         core.wf(),

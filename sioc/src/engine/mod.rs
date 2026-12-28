@@ -105,7 +105,8 @@ pub(crate) enum ServerMessage {
 
 /// A Socket.IO header and its attachments share one queue slot so no other
 /// Socket.IO packet can interrupt the sequence.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(verus_only, verus_verify)]
 pub(crate) struct ClientMessage {
     pub text: String,
     pub attachments: Vec<Bytes>,
@@ -113,6 +114,18 @@ pub(crate) struct ClientMessage {
     /// the server has processed the message. Ids only increase.
     pub receipt: Option<u64>,
 }
+
+#[cfg(verus_only)]
+verus! {
+
+impl ClientMessage {
+    #[verifier::type_invariant]
+    pub(crate) open spec fn bounded(self) -> bool {
+        self.attachments@.len() <= crate::binary::MAX_ATTACHMENTS
+    }
+}
+
+} // verus!
 
 pub(crate) struct Config {
     pub url: Url,

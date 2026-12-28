@@ -110,7 +110,7 @@ async fn first(socket: &mut Socket) -> Result<Packet, SessionError> {
 ///
 /// [`Engine::close`]: super::Engine::close
 #[cfg_attr(verus_only, verus_spec(requires
-    session.wf(), !session.closed(), linked(session, ports), flushed(socket),
+    session.wf(), session.bounded(), !session.closed(), linked(session, ports), flushed(socket),
 ))]
 pub(super) async fn run(
     socket: Socket,
@@ -133,7 +133,7 @@ pub(super) async fn run(
 /// Sends and reads until the connection ends.
 #[cfg_attr(verus_only, verifier::exec_allows_no_decreases_clause, verus_spec(
     requires
-        old(session).wf(), !old(session).closed(), linked(*old(session), *old(ports)), flushed(socket),
+        old(session).wf(), old(session).bounded(), !old(session).closed(), linked(*old(session), *old(ports)), flushed(socket),
     ensures
         final(session).wf(), linked(*final(session), *final(ports)),
 ))]
@@ -152,7 +152,7 @@ async fn exchange(
         let ghost mut receipts = Seq::<u64>::empty();
     }
     #[cfg_attr(verus_only, verus_spec(invariant
-        session.wf(),
+        session.wf(), session.bounded(),
         linked(*session, *ports),
         // The server gets what the session says.
         session.log().out =~= start.1 + said,
@@ -167,7 +167,7 @@ async fn exchange(
     loop {
         session.deliver(ports);
         #[cfg_attr(verus_only, verus_spec(
-            invariant session.wf(),
+            invariant session.wf(), session.bounded(),
             linked(*session, *ports),
             session.log().out =~= start.1 + said,
             fed(socket) =~= start.0 + framed(said),

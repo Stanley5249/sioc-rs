@@ -191,6 +191,8 @@ pub(crate) uninterp spec fn getting(http: Http) -> bool;
 
 pub(crate) uninterp spec fn posting(http: Http) -> bool;
 
+pub(crate) uninterp spec fn probing(http: Http) -> bool;
+
 /// The frames handed to a WebSocket.
 pub(crate) uninterp spec fn fed(socket: Socket) -> Seq<Frame>;
 

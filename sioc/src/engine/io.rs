@@ -215,7 +215,7 @@ impl Http {
     #[cfg_attr(verus_only, verus_verify(external_body))]
     #[cfg_attr(verus_only, verus_spec(out => ensures out is Ok ==> {
         let http = out->Ok_0;
-        !getting(http) && !posting(http) && got(http) == Seq::<Bytes>::empty() && posted(http) == Seq::<Seq<char>>::empty()
+        !getting(http) && !posting(http) && !probing(http) && got(http) == Seq::<Bytes>::empty() && posted(http) == Seq::<Seq<char>>::empty()
     }))]
     pub(super) fn new(config: &Config, sid: &str) -> Result<Self, SessionError> {
         Ok(Self {
@@ -228,7 +228,8 @@ impl Http {
     #[cfg_attr(verus_only, verus_verify(external_body))]
     #[cfg_attr(verus_only, verus_spec(
         requires !getting(*old(self)),
-        ensures getting(*final(self)), posting(*final(self)) == posting(*old(self)),
+        ensures probing(*final(self)) == probing(*old(self)),
+            getting(*final(self)), posting(*final(self)) == posting(*old(self)),
             got(*final(self)) == got(*old(self)), posted(*final(self)) == posted(*old(self)),
     ))]
     pub(super) fn get(&mut self) {
@@ -239,7 +240,8 @@ impl Http {
     #[cfg_attr(verus_only, verus_verify(external_body))]
     #[cfg_attr(verus_only, verus_spec(
         requires !posting(*old(self)),
-        ensures posting(*final(self)), getting(*final(self)) == getting(*old(self)),
+        ensures probing(*final(self)) == probing(*old(self)),
+            posting(*final(self)), getting(*final(self)) == getting(*old(self)),
             got(*final(self)) == got(*old(self)), posted(*final(self)) == posted(*old(self)).push(body@),
     ))]
     pub(super) fn post(&mut self, body: String) {
@@ -249,7 +251,8 @@ impl Http {
 
     /// Opens a WebSocket for this session on the side.
     #[cfg_attr(verus_only, verus_verify(external_body))]
-    #[cfg_attr(verus_only, verus_spec(ensures
+    #[cfg_attr(verus_only, verus_spec(requires !probing(*old(self)), ensures
+        probing(*final(self)),
         getting(*final(self)) == getting(*old(self)), posting(*final(self)) == posting(*old(self)),
         got(*final(self)) == got(*old(self)), posted(*final(self)) == posted(*old(self)),
     ))]
@@ -266,6 +269,7 @@ impl Http {
         final(ports).signalled(*old(ports), *wants, match out { Polled::Signal(signal) => Some(signal), _ => None }),
         posted(*final(self)) == posted(*old(self)),
         got(*final(self)) == match out { Polled::Got(Ok(body)) => got(*old(self)).push(body), _ => got(*old(self)) },
+        probing(*final(self)) == (probing(*old(self)) && !(out is Probed)), out is Probed ==> probing(*old(self)),
         getting(*final(self)) == (getting(*old(self)) && !(out is Got)), out is Got ==> getting(*old(self)),
         posting(*final(self)) == (posting(*old(self)) && !(out is Posted)), out is Posted ==> posting(*old(self)),
         out is Idle ==> wants.send,
