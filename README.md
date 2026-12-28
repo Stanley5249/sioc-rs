@@ -6,13 +6,11 @@ A type-safe, async [Socket.IO](https://socket.io/docs/v4/socket-io-protocol/) cl
 
 ## Installation
 
-The examples use sioc 0.6. Until it reaches crates.io, install it from `main`.
-
 ```sh
-cargo add sioc --git https://github.com/Stanley5249/sioc-rs
+cargo add sioc@0.6
 ```
 
-After release, use `cargo add sioc@0.6`. If you use 0.5, see the [migration guide](docs/migration.md).
+If you use 0.5, see the [migration guide](docs/migration.md).
 
 ## Quick start
 

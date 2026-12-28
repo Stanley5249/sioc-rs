@@ -10,15 +10,15 @@ import uvicorn
 from socketio.exceptions import ConnectionRefusedError as RefusedError
 
 UPGRADES = "--upgrades" in sys.argv
-QUICK = "--quick-pings" in sys.argv
+FAULTS = "--faults" in sys.argv
 
 sio = socketio.AsyncServer(
     async_mode="asgi",
     namespaces="*",
     max_http_buffer_size=256,
     allow_upgrades=UPGRADES,
-    ping_interval=0.5 if QUICK else 25,
-    ping_timeout=0.5 if QUICK else 20,
+    ping_interval=0.5 if FAULTS else 25,
+    ping_timeout=0.5 if FAULTS else 20,
 )
 
 

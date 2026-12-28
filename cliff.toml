@@ -10,6 +10,11 @@ body = """
 {%- endif %}
 {% for group, entries in commits | group_by(attribute="group") %}
 ### {{ group | striptags | trim }}
+{% if version == "v0.6.0" and group is ending_with("Breaking changes") %}
+Namespaces now reconnect by default. The first namespace opens the connection, and the last one closes it. Engine.IO is private to `sioc`.
+
+Rust 1.89 is required. See the [migration guide]({{ repo }}/blob/{{ version }}/docs/migration.md) for the API changes since 0.5.
+{% else -%}
 {% for commit in entries %}
 {% if commit.breaking %}####{% else %}-{% endif %} {{ commit.message | upper_first }} ([`{{ commit.id | truncate(length=7, end="") }}`]({{ repo }}/commit/{{ commit.id }}))
 {%- if commit.breaking_description %}
@@ -19,6 +24,7 @@ body = """
 {{ commit.breaking_description | replace(from="docs/migration.md", to=guide) }}
 {%- endif %}
 {%- endfor %}
+{% endif -%}
 {% endfor -%}
 """
 trim = true

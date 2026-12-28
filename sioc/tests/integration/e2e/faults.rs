@@ -244,24 +244,23 @@ async fn survive(args: &[&str], transport: Transport) {
     // Otherwise the relay did no harm and the test shows nothing.
     assert!(connections >= 2 * NAMESPACES * SEEDS.count());
     assert!(lost > 0);
-    // Requests that the relay cut can keep the server from ending on its own,
-    // so dropping it here kills it.
+    server.stop().await;
 }
 
 #[tokio::test]
 #[ignore = "requires bun; run just test-e2e"]
 async fn a_websocket_survives_faults() {
-    survive(&["--quick-pings"], Transport::WebSocket).await;
+    survive(&["--faults"], Transport::WebSocket).await;
 }
 
 #[tokio::test]
 #[ignore = "requires bun; run just test-e2e"]
 async fn polling_survives_faults() {
-    survive(&["--quick-pings"], Transport::Polling).await;
+    survive(&["--faults"], Transport::Polling).await;
 }
 
 #[tokio::test]
 #[ignore = "requires bun; run just test-e2e"]
 async fn an_upgrade_survives_faults() {
-    survive(&["--quick-pings", "--upgrades"], Transport::Polling).await;
+    survive(&["--faults", "--upgrades"], Transport::Polling).await;
 }

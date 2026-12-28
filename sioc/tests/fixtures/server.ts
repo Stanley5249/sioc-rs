@@ -35,14 +35,14 @@ interface ServerToClient {
 // `--upgrades` lets polling sessions upgrade to WebSocket and reports the
 // WebSocket transport to each socket with an `upgraded` event.
 const upgrades = process.argv.includes("--upgrades");
-// `--quick-pings` makes both sides notice a silent connection within a second.
-const quick = process.argv.includes("--quick-pings");
+// Fault tests need both sides to notice a silent connection within a second.
+const faults = process.argv.includes("--faults");
 
 const app = createServer();
 const sio = new Server<ClientToServer, ServerToClient>(app, {
   maxHttpBufferSize: 256,
   allowUpgrades: upgrades,
-  ...(quick && { pingInterval: 500, pingTimeout: 500 }),
+  ...(faults && { pingInterval: 500, pingTimeout: 500 }),
 });
 
 sio.of("/denied").use((_socket, next) => {
@@ -151,6 +151,8 @@ function main(): void {
   });
   // Closing stdin shuts down the server, including when a Rust test unwinds.
   process.stdin.on("end", () => {
+    // A poll cut by the relay can keep sio.close() waiting forever.
+    if (faults) process.exit(0);
     void sio.close();
   });
   process.stdin.resume();
