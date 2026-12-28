@@ -134,15 +134,21 @@ impl<F: Future<Output = Result<Engine, SessionError>>> Io<F> {
     /// Moves on, if there is a `next`, and closes the engine of the session
     /// that ends. Dropping an attempt may run a custom connector's destructor,
     /// which may use a handle, so the lock must be free.
-    #[cfg_attr(verus_only, verus_spec(ensures
+    #[cfg_attr(verus_only, verus_spec(requires outstanding(*old(closing)) <= 1, ensures
+        outstanding(*final(closing)) <= 1,
         *final(self) == match next { Some(next) => next, None => *old(self) },
     ))]
-    fn switch(&mut self, next: Option<Self>, closing: &mut JoinSet<()>) {
+    async fn switch(&mut self, next: Option<Self>, closing: &mut JoinSet<()>) {
         let Some(next) = next else {
             return;
         };
         if let Self::Open(session) = std::mem::replace(self, next) {
-            closing.spawn(session.engine.close());
+            // A9: overlap one close with the next session, even under churn.
+            if closing.is_empty() {
+                closing.spawn(session.engine.close());
+            } else {
+                session.engine.close().await;
+            }
         }
     }
 }
@@ -162,6 +168,7 @@ where
         open.requires(()),
         io.wf(),
         io.kind() == engine(lock),
+        outstanding(closing) <= 1,
         holding(lock) ==> engine(lock) is Open,
     ))]
     loop {
@@ -175,14 +182,21 @@ where
                 io = Io::Idle;
                 continue;
             }
-            Step::Close => Some(Io::Idle),
-            Step::Finish if closing.is_empty() => return,
-            Step::Finish | Step::Wait => None,
+            Step::Close => {
+                io.switch(Some(Io::Idle), &mut closing).await;
+                continue;
+            }
+            Step::Finish => {
+                io::finish(&mut closing).await;
+                proof! { assert(outstanding(closing) == 0); }
+                return;
+            }
+            Step::Wait => None,
         };
-        io.switch(next, &mut closing);
+        io.switch(next, &mut closing).await;
 
-        // A8: cancellation creates no task that could wake the driver.
-        proof! { assert(!(step is Cancel)); }
+        // A8: shutdown never waits for another notification.
+        proof! { assert(step is Open || step is Wait); }
         let event = io::wait(shared, &mut closing, &mut io, held, writable).await;
         let Some(event) = event else {
             continue;
@@ -204,7 +218,7 @@ where
             ]
             |core: &mut Core, connection: u64| -> () { tell(core, event, retry, connection) }
         ));
-        io.switch(next, &mut closing);
+        io.switch(next, &mut closing).await;
     }
 }
 

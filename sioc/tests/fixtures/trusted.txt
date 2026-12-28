@@ -43,6 +43,7 @@ manager/core.rs prune = abandoned_requests_do_not_pile_up
 manager/io.rs Lock::new = plain
 manager/io.rs Lock::with = a_reply_belongs_to_one_client_even_with_the_same_namespace
 manager/io.rs wait = a_panic_of_the_engine_reaches_join
+manager/io.rs finish = the_client_ends_with_its_last_namespace, a_panic_of_the_engine_reaches_join
 manager/io.rs ready = plain
 manager/io.rs room = a_full_receiver_holds_back_every_namespace_and_loses_nothing
 manager/io.rs ignored = plain

@@ -161,14 +161,23 @@ pub(crate) broadcast axiom fn waiter_answer(waiter: Waiter)
 
 pub assume_specification[ tokio::time::sleep ](delay: ::core::time::Duration) -> Sleep;
 
-pub assume_specification<T>[ JoinSet::<T>::new ]() -> JoinSet<T>;
+/// Includes completed tasks until the driver joins them.
+pub uninterp spec fn outstanding<T>(set: JoinSet<T>) -> nat;
 
-pub assume_specification<T>[ JoinSet::<T>::is_empty ](set: &JoinSet<T>) -> bool;
+pub assume_specification<T>[ JoinSet::<T>::new ]() -> (set: JoinSet<T>)
+    ensures outstanding(set) == 0,
+;
+
+pub assume_specification<T>[ JoinSet::<T>::is_empty ](set: &JoinSet<T>) -> (empty: bool)
+    ensures empty == (outstanding(*set) == 0),
+;
 
 pub assume_specification<T: Send + 'static, F: Future<Output = T> + Send + 'static>[ JoinSet::<T>::spawn ](
     set: &mut JoinSet<T>,
     task: F,
-) -> AbortHandle;
+) -> AbortHandle
+    ensures outstanding(*final(set)) == outstanding(*old(set)) + 1,
+;
 
 pub assume_specification<T>[ <mpsc::Sender<T> as Clone>::clone ](tx: &mpsc::Sender<T>) -> mpsc::Sender<T>;
 

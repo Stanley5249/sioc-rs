@@ -340,7 +340,8 @@ impl<H, M, W> Core<H, M, W> {
             Step::Cancel => old.engine is Opening && !old.needs_engine()
                 && self == (Self { engine: Engine::Idle, ..old }),
             Step::Close => old.engine is Open && !old.needs_engine()
-                && self.engine is Idle && self.names@.len() == 0 && self.next_id >= old.next_id,
+                && self.engine is Idle && self.names@.len() == 0 && self.next_id >= old.next_id
+                && self.client == old.client,
             Step::Finish => old.engine is Idle && !old.needs_engine() && !old.client && self == old,
             Step::Wait => (old.engine is Idle <==> !old.needs_engine())
                 && (old.engine is Idle ==> old.client) && self == old,

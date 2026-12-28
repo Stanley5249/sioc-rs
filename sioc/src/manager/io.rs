@@ -56,7 +56,10 @@ fn new_connection() -> u64 {
 /// Waits for the next event, or returns `None` after a wakeup or once an old
 /// engine closed. A panic of that engine goes on.
 #[cfg_attr(verus_only, verus_verify(external_body))]
-#[cfg_attr(verus_only, verus_spec(out => requires old(io).wf(), ensures happened(*final(io), *old(io), held is Some, out)))]
+#[cfg_attr(verus_only, verus_spec(out => requires old(io).wf(), ensures
+    happened(*final(io), *old(io), held is Some, out),
+    outstanding(*final(closing)) <= outstanding(*old(closing)),
+))]
 pub(crate) async fn wait<F: Future<Output = Result<Engine, SessionError>>>(
     shared: &Shared,
     closing: &mut JoinSet<()>,
@@ -73,6 +76,18 @@ pub(crate) async fn wait<F: Future<Output = Result<Engine, SessionError>>>(
             None
         }
         event = io.next(held, writable) => Some(event),
+    }
+}
+
+/// A8: nothing competes with the last close once the client is gone.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(
+    requires outstanding(*old(closing)) <= 1,
+    ensures outstanding(*final(closing)) == 0,
+))]
+pub(crate) async fn finish(closing: &mut JoinSet<()>) {
+    if let Some(Err(error)) = closing.join_next().await {
+        engine::io::stopped(error);
     }
 }
 

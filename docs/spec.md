@@ -30,7 +30,9 @@ The last column names the theorem in [`rules.rs`](../sioc/src/spec/rules.rs) or 
 | A6 | A socket ends once and for one reason. No handle waits for a client that is gone. | `socket_gets_its_own`, `Handle::end`, `Core::shut_down`, tests |
 | A7 | A full receiver pauses reads for every namespace instead of losing packets. They go on once it takes a packet or is dropped. | `Core::receive`, `Core::retry_held`, the arguments of `room`, `Session::finish`, `all_come`, tests |
 | A8 | A name can connect again right after it disconnected. A name and a connection that nobody uses are released. After cancelling an attempt, the driver checks for shutdown before waiting again. | `settled`, `all_come`, `Core::step`, `driver::run`, tests |
-| A9 | Every queue is bounded. Only requests that wait for an ack are not, because the application holds their handles. | `Session::has_room`, `websocket::run`, `decode_payload`, `Polling::wf`, tests |
+| A9 | Every queue is bounded. Only requests that wait for an ack are not, because the application holds their handles. | `Io::switch`, `Session::has_room`, `websocket::run`, `decode_payload`, `Polling::wf`, tests |
+
+The driver keeps at most one close task in the background (A9). If another session ends while that task is outstanding, the driver closes the second session itself before opening another.
 
 C4 leaves out the size, because the server announces `maxPayload` after the client may already hold packets, and servers before 4.5 announce none. The server closes the connection over a larger packet.
 

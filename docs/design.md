@@ -33,7 +33,7 @@ Server
 
 - `Core` sits behind one mutex. A handle finishes its whole change under the lock and then wakes the driver. Nothing awaits or runs application code with the lock held.
 - `Name` keeps two things apart. `socket` is what the application has, and `wire` is what the server was told. A new socket can therefore start while the wire still belongs to the one before it (C1, A8).
-- The driver alone starts and ends engines. An engine that is closing no longer belongs to the current session, so the next one can open beside it.
+- The driver alone starts and ends engines. One close can overlap the next session. If that session ends too, the driver awaits its close before opening another (A9).
 - `Core` keeps the names in the order of their turns. The one that submits goes behind the others, and a new one starts last (A1).
 - One counter numbers sockets, requests and receipts, and it never repeats a number. Each connection has a number that is unique in the process, which a reply carries (C2).
 
@@ -69,6 +69,7 @@ No wait depends on the network alone. Where a limit is missing, the application 
 | Who waits | For what | At the latest until |
 | --- | --- | --- |
 | `engine::open` | The handshake | `ClientBuilder::timeout` |
+| The driver when a second session ends during a close | The second close | `CLOSE_TIMEOUT` in `Engine::close` |
 | The driver after a lost connection | The next attempt | The delay of `Backoff` |
 | The engine | A packet, a message, the answer to a request, or room at either end | The ping deadline |
 | The engine after a lost connection | Room for the packets it read | The application reads or drops the receiver (A7), or the driver drops the engine |

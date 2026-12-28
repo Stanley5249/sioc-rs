@@ -340,7 +340,9 @@ impl Client {
 
     /// Drops the client and waits until its last namespace closes and its
     /// connection ends. Ending a connection waits for the server to answer
-    /// the close, up to 30 seconds. Dropping the client without this call
+    /// the close, up to 30 seconds per connection. One close can run in the
+    /// background. A second close delays the next connection until that
+    /// second close ends. Dropping the client without this call
     /// leaves the task running in the background until then.
     ///
     /// # Panics

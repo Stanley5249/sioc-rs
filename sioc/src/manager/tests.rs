@@ -490,6 +490,27 @@ async fn join_finishes_when_the_last_attempt_is_cancelled() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn only_one_close_runs_in_the_background() {
+    let mut rig = Rig::new();
+    let (tx, _, mut first) = rig.confirmed("/").await;
+    drop(tx);
+    first.expect("1").await;
+    first.expect_closed().await;
+    let (tx, _, mut second) = rig.confirmed("/").await;
+    drop(tx);
+    second.expect("1").await;
+    second.expect_closed().await;
+    let (tx, _) = rig.client.connect("/").unwrap();
+    settle().await;
+    assert!(rig.attempts.is_empty());
+    drop(second);
+    let mut third = rig.accept().await;
+    third.expect("0").await;
+    drop((tx, first, third));
+    within(rig.client.join()).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_client_ends_with_its_last_namespace() {
     let mut rig = Rig::new();
     let (tx, _rx, mut session) = rig.confirmed("/").await;
@@ -515,10 +536,12 @@ async fn a_panic_of_the_engine_reaches_join() {
             session.expect("1").await;
             session.expect_closed().await;
         }
+        let join = tokio::spawn(rig.client.join());
+        settle().await;
         session.end.send(()).unwrap();
         // An open engine still delivers what it read, and then its queues end.
         drop((session.client_rx, session.server_tx));
-        let join = within(tokio::spawn(rig.client.join())).await;
+        let join = within(join).await;
         assert!(join.unwrap_err().is_panic(), "closing: {closing}");
         assert!(rx.close_reason().is_some());
     }
