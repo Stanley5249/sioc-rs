@@ -386,8 +386,8 @@ impl std::fmt::Debug for SocketBuilder<'_> {
 
 #[cfg_attr(verus_only, verus_verify)]
 impl SocketBuilder<'_> {
-    /// Selects the namespace. Names start with `/` and cannot contain a comma
-    /// or U+001E.
+    /// Selects the namespace. Names start with `/` and cannot contain
+    /// `,`, `?` or U+001E.
     ///
     /// Passing a `&str` copies the name. [`ByteString::from_static`] avoids
     /// the copy for string literals.

@@ -750,7 +750,7 @@ async fn what_a_server_would_close_over_never_reaches_the_shared_engine() {
             Err(SocketError::Auth)
         ));
     }
-    for ns in ["", "chat", "/one,two", "/one\x1e41"] {
+    for ns in ["", "chat", "/one,two", "/chat?x=1", "/one\x1e41"] {
         assert!(matches!(
             rig.client.connect(ns),
             Err(SocketError::InvalidNamespace)

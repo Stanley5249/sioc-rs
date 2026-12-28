@@ -75,16 +75,17 @@ pub(crate) fn encode(
     text
 }
 
-/// Whether the name reaches the server as it is. A comma ends it, and U+001E
-/// separates polling packets.
+/// C4: python-socketio strips the query from a namespace.
 #[cfg_attr(verus_only, verus_spec(out => ensures out == wire::is_namespace(ns@)))]
 pub(crate) fn is_namespace(ns: &str) -> bool {
     proof! {
         wire::cut_none(ns@, ',');
+        wire::cut_none(ns@, '?');
         wire::cut_none(ns@, '\x1e');
     }
     matches!(text::pop(ns), Some(('/', _)))
         && text::cut(ns, ',').is_none()
+        && text::cut(ns, '?').is_none()
         && text::cut(ns, '\x1e').is_none()
 }
 

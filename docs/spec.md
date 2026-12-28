@@ -21,7 +21,7 @@ The last column names the theorem in [`rules.rs`](../sioc/src/spec/rules.rs) or 
 | C1 | CONNECT for a name waits until the server has processed the DISCONNECT before it, because Node closes the connection otherwise. | `server_gets_what_fits` |
 | C2 | A reply goes only to the connection that asked, because some servers count ack ids per connection. | `server_gets_what_fits`, `Core::reply` |
 | C3 | Once the client reads that the server ended a namespace, it sends nothing more for the old socket. | `server_gets_what_fits` |
-| C4 | A payload, name or auth value that makes a server close the whole connection is refused before it is sent. Only its size is not checked. | `Payload`, `Core::connect`, tests |
+| C4 | Refuse a namespace that a server would truncate, and any payload, name or auth value that would make it close the connection. Only size is unchecked. | `is_namespace`, `Payload`, `Core::connect`, tests |
 | A1 | The namespaces of a `Client` share one connection and submit in turn. | `all_come`, `Core::next_message` |
 | A2 | The events of a socket leave in the order of `emit`, each at most once. The server gets them in that order on each connection. | `in_order_at_most_once` |
 | A3 | Events that never left go out after a reconnection. Replies end with their connection. | `events_survive`, `all_come` |

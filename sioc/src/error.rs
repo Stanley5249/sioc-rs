@@ -59,8 +59,7 @@ pub enum SocketError {
     /// delivered the event an ack replies to has ended.
     #[error("socket closed")]
     Closed,
-    /// A namespace must start with `/` and contain neither a comma nor
-    /// the Engine.IO polling separator U+001E.
+    /// The name violates the [namespace rules](crate::client::SocketBuilder::namespace).
     #[error("invalid namespace")]
     InvalidNamespace,
     /// Live handles already hold this namespace.

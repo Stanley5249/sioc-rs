@@ -126,7 +126,7 @@ pub uninterp spec fn fits(data: Seq<char>, attachments: nat) -> bool;
 pub uninterp spec fn names_reserved(data: Seq<char>) -> bool;
 
 pub open spec fn is_namespace(s: Seq<char>) -> bool {
-    s.len() > 0 && s[0] == '/' && !s.contains(',') && !s.contains('\x1e')
+    s.len() > 0 && s[0] == '/' && !s.contains(',') && !s.contains('?') && !s.contains('\x1e')
 }
 
 /// The attachment count and what follows it.
