@@ -116,9 +116,33 @@ async fn messages_pings_and_close_cross_the_websocket() {
     assert_eq!(next(&mut server).await.unwrap(), Frame::binary(&b"a"[..]));
     // The receipt is the Pong, which the server sends on its next read.
     assert!(matches!(next(&mut server).await.unwrap(), Frame::Ping(_)));
+    // Bypass tungstenite's pending automatic Pong. The following message
+    // proves that the engine has read the unrelated Pong before we check.
+    use tokio::io::AsyncWriteExt;
+    server
+        .get_mut()
+        .write_all(b"\x8a\x0812345678\x81\x024x")
+        .await
+        .unwrap();
+    assert_eq!(
+        engine.server_rx.recv().await,
+        Some(ServerMessage::Text("x".into()))
+    );
     assert_eq!(*engine.receipts.borrow(), 0);
     let (receipt, _) = tokio::join!(engine.receipts.wait_for(|id| *id > 0), server.flush());
     assert_eq!(*receipt.unwrap(), 7);
+
+    engine.receipts.borrow_and_update();
+    server
+        .send(Frame::Pong(7_u64.to_be_bytes().to_vec().into()))
+        .await
+        .unwrap();
+    server.send(Frame::text("4y")).await.unwrap();
+    assert_eq!(
+        engine.server_rx.recv().await,
+        Some(ServerMessage::Text("y".into()))
+    );
+    assert!(!engine.receipts.has_changed().unwrap());
 
     let close = tokio::spawn(engine.close());
     assert_eq!(next(&mut server).await.unwrap(), Frame::text("1"));

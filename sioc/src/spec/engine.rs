@@ -255,7 +255,16 @@ pub(crate) open spec fn framed(outs: Seq<Out>) -> Seq<Frame>
     if outs.len() == 0 { Seq::empty() } else { framed(outs.drop_last()) + frame(outs.last()) }
 }
 
-/// Whether the frames carry exactly these packets and receipts, in order.
+/// A Pong can acknowledge only a Ping still pending on this connection.
+pub(crate) open spec fn matches_ping(pending: Option<(u64, u64)>, id: u64) -> bool {
+    pending matches Some((first, last)) && (id == first || id == last)
+}
+
+pub(crate) open spec fn pinged(pending: Option<(u64, u64)>, sent: Seq<Out>) -> bool {
+    pending matches Some((first, last)) ==> sent.contains(Out::Receipt(first)) && sent.contains(Out::Receipt(last))
+}
+
+/// All packets and decoded Pong IDs in frame order, before matching.
 pub(crate) open spec fn tell(frames: Seq<Frame>, packets: Seq<Packet>, receipts: Seq<u64>) -> bool
     decreases frames.len(),
 {

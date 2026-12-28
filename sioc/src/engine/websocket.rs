@@ -144,11 +144,15 @@ async fn exchange(
 ) -> Result<(), SessionError> {
     // The frames since the last flush. Never waits to fill a batch.
     let mut batch = 0_usize;
+    // Pin the oldest Ping for progress. A peer may answer only the newest
+    // Ping, which also confirms everything before it.
+    let mut pending: Option<(u64, u64)> = None;
     proof_decl! {
         let ghost start = (fed(socket), session.log().out, frames(socket), session.log().read, reported(ports.receipts_tx));
         let ghost mut said = Seq::<Out>::empty();
         let ghost mut heard = Seq::<Frame>::empty();
         let ghost mut packets = Seq::<Packet>::empty();
+        let ghost mut pongs = Seq::<u64>::empty();
         let ghost mut receipts = Seq::<u64>::empty();
     }
     #[cfg_attr(verus_only, verus_spec(invariant
@@ -157,12 +161,13 @@ async fn exchange(
         // The server gets what the session says.
         session.log().out =~= start.1 + said,
         fed(socket) =~= start.0 + framed(said),
+        pinged(pending, said),
         batch == 0 ==> flushed(socket),
         // The session and the manager get what the server says.
         frames(socket) =~= start.2 + heard,
         session.log().read =~= start.3 + packets,
         reported(ports.receipts_tx) =~= start.4 + receipts,
-        tell(heard, packets, receipts),
+        tell(heard, packets, pongs),
     ))]
     loop {
         session.deliver(ports);
@@ -171,6 +176,7 @@ async fn exchange(
             linked(*session, *ports),
             session.log().out =~= start.1 + said,
             fed(socket) =~= start.0 + framed(said),
+            pinged(pending, said),
             batch == 0 ==> flushed(socket),
             frames(socket) =~= start.2 + heard,
             session.log().read =~= start.3 + packets,
@@ -183,6 +189,20 @@ async fn exchange(
                     said = said.push(out);
                 }
                 batch = batch.saturating_add(cost(&out));
+                proof_decl! { let ghost before = pending; }
+                if let Out::Receipt(id) = &out {
+                    let first = match pending {
+                        Some((first, _)) => first,
+                        None => *id,
+                    };
+                    pending = Some((first, *id));
+                }
+                proof! {
+                    assert(pending == match out {
+                        Out::Receipt(id) => Some((if before is Some { (before->0).0 } else { id }, id)),
+                        _ => before,
+                    });
+                }
                 feed(&mut socket, out)?;
             }
         }
@@ -206,8 +226,21 @@ async fn exchange(
             }
             Streamed::Frame(frame) => match read(frame)? {
                 Read::Packet(packet) => session.on_packet(packet)?,
-                Read::Receipt(Some(receipt)) => ports.report(receipt),
-                Read::Receipt(None) => {}
+                Read::Control(Some(id)) => {
+                    proof! {
+                        assert(pongs.push(id).drop_last() =~= pongs);
+                        pongs = pongs.push(id);
+                        if matches_ping(pending, id) {
+                            assert(said.contains(Out::Receipt(id)));
+                            assert((start.4 + receipts).push(id) =~= start.4 + receipts.push(id));
+                            receipts = receipts.push(id);
+                        }
+                    }
+                    if answer(&mut pending, id) {
+                        ports.report(id);
+                    }
+                }
+                Read::Control(None) => {}
             },
         }
         proof! {
@@ -215,19 +248,33 @@ async fn exchange(
             let all = (
                 frames(socket).skip(start.2.len() as int),
                 session.log().read.skip(start.3.len() as int),
-                reported(ports.receipts_tx).skip(start.4.len() as int),
             );
             assert(all.0.len() > heard.len() ==> all.0.drop_last() =~= heard);
             assert(all.1.len() > packets.len() ==> all.1.drop_last() =~= packets);
-            assert(all.2.len() > receipts.len() ==> all.2.drop_last() =~= receipts);
             assert(all.0.len() == heard.len() ==> all.0 =~= heard);
             assert(all.1.len() == packets.len() ==> all.1 =~= packets);
-            assert(all.2.len() == receipts.len() ==> all.2 =~= receipts);
             heard = all.0;
             packets = all.1;
-            receipts = all.2;
         }
     }
+}
+
+/// C1: consume a matching Ping once. Receipt IDs increase within a session.
+#[cfg_attr(verus_only, verus_spec(accepted => ensures
+    accepted == matches_ping(*old(pending), id),
+    *final(pending) == match *old(pending) {
+        Some((_, last)) if id == last => None,
+        Some((first, last)) if id == first => Some((last, last)),
+        other => other,
+    },
+))]
+fn answer(pending: &mut Option<(u64, u64)>, id: u64) -> bool {
+    match *pending {
+        Some((_, last)) if id == last => *pending = None,
+        Some((first, last)) if id == first => *pending = Some((last, last)),
+        _ => return false,
+    }
+    true
 }
 
 /// How much of a batch it fills. A pong ends one, because the heartbeat never
@@ -246,9 +293,8 @@ fn cost(out: &Out) -> usize {
 #[cfg_attr(verus_only, verus_verify)]
 enum Read {
     Packet(Packet),
-    /// The server has processed every message up to the one with this receipt.
-    /// Without one, the frame only concerns WebSocket itself.
-    Receipt(Option<u64>),
+    /// A control frame, possibly carrying a Ping ID.
+    Control(Option<u64>),
 }
 
 #[cfg_attr(verus_only, verus_spec(out => ensures match out {
@@ -256,8 +302,8 @@ enum Read {
     Ok(read) => frame is Some && frame->0 is Ok && match (frame->0->Ok_0, read) {
         (Frame::Text(text), Read::Packet(packet)) => packet.is_read(utf8(text)),
         (Frame::Binary(bytes), Read::Packet(packet)) => packet == Packet::Binary(bytes),
-        (Frame::Pong(data), Read::Receipt(receipt)) => receipt == receipt_of(data),
-        (Frame::Ping(_) | Frame::Frame(_), Read::Receipt(None)) => true,
+        (Frame::Pong(data), Read::Control(receipt)) => receipt == receipt_of(data),
+        (Frame::Ping(_) | Frame::Frame(_), Read::Control(None)) => true,
         _ => false,
     },
 }))]
@@ -269,8 +315,8 @@ fn read(frame: Option<tungstenite::Result<Frame>>) -> Result<Read, SessionError>
         Frame::Text(text) => Packet::decode(&io::text(text))?,
         Frame::Binary(bytes) => Packet::Binary(bytes),
         Frame::Close(_) => return Err(TerminalError::PeerClosed.into()),
-        Frame::Pong(data) => return Ok(Read::Receipt(io::pong(data))),
-        Frame::Ping(_) | Frame::Frame(_) => return Ok(Read::Receipt(None)),
+        Frame::Pong(data) => return Ok(Read::Control(io::pong(data))),
+        Frame::Ping(_) | Frame::Frame(_) => return Ok(Read::Control(None)),
     };
     io::trace("received packet", &packet);
     Ok(Read::Packet(packet))

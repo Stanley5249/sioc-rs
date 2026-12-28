@@ -51,7 +51,7 @@ Server
 
 - The engine opens with the first namespace and closes after the last one. Opening includes the handshake.
 - After a lost connection the driver waits for the backoff, opens a new engine, and `Core` connects every live namespace again. Unsent events stay with their socket, and replies end (A3).
-- The engine reports a receipt once the server has processed a DISCONNECT. The answer to the POST or the Pong to a Ping sent after the packet shows that.
+- The engine reports a receipt once the server has processed a DISCONNECT. The answer to the POST or the Pong to a Ping sent after the packet shows that. The WebSocket tracks the oldest unanswered Ping and the newest one. The first lets a busy session make progress, and the last lets the server answer several Pings with one Pong.
 - The decoder takes every attachment that a packet announced, also when its namespace ended in between, because the next packet starts after them (P4).
 - A session starts with polling and probes a WebSocket next to it. A failed probe leaves polling running.
 
