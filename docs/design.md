@@ -93,7 +93,7 @@ The logs alone must show what the client did with each packet and each connectio
 
 | Level | What it shows | Where |
 | --- | --- | --- |
-| `trace` | Every packet sent and received, with its Engine.IO type and length, and again with its Socket.IO type, attachment count, namespace and ack id | `engine/io.rs`, `manager/io.rs` |
+| `trace` | Every Engine.IO packet's type and length. Valid Socket.IO headers also show the type, attachment count, namespace and ack id. | `engine/io.rs`, `parser.rs` |
 | `debug` | An engine that opened or upgraded, and a Socket.IO packet that crossed another on its way and was ignored | `engine/io.rs`, `manager/io.rs` |
 | `warn` | A lost connection, a failed upgrade, a close that timed out and an Engine.IO packet out of place | `engine/io.rs` |
 

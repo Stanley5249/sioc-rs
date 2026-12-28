@@ -449,11 +449,22 @@ async fn a_closed_send_finds_the_reason() {
 
 #[tokio::test(start_paused = true)]
 async fn a_protocol_error_closes_the_engine_and_reconnects() {
-    let mut rig = Rig::new();
-    let (_tx, _rx, mut session) = rig.confirmed("/").await;
-    session.send("9").await;
-    session.expect_closed().await;
-    rig.accept().await.expect("0").await;
+    use tracing_subscriber::fmt::writer::MakeWriterExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+
+    for packet in ["9", "2secret", "3/admin,7secret", "0/secret,invalid"] {
+        let mut rig = Rig::new();
+        let (_tx, _rx, mut session) = rig.confirmed("/").await;
+        let writer = || -> std::io::Sink { panic!("traced a malformed packet") };
+        let guard = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(writer.with_min_level(tracing::Level::TRACE))
+            .set_default();
+        session.send(packet).await;
+        session.expect_closed().await;
+        drop(guard);
+        rig.accept().await.expect("0").await;
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -299,11 +299,25 @@ fn decode(text: &ByteString) -> Result<Pending, SessionError> {
         '4' => Decoded::ConnectError(serde_json::from_str(data.as_str())?),
         _ => return Err(protocol("unknown Socket.IO packet type")),
     };
+    trace("received packet", text.as_str());
     Ok(Pending {
         ns,
         packet,
         remaining: attachments,
     })
+}
+
+/// Only call this for a valid packet. Malformed text has no reliable header.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+pub(crate) fn trace(event: &'static str, text: &str) {
+    tracing::trace!(header = header(text), "{event}");
+}
+
+/// The type, attachment count, namespace and ack id, such as `51-/admin,7`.
+/// Stops before the payload and the query of a namespace, which may hold
+/// credentials.
+fn header(text: &str) -> &str {
+    text.split(['?', '[', '{', '"']).next().unwrap_or_default()
 }
 
 /// An event or ack that no server answers by closing the connection (C4).
@@ -512,6 +526,20 @@ mod tests {
 
     fn binary(bytes: &'static [u8]) -> ServerMessage {
         ServerMessage::Binary(Bytes::from_static(bytes))
+    }
+
+    #[test]
+    fn a_logged_header_stops_before_application_data() {
+        for (text, header) in [
+            (r#"2["secret"]"#, "2"),
+            (r#"51-/admin,7["secret"]"#, "51-/admin,7"),
+            (r#"0/admin,{"token":"secret"}"#, "0/admin,"),
+            (r#"0/admin?token=secret,{}"#, "0/admin"),
+            (r#"4/admin,"secret""#, "4/admin,"),
+            ("1/admin,", "1/admin,"),
+        ] {
+            assert_eq!(super::header(text), header);
+        }
     }
 
     #[test]
