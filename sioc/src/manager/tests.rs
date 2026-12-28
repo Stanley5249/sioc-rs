@@ -468,6 +468,28 @@ async fn a_protocol_error_closes_the_engine_and_reconnects() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn join_finishes_when_the_last_attempt_is_cancelled() {
+    for retrying in [false, true] {
+        let mut rig = Rig::new();
+        let (tx, _rx) = rig.client.connect("/").unwrap();
+        let attempt = rig.attempt().await;
+        if retrying {
+            assert!(
+                attempt
+                    .send(Err(TerminalError::HandshakeTimeout.into()))
+                    .is_ok()
+            );
+        }
+        let join = tokio::spawn(rig.client.join());
+        settle().await;
+        assert!(!join.is_finished());
+        drop(tx);
+        within(join).await.unwrap();
+        assert!(rig.attempts.is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_client_ends_with_its_last_namespace() {
     let mut rig = Rig::new();
     let (tx, _rx, mut session) = rig.confirmed("/").await;

@@ -171,12 +171,18 @@ where
                 reset(&mut backoff);
                 Some(Io::Opening(Box::pin(open())))
             }
-            Step::Cancel | Step::Close => Some(Io::Idle),
+            Step::Cancel => {
+                io = Io::Idle;
+                continue;
+            }
+            Step::Close => Some(Io::Idle),
             Step::Finish if closing.is_empty() => return,
             Step::Finish | Step::Wait => None,
         };
         io.switch(next, &mut closing);
 
+        // A8: cancellation creates no task that could wake the driver.
+        proof! { assert(!(step is Cancel)); }
         let event = io::wait(shared, &mut closing, &mut io, held, writable).await;
         let Some(event) = event else {
             continue;

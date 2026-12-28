@@ -77,7 +77,7 @@ No wait depends on the network alone. Where a limit is missing, the application 
 | The driver with a held packet | The application to read or drop the receiver | No limit (A7) |
 | `emit` and `acknowledge` | A slot in the send buffer | The socket ends, or the connection that asked |
 | `AckHandle` | The ack | The connection that carried the request ends, or the socket |
-| `Client::join` | The last namespace and the closing engines | The application ends its sockets, then `CLOSE_TIMEOUT` |
+| `Client::join` | The last namespace and the closing engines | The application ends its sockets, then `CLOSE_TIMEOUT` for engines already open (A8) |
 
 ## Public API
 
