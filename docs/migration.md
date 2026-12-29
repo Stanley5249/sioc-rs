@@ -30,7 +30,7 @@ Follow the [installation instructions](../README.md#installation) for 0.6. Remov
 | One ack error for a lost connection | `AckError::NotSent` means that the event never left, so emitting it again is safe. `AckError::Lost` means that the server may have handled it. |
 | Numeric ack ids in custom handlers | Pass `Option<DynAckId>` to `EventHandler::handle`. A reply on a different connection fails with `SocketError::Closed`. |
 | `handle.timeout_at(deadline)` | Use `handle.timeout(duration)` or `tokio::time::timeout_at(deadline, handle)` and handle the outer timeout separately. |
-| `payload::to_json` and `from_json` | Use `event_to_json`, `event_from_json`, `ack_to_json` or `ack_from_json`. |
+| `payload::to_json` and `from_json` | Use `event_to_json`, `event_from_json`, `ack_to_json` or `ack_from_json`. `event_name` returns a `Cow` and reads nothing after the name. |
 | `miette::Diagnostic` and manager errors | Match the non-exhaustive errors in `sioc::error`. `CloseReason::Connection` holds a `SessionError`. They name the event or the reason, such as `MissingAckId(event)`. They no longer implement `Diagnostic`, so convert them with `miette::IntoDiagnostic` where you used `Report::new`. `open()` returns `url::ParseError` on an invalid path. |
 | `Display` for `Signal` | `ServerPacket` has no `Display`. Format the fields you log, such as `Connect::sid`. |
 

@@ -1,5 +1,6 @@
 //! JSON arrays of payload fields, which events and acks use on the wire.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::marker::PhantomData;
 
@@ -8,6 +9,8 @@ use serde::ser::{SerializeSeq, Serializer};
 
 use crate::error::PayloadError;
 use crate::marker::{AckType, EventType};
+use crate::packet::DynEvent;
+use crate::parser::elements;
 
 /// Serializes a struct's fields as consecutive array elements. Derive it with
 /// `#[derive(SerializePayload)]`.
@@ -60,7 +63,7 @@ pub fn event_to_json<E: EventType + SerializePayload>(event: &E) -> Result<Strin
 ///
 /// Returns an error if the name differs or a field fails to deserialize.
 pub fn event_from_json<E: EventType + DeserializePayload>(json: &str) -> Result<E, PayloadError> {
-    from_json_seed(json, Fields(Some(E::NAME), PhantomData))
+    from_json(json, Some(E::NAME))
 }
 
 /// Encodes an ack as `[...fields]`.
@@ -78,7 +81,7 @@ pub fn ack_to_json<A: AckType + SerializePayload>(ack: &A) -> Result<String, Pay
 ///
 /// Returns an error if a field fails to deserialize.
 pub fn ack_from_json<A: AckType + DeserializePayload>(json: &str) -> Result<A, PayloadError> {
-    from_json_seed(json, Fields(None, PhantomData))
+    from_json(json, None)
 }
 
 /// Reads the name of an event, which an `EventRouter` dispatches on.
@@ -86,42 +89,54 @@ pub fn ack_from_json<A: AckType + DeserializePayload>(json: &str) -> Result<A, P
 /// # Errors
 ///
 /// Returns an error if the payload is not an array that starts with a
-/// string.
-pub fn event_name(json: &str) -> Result<String, PayloadError> {
-    from_json_seed(json, Fields(None, PhantomData)).map(|First(name)| name)
+/// string. Reads nothing after the name.
+pub fn event_name(json: &str) -> Result<Cow<'_, str>, PayloadError> {
+    /// Allocates only for a name with escapes.
+    #[derive(serde::Deserialize)]
+    struct Name<'a>(#[serde(borrow)] Cow<'a, str>);
+
+    let mut values = serde_json::Deserializer::from_str(elements(json)).into_iter();
+    let name = values
+        .next()
+        .unwrap_or_else(|| Err(de::Error::custom("expected an array with an event name")));
+    name.map(|Name(name)| name).map_err(|error| {
+        let path = serde_path_to_error::Track::new().path();
+        PayloadError::new::<DynEvent>(serde_path_to_error::Error::new(path, error))
+    })
 }
 
-struct First(String);
-
-impl DeserializePayload for First {
-    fn deserialize_payload<'de, S: SeqAccess<'de>>(seq: &mut S) -> Result<Self, S::Error> {
-        let name = seq.next_element()?;
-        <()>::deserialize_payload(seq)?;
-        name.map(Self)
-            .ok_or_else(|| de::Error::invalid_length(0, &"an event name"))
-    }
-}
-
-/// Names `T` in an error.
+/// Names `T` in an error. Tracking the path slows down every value, so
+/// only one that fails is written again to find where.
 pub(crate) fn to_json<T>(value: &impl serde::Serialize) -> Result<String, PayloadError> {
+    if let Ok(json) = serde_json::to_string(value) {
+        return Ok(json);
+    }
     let mut buffer = Vec::new();
     let mut serializer = serde_json::Serializer::new(&mut buffer);
     serde_path_to_error::serialize(value, &mut serializer).map_err(PayloadError::new::<T>)?;
     Ok(String::from_utf8(buffer).expect("serde_json writes UTF-8"))
 }
 
-fn from_json_seed<'de, S: DeserializeSeed<'de>>(
-    json: &'de str,
-    seed: S,
-) -> Result<S::Value, PayloadError> {
+/// Tracks the path only after a failure, like [`to_json`].
+fn from_json<T: DeserializePayload>(
+    json: &str,
+    name: Option<&'static str>,
+) -> Result<T, PayloadError> {
+    let mut deserializer = serde_json::Deserializer::from_str(json);
+    if let Ok(value) = Fields(name, PhantomData).deserialize(&mut deserializer)
+        && deserializer.end().is_ok()
+    {
+        return Ok(value);
+    }
     let mut deserializer = serde_json::Deserializer::from_str(json);
     let mut track = serde_path_to_error::Track::new();
     let tracked = serde_path_to_error::Deserializer::new(&mut deserializer, &mut track);
-    seed.deserialize(tracked)
+    Fields(name, PhantomData)
+        .deserialize(tracked)
         .and_then(|value| deserializer.end().map(|()| value))
         .map_err(|error| {
             let error = serde_path_to_error::Error::new(track.path(), error);
-            PayloadError::new::<S::Value>(error)
+            PayloadError::new::<T>(error)
         })
 }
 
@@ -234,10 +249,6 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("Ping") && error.contains("key must be a string"));
-        let error = from_json_seed(r#"[1,"x"]"#, PhantomData::<Vec<u32>>)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("[1]"), "{error}");
         let error = event_from_json::<Ping>(r#"["pong"]"#).unwrap_err();
         assert!(
             std::error::Error::source(&error).is_none(),

@@ -5,8 +5,6 @@
 //! attachments as separate messages. The decoder checks that events and
 //! acks are arrays, and leaves their elements to the typed conversion.
 
-use std::borrow::Cow;
-
 use bytestring::ByteString;
 use serde::de::IgnoredAny;
 use serde_json::Value;
@@ -21,6 +19,7 @@ use crate::binary::MAX_ATTACHMENTS;
 use crate::engine::{ClientMessage, ServerMessage};
 use crate::error::{SessionError, SocketError};
 use crate::packet::{Connect, ConnectError, DynAck, DynAckId, DynEvent};
+use crate::payload::event_name;
 use crate::text;
 
 #[cfg_attr(verus_only, verus_verify)]
@@ -395,12 +394,7 @@ impl<'a> Payload<'a> {
     out == wire::names_reserved(json@),
 ))]
 fn names_reserved(json: &str) -> bool {
-    /// Allocates only for a name with escapes.
-    #[derive(serde::Deserialize)]
-    struct Name<'a>(#[serde(borrow)] Cow<'a, str>);
-
-    let mut values = serde_json::Deserializer::from_str(elements(json)).into_iter::<Name>();
-    matches!(values.next(), Some(Ok(name)) if is_reserved(&name.0))
+    event_name(json).is_ok_and(|name| is_reserved(&name))
 }
 
 /// The names that Socket.IO keeps for itself.
@@ -483,7 +477,7 @@ fn is_array(data: &str) -> bool {
 
 /// The inside of an array, up to the end of the text.
 #[cfg_attr(verus_only, verus_spec(out => ensures out@ == wire::elements(json@)))]
-fn elements(json: &str) -> &str {
+pub(crate) fn elements(json: &str) -> &str {
     proof! { reveal_strlit(""); }
     match text::pop(text::trim(json)) {
         Some(('[', rest)) => text::trim(rest),
