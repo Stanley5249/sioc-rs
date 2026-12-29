@@ -30,9 +30,11 @@ The last column names the theorems in [`rules.rs`](../sioc/src/spec/rules.rs), [
 | A6 | A socket ends once and for one reason. No handle waits for a client that is gone. | `socket_gets_its_own`, `Handle::end`, `Core::shut_down`, tests |
 | A7 | A full receiver pauses reads for every namespace instead of losing packets. They go on once it takes a packet or is dropped. | `Core::receive`, `Core::retry_held`, the arguments of `room`, `Session::finish`, `all_come`, tests |
 | A8 | A name can connect again right after it disconnected. A name and a connection that nobody uses are released. After cancelling an attempt, the driver checks for shutdown before waiting again. | `settled`, `disconnect`, `join`, `Core::step`, `driver::run`, tests |
-| A9 | Every queue is bounded. Only requests that wait for an ack are not, because the application holds their handles. | `buffers`, `Io::switch`, `Session::has_room`, `Session::bounded`, `websocket::run`, `decode_payload`, `Polling::wf`, tests |
+| A9 | Every queue and every message from the server is bounded. Only requests that wait for an ack are not, because the application holds their handles. | `buffers`, `Io::switch`, `Session::has_room`, `Session::bounded`, `websocket::run`, `decode_payload`, `Polling::wf`, tests |
 
 For C1, a WebSocket Pong counts as a receipt only if it echoes a pending Ping on that connection. A receipt covers all earlier requests. Unrelated and duplicate Pongs have no effect. The answer to a POST counts only if it has status 200 and the body `ok` or `OK`, and no redirect led to it. Any other answer ends the session.
+
+A session starts with an Open packet that has a `sid` and a ping window above zero. Without them no later request could name the session, or it would time out at once.
 
 Each polling session has at most one GET, one POST and one upgrade probe in flight. At each transport wait the engine has at most 28 unsent entries. Up to 15 can remain when it adds a pong, a header, up to 10 attachments and a receipt.
 
@@ -52,9 +54,10 @@ A7 leaves the pace to the application. Behind a full receiver the queues fill up
 
 ## Differences from the documents
 
-- A polling response over the [packet limit](../sioc/src/engine/mod.rs) ends the session before any packet in that response is accepted (A9). The limit also applies to the handshake.
+- A polling response over the size or packet limit of [`ClientBuilder::http_client`](../sioc/src/client.rs) ends the session before any packet in that response is accepted (A9). The limits also apply to the handshake. A WebSocket message has the same size limit, the default of tungstenite, unless a custom connector changes it.
 - The Engine.IO document pauses polling before it opens the WebSocket. This client probes first and pauses polling once the server answers, like the JavaScript client. Otherwise a proxy that blocks WebSocket would hold up every packet until the probe fails. P6 states what the pause is for.
 - The documents set no limit for attachments. A received packet with more than `MAX_ATTACHMENTS` ends the connection, because the limit bounds what a server can make the client hold.
+- An event from the server with a [reserved name](parity.md#manager-and-socketio-client) ends the connection, like in the JavaScript client. The documents only forbid clients to send one.
 - An event with an ack id must get a reply. Only the application can give one, so this client passes the id on and does not check that a reply follows.
 
 ## What each check covers
@@ -67,7 +70,7 @@ A7 leaves the pace to the application. Behind a full receiver the queues fill up
    - The link between the two: `follows` in [`link.rs`](../sioc/src/spec/link.rs) says that whatever happens to the core under its lock is a run of the model, and that the engine gets the packet that the model sends. So what the theorems say about safety holds for every run of the core. The ones about what happens in the end also need the [assumptions](#assumptions).
    - The runtime model tracks notifications, retries, handshakes, channel space, reads and receipts. `fair` derives `Run::fair` from the assumptions below once losses stop. `emit` covers the wait for a slot. `join` covers the last wakeup, cancellation, close and task completion after the client and all sockets leave.
    - The handles: `connect`, `emit`, `acknowledge`, `disconnect` and a dropped client change the core only as one step of the application would, and never the part of the driver.
-   - The packets: [`wire.rs`](../sioc/src/spec/wire.rs) gives the text of a Socket.IO packet. The encoder writes that text, the decoder reads it, and a theorem says that reading undoes writing.
+   - The packets: [`wire.rs`](../sioc/src/spec/wire.rs) gives the text of a Socket.IO packet. The encoder writes that text, the decoder reads it and refuses a reserved event name, and a theorem says that reading undoes writing.
    - The engine: [`engine.rs`](../sioc/src/spec/engine.rs) keeps a log of each channel and connection. At every step of both loops, what was read is with the manager or waits for room there, unless the manager is gone, and what was taken from the manager is with the server or waits in the [`Session`](../sioc/src/engine/session.rs), all in order. While the WebSocket loop waits, it flushes what the socket still holds.
 2. **Loom exhausts** the interleavings of the real core, its lock and its wakeups for up to two threads in [`wake.rs`](../sioc/src/manager/wake.rs).
 3. **Tests compare** the real driver and handles with the proved core, for every script of five actions, in [`conformance.rs`](../sioc/src/manager/conformance.rs). In [`faults.rs`](../sioc/tests/integration/e2e/faults.rs) a relay cuts, stalls and splits the connections to a real server, and the client must recover with A2, A5 and A7 intact. The other tests cover the public handles, time and real servers.

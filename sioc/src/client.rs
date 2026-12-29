@@ -182,7 +182,8 @@ impl ClientBuilder {
     }
 
     /// Builds the HTTP client for polling, which never follows a redirect,
-    /// whatever `client` says. Closing a polling session waits for the server
+    /// whatever `client` says. A response over 64 MiB or 65,536 packets ends
+    /// the connection. Closing a polling session waits for the server
     /// to answer the Close request, up to 30 seconds.
     ///
     /// # Errors

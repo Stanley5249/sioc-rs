@@ -194,15 +194,25 @@ pub(crate) struct Answer {
     pub body: Bytes,
 }
 
+/// The default of tungstenite for a message (A9).
+const MAX_BODY: usize = 64 << 20;
+
 async fn answer(request: reqwest::RequestBuilder) -> Result<Answer, SessionError> {
     let (client, request) = request.build_split();
     let request = request?;
     let url = request.url().clone();
-    let response = client.execute(request).await?;
+    let mut response = client.execute(request).await?;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > MAX_BODY - body.len() {
+            return Err(SessionError::Protocol("polling response too large"));
+        }
+        body.extend_from_slice(&chunk);
+    }
     Ok(Answer {
         status: response.status().as_u16(),
         redirected: *response.url() != url,
-        body: response.bytes().await?,
+        body: body.into(),
     })
 }
 

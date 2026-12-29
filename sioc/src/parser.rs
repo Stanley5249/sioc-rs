@@ -165,7 +165,7 @@ spec fn reads(out: Pending, frame: Frame) -> bool {
         Decoded::Connect(_) => frame.kind == '0',
         Decoded::Disconnect => frame.kind == '1',
         Decoded::Event(event) => frame.kind == '2' && ns_text(event.payload) == frame.data
-            && frame.id == match event.id { Some(id) => Some(id.wire()), None => None },
+            && !wire::names_reserved(frame.data) && frame.id == match event.id { Some(id) => Some(id.wire()), None => None },
         Decoded::Ack(id, ack) => frame.kind == '3' && ns_text(ack.payload) == frame.data && frame.id == Some(id),
         Decoded::ConnectError(_) => frame.kind == '4',
     }
@@ -356,9 +356,6 @@ impl<'a> Payload<'a> {
         if let Err(reason) = check_payload(json, count, event) {
             return Err(SocketError::InvalidPayload(reason));
         }
-        if event && names_reserved(json) {
-            return Err(SocketError::InvalidPayload("reserved event name"));
-        }
         Ok(Self {
             json,
             attachments,
@@ -457,12 +454,15 @@ const fn same(a: &[u8], b: &[u8]) -> bool {
 /// for attachments. An ack is any array.
 #[cfg_attr(verus_only, verus_spec(out => ensures
     out is Ok ==> wire::well_formed(data@, attachments as nat, event),
+    out is Ok && event ==> !wire::names_reserved(data@),
 ))]
 fn check_payload(data: &str, attachments: usize, event: bool) -> Result<(), &'static str> {
     if !is_array(data) {
         Err("expected a JSON array")
     } else if event && !is_named(data) {
         Err("missing event name")
+    } else if event && names_reserved(data) {
+        Err("reserved event name")
     } else if attachments > 0 && !fits(data, attachments) {
         Err("invalid placeholder")
     } else {
@@ -555,7 +555,8 @@ mod tests {
         assert_eq!(encode(ACK, "/", 1, Some(3), "[]"), "61-3[]");
     }
 
-    /// The Node server closes the whole connection over a reserved name (C4).
+    /// The Node server closes the whole connection over a reserved name (C4),
+    /// and so does socket.io-parser in the client.
     #[test]
     fn an_event_must_not_have_a_reserved_name() {
         for (json, is_reserved) in [
@@ -569,6 +570,12 @@ mod tests {
             let new = |event| Payload::new(json, Vec::new(), event);
             assert_eq!(new(true).is_err(), is_reserved, "{json}");
             assert!(new(false).is_ok(), "an ack has no name: {json}");
+            let received = |head| {
+                let text = format!("{head}{json}").into();
+                Decoder::new().add(ServerMessage::Text(text))
+            };
+            assert_eq!(received("2").is_err(), is_reserved, "{json}");
+            assert!(received("31").is_ok(), "an ack has no name: {json}");
         }
     }
 

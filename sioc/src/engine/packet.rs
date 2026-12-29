@@ -68,6 +68,12 @@ verus! {
 pub(crate) struct ExHandshake(Handshake);
 
 impl Packet {
+    /// Whether it can start a session.
+    pub(crate) open spec fn opens(self) -> bool {
+        self matches Packet::Open(open) && ns_text(open.sid).len() > 0
+            && (open.ping_interval > 0 || open.ping_timeout > 0)
+    }
+
     /// Whether clients send it too.
     pub(crate) open spec fn is_sent(self) -> bool {
         !(self is Open || self is Noop)
@@ -126,6 +132,23 @@ pub(crate) open spec fn parts(body: Seq<char>) -> Seq<Seq<char>>
 
 #[cfg_attr(verus_only, verus_verify)]
 impl Packet {
+    /// The parameters of a new session.
+    #[cfg_attr(verus_only, verus_spec(out => ensures
+        out is Ok <==> self.opens(),
+        out is Ok ==> self == Packet::Open(out->Ok_0),
+    ))]
+    pub(super) fn into_handshake(self) -> Result<Handshake, SessionError> {
+        let Self::Open(open) = self else {
+            return Err(SessionError::Protocol("expected an Open packet"));
+        };
+        if text::pop(open.sid.as_str()).is_none()
+            || open.ping_interval == 0 && open.ping_timeout == 0
+        {
+            return Err(SessionError::Protocol("invalid Open packet"));
+        }
+        Ok(open)
+    }
+
     /// Decodes a text frame. Like engine.io-parser, a packet type that takes no
     /// data ignores any.
     #[cfg_attr(verus_only, verus_spec(out => ensures out is Ok ==> out->Ok_0.is_read(ns_text(*text))))]
@@ -384,18 +407,23 @@ mod tests {
 
     #[test]
     fn handshake_needs_every_field_but_the_payload_limit() {
+        let read = |open: String| Packet::decode(&open.into())?.into_handshake();
         for (limit, expected) in [(r#","maxPayload":3"#, Some(3)), ("", None)] {
             let open = format!(
                 r#"0{{"sid":"s","upgrades":["websocket"],"pingInterval":1,"pingTimeout":2{limit}}}"#
             );
-            let Ok(Packet::Open(handshake)) = Packet::decode(&open.into()) else {
-                panic!("expected an Open packet");
-            };
+            let handshake = read(open).unwrap();
             assert_eq!(
                 (handshake.ping_timeout, handshake.max_payload),
                 (2, expected)
             );
         }
-        assert!(Packet::decode(&r#"0{"sid":"s"}"#.into()).is_err());
+        for invalid in [
+            r#"0{"sid":"s"}"#,
+            r#"0{"sid":"","upgrades":[],"pingInterval":1,"pingTimeout":2}"#,
+            r#"0{"sid":"s","upgrades":[],"pingInterval":0,"pingTimeout":0}"#,
+        ] {
+            assert!(read(invalid.into()).is_err(), "{invalid}");
+        }
     }
 }

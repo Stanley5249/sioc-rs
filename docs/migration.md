@@ -9,6 +9,7 @@ Follow the [installation instructions](../README.md#installation) for 0.6. Remov
 - Namespace names must start with `/` and cannot contain `,`, `?` or U+001E. Put query parameters on the server URL. Trying to open a namespace twice returns `SocketError::NamespaceConflict`.
 - Each handshake has a 20-second timeout. The client retries connection failures indefinitely with backoff. Use `.timeout(None)` to disable the deadline or `.reconnection(None)` to disable retries. A new `ServerPacket::Connect` confirms each reconnection.
 - The client no longer follows HTTP redirects, which WebSocket connections never did. Use the final URL, such as `https` instead of a redirecting `http`. `ClientBuilder::http_client` takes a `reqwest::ClientBuilder` and returns a `Result`, so that sioc can turn redirects off.
+- A polling response over the limits of `ClientBuilder::http_client` ends the connection.
 - A `#[sioc(flatten)]` field needs `FromIterator` and `IntoIterator` instead of `Default` and `push`. The collections of the standard library have both.
 - In 0.5, a lost connection ended the receiver. Now the receiver stays open while the client reconnects, and the server sees a new session. If your state belongs to one server session, such as a joined room, set `.reconnection(None)` or treat each later `Connect` as a fresh start.
 - If the server disconnects or refuses a namespace, the receiver ends. Call `connect` again for new handles. `server_rx.close_reason()` then tells whether the server refused or disconnected the namespace, or which failure ended the connection. It can be set while packets still wait in the receiver, so read until `recv` returns `None`. `ServerPacket` only has `Connect` and `Event`.
@@ -35,7 +36,7 @@ Follow the [installation instructions](../README.md#installation) for 0.6. Remov
 | `miette::Diagnostic` and manager errors | Match the non-exhaustive errors in `sioc::error`. Several variants hold the event name or the reason, such as `MissingAckId(event)`, and `CloseReason::Connection` holds a `SessionError`. The errors no longer implement `Diagnostic`, so convert them with `miette::IntoDiagnostic` where you used `Report::new`. `open()` returns `url::ParseError` on an invalid path. |
 | `Display` for `Signal` | `ServerPacket` has no `Display`. Format the fields you log, such as `Connect::sid`. |
 
-A typed `emit` of an event named `connect`, `connect_error`, `disconnect`, `disconnecting`, `newListener` or `removeListener` no longer compiles, because the JavaScript server closes the connection on one. Rename the event. A router with two variants for the same event no longer compiles either. Remove the second one, which never matched.
+A typed `emit` of an event named `connect`, `connect_error`, `disconnect`, `disconnecting`, `newListener` or `removeListener` no longer compiles, because the JavaScript server closes the connection on one. Rename the event. The client also ends the connection when the server sends one. A router with two variants for the same event no longer compiles either. Remove the second one, which never matched.
 
 Traces no longer include packet contents or session ids. `sioc=trace` logs each packet with its type, length, namespace and ack id, so capture payloads in your application if you need them.
 

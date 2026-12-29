@@ -39,7 +39,7 @@ Server
 
 ## Queues and backpressure
 
-- Every queue that the server or the application can fill is bounded (A9). `ChannelConfig` sets channel capacities. Polling also limits the packets per GET response. Both limits count entries, not bytes.
+- Every queue that the server or the application can fill is bounded (A9). `ChannelConfig` sets channel capacities. Those count entries, not bytes. Polling also limits the bytes of each response while it reads them, and the packets in it.
 - An accepted packet keeps its send slot until the engine takes it or the client drops it, also while the client reconnects.
 - `Core` holds at most one packet for a full receiver, and the driver reads nothing more from the engine until it is delivered (A7). Writes, receipts and commands from handles go on.
 - The end of a session waits behind the packets read before it, so a slow receiver still gets them. The engine meanwhile takes no message, because `Core` keeps the unsent ones for the next connection (A3).

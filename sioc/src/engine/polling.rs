@@ -73,10 +73,10 @@ pub(super) async fn handshake(
     config: &Config,
 ) -> Result<(Handshake, VecDeque<Packet>), SessionError> {
     let mut packets = unpack(io::get(config).await?.body()?)?;
-    let Some(Packet::Open(handshake)) = packets.pop_front() else {
-        return Err(SessionError::Protocol("expected an Open packet"));
-    };
-    Ok((handshake, packets))
+    match packets.pop_front() {
+        Some(first) => Ok((first.into_handshake()?, packets)),
+        None => Err(SessionError::Protocol("expected an Open packet")),
+    }
 }
 
 /// Polls until the session ends. When the server offers WebSocket, probes it
@@ -506,6 +506,38 @@ mod tests {
             };
             let (out, ()) = tokio::join!(session, server);
             assert_eq!(out.is_ok(), accepted, "{status} {body:?}");
+        }
+    }
+
+    /// Counts what arrives, because a chunked response declares no length.
+    #[tokio::test]
+    async fn a_response_has_at_most_64_mib() {
+        const LIMIT: usize = 64 * 1024 * 1024;
+        for (len, fits) in [(LIMIT, true), (LIMIT + 1, false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let config = config(&url, 4);
+            let server = async {
+                let mut socket = accept(&listener, "GET").await;
+                let head =
+                    format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{len:x}\r\n");
+                socket.write_all(head.as_bytes()).await.unwrap();
+                // Fails once the client gives up.
+                let _ = socket.write_all(&vec![b'6'; len]).await;
+                let _ = socket.write_all(b"\r\n0\r\n\r\n").await;
+                // Dropping it with the request unread would reset it.
+                socket
+            };
+            let (out, _socket) = tokio::join!(io::get(&config), server);
+            match out {
+                Ok(answer) => assert!(fits && answer.body.len() == len),
+                Err(error) => {
+                    assert!(
+                        !fits && matches!(error, SessionError::Protocol(_)),
+                        "{error}"
+                    );
+                }
+            }
         }
     }
 

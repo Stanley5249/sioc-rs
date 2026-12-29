@@ -70,10 +70,8 @@ fn rustls() -> tungstenite::Result<tokio_tungstenite::Connector> {
 pub(super) async fn handshake(config: &Config) -> Result<(Socket, Handshake), SessionError> {
     let url = config.url(Transport::WebSocket, None)?;
     let mut socket = io::open(&config.connector, url).await?;
-    match first(&mut socket).await? {
-        Packet::Open(handshake) => Ok((socket, handshake)),
-        _ => Err(SessionError::Protocol("expected an Open packet")),
-    }
+    let handshake = first(&mut socket).await?.into_handshake()?;
+    Ok((socket, handshake))
 }
 
 /// Opens a WebSocket for the polling session `sid` and checks that the server

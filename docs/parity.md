@@ -33,7 +33,7 @@ Not implemented: `volatile`, `compress`, the `retries` and `ackTimeout` options,
 | An ack that cannot come | Fails only with a timeout, or when the connection drops | Also tells an event that never left, as `AckError::NotSent`, from one that did, as `Lost` | Only the first is safe to send again (A5) |
 | Ack timeout | Removes the buffered event | Stops waiting for the reply. The event may still be delivered | The sender already accepted the event, so retrying can duplicate it |
 | Binary placeholders | Builds placeholders from the actual binary values | Checks indices before sending or collecting attachments | Rust callers can construct raw packets or reuse a placeholder |
-| Reserved event names | `emit` throws | A typed `emit` does not compile, and a raw packet fails | The name is a constant, and the server closes the connection on one (C4) |
+| Reserved event names | `emit` throws, and one from the server ends the connection | A typed `emit` does not compile, a raw packet fails, and one from the server ends the connection | The name is a constant, and the server closes the connection on one (C4) |
 | DISCONNECT before confirmation | Ends the socket | Ignored until CONNECT | A late DISCONNECT may belong to the previous socket. Servers refuse CONNECT with CONNECT_ERROR |
 | Local disconnect during CONNECT | Leaves without waiting | A replacement waits for the outstanding response or session loss. Late success triggers DISCONNECT | A confirmation carries no request id (P1) |
 | CONNECT after a local disconnect | Sent as soon as the transport is writable | Waits until the server has processed DISCONNECT | The server closes the connection if it reads both at once (C1) |
@@ -48,7 +48,7 @@ Implemented:
 - The handshake, heartbeat, and close, with `pingInterval + pingTimeout` as the window for the server's pings, and the handshake timeout of the `Manager`'s `timeout` option.
 - HTTP long-polling that upgrades to WebSocket, and a direct WebSocket connection.
 - Polling writes batched up to the server's `maxPayload`. A single larger packet travels alone.
-- Custom HTTP settings through `reqwest::Client`, and custom WebSocket connections through `ClientBuilder::websocket_connector`.
+- Custom HTTP settings through `reqwest::ClientBuilder`, and custom WebSocket connections through `ClientBuilder::websocket_connector`.
 - Out-of-place Open, Pong, and Upgrade packets are ignored, and a failed upgrade keeps polling.
 
 Not implemented: WebTransport, `rememberUpgrade`, and `tryAllTransports`.
@@ -58,7 +58,7 @@ Not implemented: WebTransport, `rememberUpgrade`, and `tryAllTransports`.
 | Polling POST response | Accepts status 200 with any body | Also needs the body `ok` or `OK` | The protocol specifies `ok` and python-engineio sends `OK` |
 | Redirects | The browser follows them | End the session | A redirect can turn a POST into a GET, or send events to another server |
 | Polling batch size | Limits bytes | Also limits each POST to 16 packets | python-engineio rejects larger batches |
-| Polling GET | Decodes the whole response | Rejects a response over the packet limit | Bounds the queue behind a full receiver (A9) |
+| Polling GET | Decodes the whole response | Rejects a response over the byte or packet limit | Bounds memory and the queue behind a full receiver (A9) |
 | Session query | Copies the query and sets `sid` once connected | Reserves `EIO`, `transport` and `sid` even on the first request | A stale `sid` would address a different session |
 | A ping while a pong is unsent | Writes a pong for each ping | Keeps the one unsent pong | The server needs one pong per window (P5) |
 | A stalled manager | Never stalls | A manager that takes no message for a whole ping window times the session out | Bounded channels between the layers |
