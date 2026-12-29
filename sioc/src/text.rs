@@ -1,6 +1,8 @@
 //! The string operations of both packet codecs. Verus takes them as they are,
 //! so each only wraps the standard library.
 
+use std::borrow::Cow;
+
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use bytes::Bytes;
 #[cfg(verus_only)]
@@ -89,6 +91,36 @@ pub(crate) fn from_base64(text: &str) -> Option<Bytes> {
     BASE64_STANDARD.decode(text).ok().map(Bytes::from)
 }
 
+/// Replaces the escape of half a surrogate pair in JSON with that of U+FFFD.
+/// JavaScript sends one for a string cut inside an emoji, and `serde_json`
+/// reads no string that holds it.
+pub(crate) fn mend(json: &str) -> Cow<'_, str> {
+    let unit = |at: usize| {
+        let digits = json.get(at..at + 6)?.strip_prefix("\\u")?;
+        u16::from_str_radix(digits, 16).ok()
+    };
+    let mut out = String::new();
+    let (mut copied, mut at) = (0, 0);
+    while let Some(next) = json.get(at..).and_then(|rest| rest.find('\\')) {
+        at += next;
+        at += match (unit(at), unit(at + 6)) {
+            (Some(0xD800..=0xDBFF), Some(0xDC00..=0xDFFF)) => 12,
+            (Some(0xD800..=0xDFFF), _) => {
+                out.push_str(&json[copied..at]);
+                out.push_str("\\ufffd");
+                copied = at + 6;
+                6
+            }
+            _ => 2,
+        };
+    }
+    if copied == 0 {
+        return Cow::Borrowed(json);
+    }
+    out.push_str(&json[copied..]);
+    Cow::Owned(out)
+}
+
 /// Compares each function that the proofs trust with the definition in
 /// `spec/wire.rs`, written out by hand.
 #[cfg(test)]
@@ -110,6 +142,22 @@ mod tests {
             start = end;
         }
         texts
+    }
+
+    #[test]
+    fn half_a_surrogate_pair_becomes_the_replacement_character() {
+        for (json, mended) in [
+            (r#""\ud83d""#, r#""\ufffd""#),
+            (
+                r#""\uDE00\ud83d\ud83d\ude00\ud83dx""#,
+                r#""\ufffd\ufffd\ud83d\ude00\ufffdx""#,
+            ),
+            (r#""\\ud83d \n\u00e9""#, r#""\\ud83d \n\u00e9""#),
+            // Not JSON, which the reader refuses.
+            (r"\é\u\ud8", r"\é\u\ud8"),
+        ] {
+            assert_eq!(mend(json), mended);
+        }
     }
 
     fn until(text: &str, stops: impl Fn(char) -> bool) -> (String, Vec<char>) {

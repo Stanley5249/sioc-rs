@@ -72,6 +72,11 @@ test-all: (_nextest "--run-ignored all") _doctest
 [group("tests")]
 test-e2e: (_nextest "--run-ignored all -E 'test(/^e2e::/) | binary(pipelined_acks)'")
 
+# The parser comes with the socket.io package.
+[doc("Compare the decoder with socket.io-parser on every combination of packet parts.")]
+[group("tests")]
+test-differential: (_nextest "--run-ignored all -E 'test(/^parser::differential::/)'")
+
 # docs/spec.md lists what each part shows.
 [doc("Prove the code with Verus, and try every interleaving of two handles.")]
 [group("tests")]

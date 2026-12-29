@@ -54,10 +54,11 @@ A7 leaves the pace to the application. Behind a full receiver the queues fill up
 
 ## Differences from the documents
 
-- A polling response over the size or packet limit of [`ClientBuilder::http_client`](../sioc/src/client.rs) ends the session before any packet in that response is accepted (A9). The limits also apply to the handshake. A WebSocket message has the same size limit, the default of tungstenite, unless a custom connector changes it.
+- A polling response over the size or packet limit of [`ClientBuilder::http_client`](../sioc/src/client.rs) ends the session before any packet in that response is accepted (A9). The limits also apply to the handshake. A WebSocket message has the same size limit, unless a custom connector changes it.
 - The Engine.IO document pauses polling before it opens the WebSocket. This client probes first and pauses polling once the server answers, like the JavaScript client. Otherwise a proxy that blocks WebSocket would hold up every packet until the probe fails. P6 states what the pause is for.
 - The documents set no limit for attachments. A received packet with more than `MAX_ATTACHMENTS` ends the connection, because the limit bounds what a server can make the client hold.
 - An event from the server with a [reserved name](parity.md#manager-and-socketio-client) ends the connection, like in the JavaScript client. The documents only forbid clients to send one.
+- JavaScript can send half a surrogate pair, such as from a text cut inside an emoji, and Rust text cannot hold one. The client reads it as U+FFFD instead of ending the connection.
 - An event with an ack id must get a reply. Only the application can give one, so this client passes the id on and does not check that a reply follows.
 
 ## What each check covers
@@ -73,7 +74,7 @@ A7 leaves the pace to the application. Behind a full receiver the queues fill up
    - The packets: [`wire.rs`](../sioc/src/spec/wire.rs) gives the text of a Socket.IO packet. The encoder writes that text, the decoder reads it and refuses a reserved event name, and a theorem says that reading undoes writing.
    - The engine: [`engine.rs`](../sioc/src/spec/engine.rs) keeps a log of each channel and connection. At every step of both loops, what was read is with the manager or waits for room there, unless the manager is gone, and what was taken from the manager is with the server or waits in the [`Session`](../sioc/src/engine/session.rs), all in order. While the WebSocket loop waits, it flushes what the socket still holds.
 2. **Loom exhausts** the interleavings of the real core, its lock and its wakeups for up to two threads in [`wake.rs`](../sioc/src/manager/wake.rs).
-3. **Tests compare** the real driver and handles with the proved core, for every script of five actions, in [`conformance.rs`](../sioc/src/manager/conformance.rs). In [`faults.rs`](../sioc/tests/integration/e2e/faults.rs) a relay cuts, stalls and splits the connections to a real server, and the client must recover with A2, A5 and A7 intact. The other tests cover the public handles, time and real servers.
+3. **Tests compare** the real driver and handles with the proved core, for every script of five actions, in [`conformance.rs`](../sioc/src/manager/conformance.rs). In [`faults.rs`](../sioc/tests/integration/e2e/faults.rs) a relay cuts, stalls and splits the connections to a real server, and the client must recover with A2, A5 and A7 intact. In [`differential.rs`](../sioc/src/parser/differential.rs) the decoder reads every combination of packet parts like socket.io-parser, except for the differences listed there. The other tests cover the public handles, time and real servers.
 
 ## Assumptions
 

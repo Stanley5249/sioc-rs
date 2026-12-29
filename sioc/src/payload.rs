@@ -11,6 +11,7 @@ use crate::error::PayloadError;
 use crate::marker::{AckType, EventType};
 use crate::packet::DynEvent;
 use crate::parser::elements;
+use crate::text;
 
 /// Serializes a struct's fields as consecutive array elements. Derive it with
 /// `#[derive(SerializePayload)]`.
@@ -121,6 +122,7 @@ fn from_json<T: DeserializePayload>(
     json: &str,
     name: Option<&'static str>,
 ) -> Result<T, PayloadError> {
+    let json = &*text::mend(json);
     let mut deserializer = serde_json::Deserializer::from_str(json);
     let first = Fields(name, PhantomData)
         .deserialize(&mut deserializer)
@@ -264,6 +266,20 @@ mod tests {
             panic!("the second try must not count");
         };
         assert!(error.to_string().contains("first"), "{error}");
+    }
+
+    #[test]
+    fn a_text_cut_inside_an_emoji_still_reads() {
+        struct Text(String);
+        impl DeserializePayload for Text {
+            fn deserialize_payload<'de, S: SeqAccess<'de>>(seq: &mut S) -> Result<Self, S::Error> {
+                Ok(Text(seq.next_element()?.unwrap()))
+            }
+        }
+        let Ok(Text(text)) = from_json(r#"["a\ud83d"]"#, None) else {
+            panic!("serde_json refuses the escape");
+        };
+        assert_eq!(text, "a\u{fffd}");
     }
 
     #[test]

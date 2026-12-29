@@ -201,6 +201,22 @@ async fn a_failed_websocket_hands_over_all_it_read() {
     ));
 }
 
+/// `ws` sends a message as one frame, whatever its size.
+#[tokio::test]
+async fn a_websocket_frame_may_be_as_large_as_a_message() {
+    let (engine, mut server) = serve(handshake_packet(60_000, 60_000)).await;
+    let mut engine = engine.unwrap();
+    for (len, fits) in [(io::MAX_BODY, true), (io::MAX_BODY + 1, false)] {
+        let data = Bytes::from(vec![0; len]);
+        let send = server.send(Frame::Binary(data.clone()));
+        // Sending fails once the client gives up.
+        let (_, message) = tokio::join!(send, engine.server_rx.recv());
+        assert!(message == fits.then_some(ServerMessage::Binary(data)));
+    }
+    let error = engine.task.await.unwrap().unwrap_err();
+    assert_eq!(error, SessionError::Protocol("WebSocket message too large"));
+}
+
 /// The server may close the connection while the client still sends.
 #[test]
 fn sending_to_a_server_that_closed_is_no_protocol_error() {

@@ -247,6 +247,7 @@ impl From<tungstenite::Error> for SessionError {
             | tungstenite::Error::Protocol(ProtocolError::SendAfterClosing) => Self::PeerClosed,
             tungstenite::Error::Protocol(_) => Self::Protocol("invalid WebSocket traffic"),
             tungstenite::Error::Utf8(_) => Self::Protocol("invalid UTF-8 in a text frame"),
+            tungstenite::Error::Capacity(_) => Self::Protocol("WebSocket message too large"),
             tungstenite::Error::Io(error) => Self::Transport(error.kind()),
             _ => Self::Transport(io::ErrorKind::Other),
         }

@@ -6,6 +6,7 @@ use bytestring::ByteString;
 use futures_util::future::BoxFuture;
 use tokio::net::TcpStream;
 use tokio_tungstenite::MaybeTlsStream;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{self, Message as Frame, Utf8Bytes};
 use url::Url;
 #[cfg(verus_only)]
@@ -32,13 +33,16 @@ pub(crate) struct Connector(
 
 /// Connects with the TLS settings of the default `reqwest::Client`, so both
 /// transports trust the same servers, and disables Nagle's algorithm like
-/// `ws`.
+/// `ws`. Servers send a message as one frame, so both have the same limit.
 pub(crate) async fn connect(url: Url) -> tungstenite::Result<WebSocketStream> {
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(io::MAX_BODY))
+        .max_frame_size(Some(io::MAX_BODY));
     #[cfg(feature = "rustls-tls")]
     let connecting =
-        tokio_tungstenite::connect_async_tls_with_config(url, None, true, Some(rustls()?));
+        tokio_tungstenite::connect_async_tls_with_config(url, Some(config), true, Some(rustls()?));
     #[cfg(not(feature = "rustls-tls"))]
-    let connecting = tokio_tungstenite::connect_async_with_config(url, None, true);
+    let connecting = tokio_tungstenite::connect_async_with_config(url, Some(config), true);
     Ok(connecting.await?.0)
 }
 

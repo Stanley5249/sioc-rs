@@ -25,7 +25,7 @@ The [design](design.md) describes the result, and the [protocol comparison](pari
 ## Queues
 
 - Queue limits count entries, as discussed in [#12]. A shared byte budget would couple independent queues and still not bound a single read.
-- A polling response has its own limits. Bytes alone would let many short packets fill a much larger queue. The byte limit matches the default of tungstenite for a WebSocket message. Revisit both if a server needs larger responses.
+- A polling response has its own limits. Bytes alone would let many short packets fill a much larger queue. The byte limit matches the default of tungstenite for a WebSocket message. Its limit of 16 MiB for a frame is raised to the same, because servers send a message as one frame. Revisit them if a server needs larger messages.
 - A full receiver pauses reads, as discussed in [#37]. Ending its namespace, at once or after a time limit, would lose data to protect the application from its own pace.
 - Events and replies share one send buffer. A separate reply capacity in [#43] only made up for the polling order of the old actor.
 - A reconnection keeps the send slots of waiting packets. Releasing them would admit another buffer of events on each attempt.

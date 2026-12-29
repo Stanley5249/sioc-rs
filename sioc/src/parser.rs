@@ -295,7 +295,7 @@ fn decode(text: &ByteString) -> Result<Pending, SessionError> {
             };
             Decoded::Ack(id, ack)
         }
-        '4' => Decoded::ConnectError(serde_json::from_str(data.as_str())?),
+        '4' => Decoded::ConnectError(refusal(data.as_str())?),
         _ => return Err(protocol("unknown Socket.IO packet type")),
     };
     trace("received packet", text.as_str());
@@ -304,6 +304,12 @@ fn decode(text: &ByteString) -> Result<Pending, SessionError> {
         packet,
         remaining: attachments,
     })
+}
+
+/// The message may be any text, also one that JavaScript cut inside an emoji.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn refusal(data: &str) -> serde_json::Result<ConnectError> {
+    serde_json::from_str(&text::mend(data))
 }
 
 /// Only call this for a valid packet. Malformed text has no reliable header.
@@ -496,7 +502,7 @@ fn is_named(data: &str) -> bool {
 /// check of `reconstructPacket`, which JS runs only at the end.
 #[cfg_attr(verus_only, verus_verify(external_body), verus_spec(out => ensures out == wire::fits(data@, count as nat)))]
 fn fits(data: &str, count: usize) -> bool {
-    serde_json::from_str(data).is_ok_and(|value| slots_fit(&value, count))
+    serde_json::from_str(&text::mend(data)).is_ok_and(|value| slots_fit(&value, count))
 }
 
 fn slots_fit(value: &Value, count: usize) -> bool {
@@ -516,6 +522,9 @@ fn slots_fit(value: &Value, count: usize) -> bool {
 fn protocol(reason: &'static str) -> SessionError {
     SessionError::Protocol(reason)
 }
+
+#[cfg(test)]
+mod differential;
 
 #[cfg(test)]
 mod tests {
@@ -595,6 +604,7 @@ mod tests {
             (r#"4{"message":"no","data":1}"#, "no", Some(1)),
             (r#"4{"data":1}"#, "", Some(1)),
             (r#"4"no""#, "no", None),
+            (r#"4{"message":"\ud83d"}"#, "\u{fffd}", None),
         ] {
             let Ok(Some((_, Decoded::ConnectError(error)))) = Decoder::new().add(text(packet))
             else {

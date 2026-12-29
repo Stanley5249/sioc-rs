@@ -195,7 +195,7 @@ impl ClientBuilder {
     }
 
     /// Sets how WebSocket connections open, for example with custom TLS or
-    /// headers.
+    /// headers. The default takes messages and frames of up to 64 MiB.
     pub fn websocket_connector<F>(
         mut self,
         connect: impl Fn(Url) -> F + Send + Sync + 'static,

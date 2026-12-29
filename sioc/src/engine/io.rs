@@ -194,8 +194,8 @@ pub(crate) struct Answer {
     pub body: Bytes,
 }
 
-/// The default of tungstenite for a message (A9).
-const MAX_BODY: usize = 64 << 20;
+/// The size of a polling response or a WebSocket message (A9).
+pub(super) const MAX_BODY: usize = 64 << 20;
 
 async fn answer(request: reqwest::RequestBuilder) -> Result<Answer, SessionError> {
     let (client, request) = request.build_split();
