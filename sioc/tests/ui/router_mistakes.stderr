@@ -1,0 +1,23 @@
+error[E0080]: evaluation panicked: an earlier variant receives the event of this one
+ --> tests/ui/router_mistakes.rs:9:5
+  |
+9 |     Again(Event<Ping>),
+  |     ^^^^^ evaluation of `_` failed here
+
+error[E0277]: a router variant cannot hold `Ping`
+  --> tests/ui/router_mistakes.rs:14:10
+   |
+14 |     Ping(Ping),
+   |          ^^^^ unsatisfied trait bound
+   |
+help: the trait `EventHandler` is not implemented for `Ping`
+  --> tests/ui/router_mistakes.rs:4:1
+   |
+ 4 | struct Ping;
+   | ^^^^^^^^^^^
+   = note: wrap an event type in `Event`, such as `Event<Ping>`
+help: the trait `EventHandler` is implemented for `sioc::event::Event<E>`
+  --> src/event.rs
+   |
+   | impl<E: EventType> EventHandler for Event<E> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

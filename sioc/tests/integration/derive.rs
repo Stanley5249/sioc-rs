@@ -1,6 +1,10 @@
 //! The derives' wire format, policies, and compile errors.
 
+use std::collections::BTreeSet;
+use std::marker::PhantomData;
+
 use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sioc::error::EventError;
 use sioc::prelude::*;
@@ -8,7 +12,7 @@ use sioc::prelude::*;
 #[derive(Debug, PartialEq, EventType, SerializePayload, DeserializePayload)]
 struct Hello;
 
-#[derive(Debug, PartialEq, EventType, SerializePayload, DeserializePayload)]
+#[derive(Clone, Debug, PartialEq, EventType, SerializePayload, DeserializePayload)]
 struct Moved(i32, i32);
 
 #[derive(Debug, PartialEq, EventType, SerializePayload, DeserializePayload)]
@@ -22,7 +26,28 @@ struct JoinRoom {
 struct Renamed(u32);
 
 #[derive(Debug, PartialEq, EventType, SerializePayload, DeserializePayload)]
-struct Generic<T: serde::Serialize + serde::de::DeserializeOwned>(T);
+struct Generic<T>(T);
+
+#[derive(Debug, PartialEq, EventType, SerializePayload, DeserializePayload)]
+struct Spread<T: Ord>(PhantomData<Hello>, #[sioc(flatten)] BTreeSet<T>);
+
+#[derive(Debug, PartialEq, EventType, SerializePayload, DeserializePayload)]
+struct Paged<T> {
+    page: T,
+    #[sioc(default)]
+    size: u32,
+    #[sioc(default)]
+    after: Option<String>,
+}
+
+#[derive(
+    Debug, PartialEq, Serialize, Deserialize, EventType, SerializePayload, DeserializePayload,
+)]
+#[serde(rename_all = "camelCase")]
+#[sioc(object, strict)]
+struct Profile<T> {
+    user_name: T,
+}
 
 #[derive(Debug, PartialEq, EventType, SerializePayload, DeserializePayload)]
 #[sioc(strict)]
@@ -57,6 +82,11 @@ enum Router {
     Upload(Event<Upload>),
 }
 
+#[derive(Clone, EventRouter)]
+enum Plain {
+    Moved(Event<Moved>),
+}
+
 #[derive(Debug, EventRouter)]
 enum GenericRouter<E: EventType + DeserializePayload> {
     Error(Event<E>),
@@ -88,6 +118,13 @@ fn events_are_named_arrays_of_their_fields() {
     round_trip(&Renamed(7), r#"["custom:event",7]"#);
     round_trip(&Generic(true), r#"["generic",true]"#);
     round_trip(
+        &Spread(PhantomData, [2, 1].into()),
+        r#"["spread",null,1,2]"#,
+    );
+    let user_name = "ann".to_owned();
+    round_trip(&Profile { user_name }, r#"["profile",{"userName":"ann"}]"#);
+    assert!(event_from_json::<Profile<String>>(r#"["profile",{"userName":"ann"},1]"#).is_err());
+    round_trip(
         &Tagged {
             id: "s".into(),
             tags: vec![json!(1), json!("x")],
@@ -112,10 +149,20 @@ fn trailing_elements_fail_only_when_strict() {
 }
 
 #[test]
+fn default_fields_may_be_missing_at_the_end() {
+    for (json, size) in [(r#"["paged",7]"#, 0), (r#"["paged",7,20]"#, 20)] {
+        let paged = event_from_json::<Paged<u8>>(json).unwrap();
+        assert_eq!((paged.page, paged.size, paged.after), (7, size, None));
+    }
+    assert!(event_from_json::<Paged<u8>>(r#"["paged"]"#).is_err());
+    assert!(event_from_json::<Paged<u8>>(r#"["paged",7,"x"]"#).is_err());
+}
+
+#[test]
 fn acks_are_bare_arrays_of_their_fields() {
     assert_eq!(ack_to_json(&Saved { ok: true, id: 7 }).unwrap(), "[true,7]");
     let error = ack_from_json::<Saved>("[true]").unwrap_err().to_string();
-    assert!(error.contains("invalid length 1"), "{error}");
+    assert!(error.contains("missing field `id`"), "{error}");
     let error = event_from_json::<Moved>(r#"["moved",1,"x"]"#)
         .unwrap_err()
         .to_string();
@@ -144,8 +191,11 @@ fn routers_dispatch_by_name() {
             ..
         }))
     ));
+    let moved = event(r#"["moved",1,2]"#);
+    let Plain::Moved(copy) = Plain::try_from(moved.clone()).unwrap().clone();
+    assert_eq!(copy.payload, Moved(1, 2));
     assert!(matches!(
-        GenericRouter::<Moved>::try_from(event(r#"["moved",1,2]"#)),
+        GenericRouter::<Moved>::try_from(moved),
         Ok(GenericRouter::Error(Event {
             payload: Moved(1, 2),
             ..

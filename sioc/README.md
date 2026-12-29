@@ -109,6 +109,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 An ack timeout leaves the event queued if the client has yet to send it, so retrying may repeat the operation. Only `AckError::NotSent` tells that the event never left.
 
+### Send an object
+
+JavaScript applications often send one object instead of several arguments. Add `#[sioc(object)]` and derive serde's traits on the same struct.
+
+```rust
+use sioc::prelude::*;
+
+#[derive(serde::Serialize, EventType, SerializePayload)]
+#[serde(rename_all = "camelCase")]
+#[sioc(object)]
+struct Join { user_name: String }
+
+let event = Join { user_name: "ann".into() };
+assert_eq!(event_to_json(&event).unwrap(), r#"["join",{"userName":"ann"}]"#);
+```
+
+The [attribute reference](https://docs.rs/sioc-macros) lists the other options, such as optional trailing arguments.
+
 ### Reply to a server event
 
 When the server calls `socket.emit("ready", callback)`, the client receives an `Event<Ready>` with an `AckId<Answer>`. Pass that ID to `acknowledge` so the server can match the reply to the request.

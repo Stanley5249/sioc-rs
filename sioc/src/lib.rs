@@ -51,6 +51,8 @@ pub const SOCKET_IO_VERSION: &str = "5";
 #[doc(hidden)]
 pub mod __private {
     pub use serde;
+
+    pub use crate::parser::contains;
 }
 
 /// The common imports.

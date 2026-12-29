@@ -111,6 +111,21 @@ pub struct Event<E: EventType> {
     pub attachments: <E::Binary as BinaryMarker>::Attachments,
 }
 
+/// An event with an ack has no copy, because its id answers only once.
+impl<E: EventType + Clone> Clone for Event<E>
+where
+    <E::Ack as AckMarker>::Id: Clone,
+    <E::Binary as BinaryMarker>::Attachments: Clone,
+{
+    fn clone(&self) -> Self {
+        Self {
+            payload: self.payload.clone(),
+            id: self.id.clone(),
+            attachments: self.attachments.clone(),
+        }
+    }
+}
+
 impl<E: EventType + std::fmt::Debug> std::fmt::Debug for Event<E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Event")
@@ -131,6 +146,10 @@ impl<E: EventType + DeserializePayload> TryFrom<DynEvent> for Event<E> {
 
 /// Builds a router variant from its parsed arguments. The `EventRouter`
 /// derive uses it, so a variant may hold an [`Event`] or a custom type.
+#[diagnostic::on_unimplemented(
+    message = "a router variant cannot hold `{Self}`",
+    note = "wrap an event type in `Event`, such as `Event<{Self}>`"
+)]
 pub trait EventHandler: Sized {
     /// The event type the variant receives.
     type Payload: EventType;

@@ -418,15 +418,21 @@ pub(crate) const RESERVED: [&str; 6] = [
 /// name.
 #[cfg_attr(verus_only, verus_spec(out => ensures out <==> exists|i| 0 <= i < 6 && #[trigger] RESERVED@[i]@ == name@))]
 pub(crate) const fn is_reserved(name: &str) -> bool {
+    contains(&RESERVED, name)
+}
+
+/// Whether `names` holds `name`, also at compile time.
+#[cfg_attr(verus_only, verus_spec(out => ensures out <==> exists|i| 0 <= i < names@.len() && #[trigger] names@[i]@ == name@))]
+pub const fn contains(names: &[&str], name: &str) -> bool {
     let mut at = 0;
     #[cfg_attr(verus_only, verus_spec(
-        invariant at <= 6, forall|i| 0 <= i < at ==> #[trigger] RESERVED@[i]@ != name@,
-        decreases 6 - at,
+        invariant at <= names@.len(), forall|i| 0 <= i < at ==> #[trigger] names@[i]@ != name@,
+        decreases names@.len() - at,
     ))]
-    while at < RESERVED.len() {
-        if same(RESERVED[at].as_bytes(), name.as_bytes()) {
+    while at < names.len() {
+        if same(names[at].as_bytes(), name.as_bytes()) {
             proof! {
-                vstd::utf8::encode_utf8_decode_utf8(RESERVED@[at as int]@);
+                vstd::utf8::encode_utf8_decode_utf8(names@[at as int]@);
                 vstd::utf8::encode_utf8_decode_utf8(name@);
             }
             return true;

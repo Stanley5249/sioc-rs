@@ -155,6 +155,10 @@ impl BinaryMarker for NoBinary {
 /// add `SerializePayload` to emit it or `DeserializePayload` to receive it.
 ///
 /// See [Typed events and acks](../index.html#typed-events-and-acks).
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not an event",
+    note = "derive `EventType`, and `SerializePayload` or `DeserializePayload` for its direction"
+)]
 pub trait EventType: Sized {
     /// The event name, the first element of the JSON array on the wire.
     const NAME: &'static str;
@@ -176,6 +180,10 @@ pub trait EventType: Sized {
 /// assert_eq!(ack_to_json(&()).unwrap(), "[]");
 /// assert_eq!(ack_to_json(&SaveAck { ok: true, id: 7 }).unwrap(), "[true,7]");
 /// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not an ack",
+    note = "derive `AckType`, and `SerializePayload` or `DeserializePayload` for its direction"
+)]
 pub trait AckType: Sized {
     /// [`NoBinary`] or [`HasBinary`].
     type Binary: BinaryMarker;

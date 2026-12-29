@@ -18,7 +18,7 @@ pub const MAX_ATTACHMENTS: usize = 10;
 
 /// A field that stands for an attachment, from [`AttachmentsBuilder::attach`]
 /// or a received payload.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(not(verus_only), derive(Serialize, Deserialize))]
 #[cfg_attr(verus_only, verus_verify)]
 pub struct Placeholder {

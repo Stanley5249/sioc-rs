@@ -1,7 +1,7 @@
 use darling::FromDeriveInput;
 use darling::util::{Shape, ShapeSet};
 use proc_macro2::TokenStream;
-use quote::quote;
+use quote::{quote, quote_spanned};
 
 use crate::attrs::SiocInput;
 
@@ -44,9 +44,25 @@ pub fn expand(input: &syn::DeriveInput) -> darling::Result<TokenStream> {
         let name = name(ty);
         quote!(Self::#variant(_) => #name,)
     });
+    // A name can depend on a type parameter, which a constant cannot.
+    let checks = variants
+        .iter()
+        .enumerate()
+        .filter(|_| input.generics.params.is_empty())
+        .map(|(i, (variant, ty))| {
+            let (name, earlier) = (name(ty), variants[..i].iter().map(|(_, ty)| name(ty)));
+            quote_spanned! {variant.span()=>
+                const _: () = ::std::assert!(
+                    !::sioc::__private::contains(&[#(#earlier),*], #name),
+                    "an earlier variant receives the event of this one"
+                );
+            }
+        });
     let (impl_generics, type_generics, where_clause) = input.generics.split_for_impl();
 
     Ok(quote! {
+        #(#checks)*
+
         impl #impl_generics ::sioc::prelude::EventRouter for #ident #type_generics #where_clause {
             fn name(&self) -> &'static str {
                 match self {
