@@ -55,7 +55,8 @@ Not implemented: WebTransport, `rememberUpgrade`, and `tryAllTransports`.
 
 | Behavior | engine.io-client | sioc | Reason |
 | --- | --- | --- | --- |
-| Polling POST response | Accepts a successful HTTP request | Accepts only the body `ok` or `OK` | The protocol specifies `ok` and python-engineio sends `OK` |
+| Polling POST response | Accepts status 200 with any body | Also needs the body `ok` or `OK` | The protocol specifies `ok` and python-engineio sends `OK` |
+| Redirects | The browser follows them | End the session | A redirect can turn a POST into a GET, or send events to another server |
 | Polling batch size | Limits bytes | Also limits each POST to 16 packets | python-engineio rejects larger batches |
 | Polling GET | Decodes the whole response | Rejects a response over the packet limit | Bounds the queue behind a full receiver (A9) |
 | Session query | Copies the query and sets `sid` once connected | Reserves `EIO`, `transport` and `sid` even on the first request | A stale `sid` would address a different session |

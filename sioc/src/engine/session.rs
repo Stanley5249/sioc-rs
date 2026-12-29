@@ -16,7 +16,7 @@ use {
     vstd::prelude::*,
 };
 
-use super::io::Ports;
+use super::io::{Answer, Ports};
 use super::packet::{Handshake, Packet, encode_payload};
 use super::{ClientMessage, ServerMessage, io};
 use crate::error::{SessionError, TerminalError};
@@ -541,19 +541,23 @@ impl Session {
         body
     }
 
-    /// The receipt that the server gave by taking the last of the outbox.
+    /// The receipt that the server gave by taking the last of the outbox, or an
+    /// error if the answer does not show that it did.
     #[cfg_attr(verus_only, verus_spec(out =>
         requires old(self).wf(),
         ensures
             final(self).wf(), final(self).reads_like(*old(self)),
-            final(self).packs(),
+            out is Ok ==> answer.takes(),
+            out is Err ==> *final(self) == *old(self),
+            out is Ok ==> final(self).packs(),
             final(self).unsent().len() <= old(self).unsent().len(),
-            out is Some ==> final(self).unsent().len() == 0,
-            final(self).log() == (Log { out: old(self).log().out + asked(out), ..old(self).log() }),
+            out matches Ok(Some(_)) ==> final(self).unsent().len() == 0,
+            out matches Ok(receipt) ==> final(self).log() == (Log { out: old(self).log().out + asked(receipt), ..old(self).log() }),
             final(self).is_open() == old(self).is_open() && final(self).closed() == old(self).closed(),
             old(self).unsent().len() == 0 ==> final(self).unsent().len() == 0,
     ))]
-    pub(crate) fn posted(&mut self) -> Option<u64> {
+    pub(crate) fn posted(&mut self, answer: Answer) -> Result<Option<u64>, SessionError> {
+        answer.accept()?;
         let receipt = match self.outbox.is_empty() {
             true => self.receipt.take(),
             false => None,
@@ -563,7 +567,7 @@ impl Session {
             assert(next + self.unsent() =~= wire(self.log@.work));
             self.log@ = Log { out: next, ..self.log@ };
         }
-        receipt
+        Ok(receipt)
     }
 
     /// Waits for room, for the ping deadline, and as the caller allows.

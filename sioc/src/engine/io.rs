@@ -182,13 +182,32 @@ impl Ports {
 
 } // verus!
 
-async fn answer(request: reqwest::RequestBuilder) -> Result<Bytes, SessionError> {
-    Ok(request.send().await?.error_for_status()?.bytes().await?)
+/// What came back for a request, before [`Answer::body`] decides whether the
+/// Engine.IO server sent it.
+#[cfg_attr(verus_only, verus_verify)]
+pub(crate) struct Answer {
+    pub status: u16,
+    /// The HTTP client followed a redirect, so the answer is to another
+    /// request.
+    pub redirected: bool,
+    pub body: Bytes,
+}
+
+async fn answer(request: reqwest::RequestBuilder) -> Result<Answer, SessionError> {
+    let (client, request) = request.build_split();
+    let request = request?;
+    let url = request.url().clone();
+    let response = client.execute(request).await?;
+    Ok(Answer {
+        status: response.status().as_u16(),
+        redirected: *response.url() != url,
+        body: response.bytes().await?,
+    })
 }
 
 /// Opens a polling session.
 #[cfg_attr(verus_only, verus_verify(external_body))]
-pub(crate) async fn get(config: &Config) -> Result<Bytes, SessionError> {
+pub(crate) async fn get(config: &Config) -> Result<Answer, SessionError> {
     answer(config.http.get(config.url(Transport::Polling, None)?)).await
 }
 
@@ -202,10 +221,10 @@ pub(crate) struct Http {
 
 #[cfg_attr(verus_only, verus_verify)]
 pub(crate) enum Polled {
-    Got(Result<Bytes, SessionError>),
+    Got(Result<Answer, SessionError>),
     /// The manager has nothing more to send now.
     Idle,
-    Posted(Result<Bytes, SessionError>),
+    Posted(Result<Answer, SessionError>),
     Probed(Result<Socket, SessionError>),
     Signal(Signal),
 }
@@ -268,7 +287,7 @@ impl Http {
     #[cfg_attr(verus_only, verus_spec(out => ensures
         final(ports).signalled(*old(ports), *wants, match out { Polled::Signal(signal) => Some(signal), _ => None }),
         posted(*final(self)) == posted(*old(self)),
-        got(*final(self)) == match out { Polled::Got(Ok(body)) => got(*old(self)).push(body), _ => got(*old(self)) },
+        got(*final(self)) == match out { Polled::Got(Ok(answer)) => got(*old(self)).push(answer.body), _ => got(*old(self)) },
         probing(*final(self)) == (probing(*old(self)) && !(out is Probed)), out is Probed ==> probing(*old(self)),
         getting(*final(self)) == (getting(*old(self)) && !(out is Got)), out is Got ==> getting(*old(self)),
         posting(*final(self)) == (posting(*old(self)) && !(out is Posted)), out is Posted ==> posting(*old(self)),

@@ -768,16 +768,19 @@ async fn the_builder_configures_handshakes_and_failures_hide_the_url() {
         (Transport::Polling, 401, TerminalError::HttpStatus(401)),
         (Transport::WebSocket, 503, TerminalError::HttpStatus(503)),
         (Transport::Polling, 0, TerminalError::HandshakeTimeout),
+        // The default client follows no redirect.
+        (Transport::Polling, 302, TerminalError::HttpStatus(302)),
     ] {
         let limit = Duration::from_millis(if status == 0 { 500 } else { 20_000 });
-        let client = ClientBuilder::new(url.parse().unwrap())
+        let mut builder = ClientBuilder::new(url.parse().unwrap())
             .path("custom/")
             .transport(transport)
-            .http_client(http.clone())
             .timeout(Some(limit))
-            .reconnection(None)
-            .open()
-            .unwrap();
+            .reconnection(None);
+        if status != 302 {
+            builder = builder.http_client(http.clone());
+        }
+        let client = builder.open().unwrap();
         let (_tx, mut rx) = client.connect("/").unwrap();
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut buf = [0; 2048];
@@ -785,10 +788,11 @@ async fn the_builder_configures_handshakes_and_failures_hide_the_url() {
         let request = String::from_utf8_lossy(&buf[..len]);
         assert!(request.starts_with("GET /custom/?token=private&"));
         let agent = request.contains("user-agent: custom");
-        assert_eq!(agent, transport == Transport::Polling);
+        assert_eq!(agent, transport == Transport::Polling && status != 302);
         if status != 0 {
-            let response =
-                format!("HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let response = format!(
+                "HTTP/1.1 {status} Test\r\nLocation: /\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
             stream.write_all(response.as_bytes()).await.unwrap();
         }
         assert!(within(rx.recv()).await.is_none());

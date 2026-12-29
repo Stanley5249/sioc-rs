@@ -151,7 +151,10 @@ impl ClientBuilder {
         Self {
             url,
             path: "socket.io/".to_owned(),
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("the default TLS backend starts"),
             connector: Connector(Box::new(|url| engine::connect(url).boxed())),
             transport: Transport::default(),
             channels: ChannelConfig::default(),
@@ -167,8 +170,10 @@ impl ClientBuilder {
         self
     }
 
-    /// Sets the HTTP client for polling. Closing a polling session waits for
-    /// the server to answer the Close request, up to 30 seconds.
+    /// Sets the HTTP client for polling. A redirect ends the session, so turn
+    /// off redirects to keep events from reaching another server. Closing a
+    /// polling session waits for the server to answer the Close request, up to
+    /// 30 seconds.
     pub fn http_client(mut self, client: reqwest::Client) -> Self {
         self.http = client;
         self

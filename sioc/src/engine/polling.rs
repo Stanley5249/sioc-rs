@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use bytestring::ByteString;
 #[cfg(verus_only)]
 use {
@@ -12,13 +13,58 @@ use {
     vstd::prelude::*,
 };
 
-use super::io::{self, Http, Polled, Ports, Socket};
+use super::io::{self, Answer, Http, Polled, Ports, Socket};
 use super::packet::{Handshake, MAX_BATCH, Packet, unpack};
 #[cfg(verus_only)]
 use super::session::Out;
 use super::session::{Session, Wants};
 use super::{Config, websocket};
-use crate::error::SessionError;
+use crate::error::{SessionError, TerminalError};
+
+#[cfg(verus_only)]
+verus! {
+
+impl Answer {
+    /// The server that was asked sent it.
+    pub(crate) open spec fn valid(self) -> bool {
+        self.status == 200 && !self.redirected
+    }
+
+    /// The server processed the POST that it answers (C1).
+    pub(crate) open spec fn takes(self) -> bool {
+        self.valid() && (decoded(self.body) == "ok"@ || decoded(self.body) == "OK"@)
+    }
+}
+
+} // verus!
+
+#[cfg_attr(verus_only, verus_verify)]
+impl Answer {
+    /// The body, unless something other than the Engine.IO server answered.
+    #[cfg_attr(verus_only, verus_spec(out => ensures
+        out is Ok <==> self.valid(),
+        out is Ok ==> out->Ok_0 == self.body,
+    ))]
+    fn body(self) -> Result<Bytes, SessionError> {
+        if self.redirected {
+            Err(SessionError::Protocol("the server redirected a request"))
+        } else if self.status != 200 {
+            Err(TerminalError::HttpStatus(self.status).into())
+        } else {
+            Ok(self.body)
+        }
+    }
+
+    /// Whether the server processed a POST (C1).
+    #[cfg_attr(verus_only, verus_spec(out => ensures out is Ok ==> self.takes()))]
+    pub(super) fn accept(self) -> Result<(), SessionError> {
+        // python-engineio sends uppercase OK.
+        match ByteString::try_from(self.body()?) {
+            Ok(text) if text.as_str() == "ok" || text.as_str() == "OK" => Ok(()),
+            _ => Err(SessionError::Protocol("unexpected polling response")),
+        }
+    }
+}
 
 /// Sends the first GET. The server may batch packets after Open, which the
 /// session delivers first.
@@ -26,7 +72,7 @@ use crate::error::SessionError;
 pub(super) async fn handshake(
     config: &Config,
 ) -> Result<(Handshake, VecDeque<Packet>), SessionError> {
-    let mut packets = unpack(io::get(config).await?)?;
+    let mut packets = unpack(io::get(config).await?.body()?)?;
     let Some(Packet::Open(handshake)) = packets.pop_front() else {
         return Err(SessionError::Protocol("expected an Open packet"));
     };
@@ -140,8 +186,8 @@ async fn poll(
         }
         match http.next(ports, &polling.wants()).await {
             Polled::Signal(signal) => polling.session.on_signal(signal)?,
-            Polled::Got(body) => {
-                let body = body?;
+            Polled::Got(answer) => {
+                let body = answer?.body()?;
                 polling.getting = false;
                 polling.unread = unpack(body)?;
                 proof! {
@@ -164,14 +210,9 @@ async fn poll(
                 http.post(body);
             }
             Polled::Posted(answer) => {
-                // python-engineio sends uppercase OK.
-                let answer = ByteString::try_from(answer?).unwrap_or_default();
-                if answer.as_str() != "ok" && answer.as_str() != "OK" {
-                    return Err(SessionError::Protocol("unexpected polling response"));
-                }
-                polling.posting = false;
                 proof_decl! { let ghost before = polling.session.log().out; }
-                let receipt = polling.session.posted();
+                let receipt = polling.session.posted(answer?)?;
+                polling.posting = false;
                 proof! {
                     assert(before + seq![] =~= before);
                     if receipt is Some {
@@ -372,8 +413,13 @@ mod tests {
     }
 
     async fn answer(socket: &mut TcpStream, body: &str) {
-        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
-        socket.write_all((head + body).as_bytes()).await.unwrap();
+        respond(socket, "200 OK", body).await;
+    }
+
+    async fn respond(socket: &mut TcpStream, status: &str, body: &str) {
+        let len = body.len();
+        let text = format!("HTTP/1.1 {status}\r\nContent-Length: {len}\r\n\r\n{body}");
+        socket.write_all(text.as_bytes()).await.unwrap();
     }
 
     #[tokio::test]
@@ -434,17 +480,35 @@ mod tests {
     #[tokio::test]
     async fn a_post_needs_the_answer_ok() {
         // python-engineio answers in uppercase.
-        for (body, accepted) in [("ok", true), ("OK", true), ("", false), ("6", false)] {
+        for (status, body, accepted) in [
+            ("200 OK", "ok", true),
+            ("200 OK", "OK", true),
+            ("200 OK", "", false),
+            ("200 OK", "6", false),
+            ("202 Accepted", "ok", false),
+            ("302 Found", "ok", false),
+            (
+                "302 Found\r\nConnection: close\r\nLocation: /other",
+                "",
+                false,
+            ),
+        ] {
             let (rig, session) = rig(70_000, false, &["first", "second"]).await;
             let server = async {
                 drop(rig.client_tx);
                 let mut socket = accept(&rig.listener, "POST").await;
                 expect_post(&mut socket, "1").await;
-                answer(&mut socket, body).await;
+                respond(&mut socket, status, body).await;
+                if status.contains("Location") {
+                    // This client follows redirects, and the other page says
+                    // ok.
+                    drop(socket);
+                    let mut socket = accept(&rig.listener, "GET").await;
+                    answer(&mut socket, "ok").await;
+                }
             };
             let (out, ()) = tokio::join!(session, server);
-            assert_eq!(out.is_ok(), accepted, "{body:?}");
-            assert!(matches!(out, Ok(()) | Err(SessionError::Protocol(_))));
+            assert_eq!(out.is_ok(), accepted, "{status} {body:?}");
         }
     }
 
