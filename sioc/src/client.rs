@@ -54,7 +54,6 @@ macro_rules! change {
 /// do not bound bytes or the number of submitted requests awaiting an ack.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(verus_only, verus_verify)]
-#[non_exhaustive]
 pub struct ChannelConfig {
     /// Each queue between the engine and manager. A client packet occupies
     /// one slot with its attachments. Each server attachment uses its own slot.
@@ -87,8 +86,17 @@ impl From<usize> for ChannelConfig {
 /// Attempt `n` waits `delay * 2^n`, moved up or down by a random share of up
 /// to `randomization_factor` of itself, and capped at `delay_max`. The count
 /// restarts after each successful handshake.
+///
+/// ```rust
+/// use sioc::prelude::*;
+///
+/// let reconnection = ReconnectionConfig {
+///     attempts: Some(5),
+///     ..Default::default()
+/// };
+/// # let _ = reconnection;
+/// ```
 #[derive(Clone, Copy, Debug)]
-#[non_exhaustive]
 pub struct ReconnectionConfig {
     /// Attempts before giving up, or `None` for no limit (default: `None`).
     pub attempts: Option<u32>,

@@ -21,7 +21,7 @@
 
 - Each public item has one public path, and `prelude` is the only other re-export. `Result` and `Error` stay out of `prelude`, so they do not shadow `std`.
 - Make an item public only for callers outside the workspace, such as users, derive expansions, and implementations of public traits.
-- Public error enums are `#[non_exhaustive]`, and so is a configuration type likely to grow. A type that mirrors a fixed protocol set, such as a packet, stays exhaustive.
+- Public error enums are `#[non_exhaustive]`. A type that mirrors a fixed protocol set, such as a packet, stays exhaustive. So does a configuration struct, because callers write `..Default::default()`, which keeps working when a field is added.
 
 ## Style
 

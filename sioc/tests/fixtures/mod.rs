@@ -65,9 +65,11 @@ impl Server {
     /// Opens a client that reconnects after 50 milliseconds, to keep the
     /// reconnection tests short.
     pub fn client(&self, transport: Transport, capacity: usize) -> Client {
-        let mut reconnection = ReconnectionConfig::default();
-        reconnection.delay = Duration::from_millis(50);
-        reconnection.delay_max = Duration::from_millis(50);
+        let reconnection = ReconnectionConfig {
+            delay: Duration::from_millis(50),
+            delay_max: Duration::from_millis(50),
+            ..Default::default()
+        };
         ClientBuilder::new(self.url.clone())
             .transport(transport)
             .channels(capacity)

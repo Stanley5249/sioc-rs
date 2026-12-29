@@ -6,17 +6,16 @@ It connects to Socket.IO 3.x and 4.x servers over HTTP long-polling or WebSocket
 
 ## First connection
 
-This example uses `url` and `tokio` with Tokio's `macros` and `rt-multi-thread` features.
+This example uses `tokio` with Tokio's `macros` and `rt-multi-thread` features.
 
 `client.socket().connect()?` selects the default namespace `/`. Use `client.connect("/chat")?` for a named namespace. Namespaces share one connection. The client reconnects with backoff by default. This example disables retries so you can inspect a failed attempt.
 
 ```rust,no_run
 use sioc::prelude::*;
-use url::Url;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let client = ClientBuilder::new(Url::parse("http://localhost:3000")?)
+    let client = ClientBuilder::new("http://localhost:3000".parse()?)
         .reconnection(None)
         .open()?;
     let (client_tx, mut server_rx) = client.socket().connect()?;

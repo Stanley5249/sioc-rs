@@ -7,11 +7,9 @@ license.workspace = true
 publish = false
 
 [dependencies]
-bytes.workspace = true
 sioc.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
-url.workspace = true
 
 [[example]]
 name = "quick_start"

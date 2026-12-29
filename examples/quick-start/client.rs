@@ -8,10 +8,8 @@
 use std::error::Error;
 use std::time::Duration;
 
-use bytes::Bytes;
 use sioc::prelude::*;
 use tracing_subscriber::EnvFilter;
-use url::Url;
 
 /// Asks the server to join a chat room, answered by a [`RoomInfo`] ack.
 #[derive(Debug, EventType, SerializePayload)]
@@ -78,9 +76,7 @@ enum ChatEvent {
 }
 
 async fn run() -> Result<(), Box<dyn Error>> {
-    let url = Url::parse("http://127.0.0.1:3000")?;
-
-    let client = ClientBuilder::new(url).open()?;
+    let client = ClientBuilder::new("http://127.0.0.1:3000".parse()?).open()?;
     let (tx, mut rx) = client.connect("/")?;
 
     let room = "rust".to_string();
@@ -99,10 +95,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
     println!("client <- ack       join: {members} members");
 
-    let png = Bytes::from_static(b"\x89PNG\r\n\x1a\n");
+    let png = b"\x89PNG\r\n\x1a\n".to_vec();
     tx.emit(|a: &mut AttachmentsBuilder| Image {
         name: "crab.png".into(),
-        data: a.attach(png), // slot 0
+        data: a.attach(png.into()), // slot 0
     })
     .await?;
 

@@ -159,9 +159,11 @@ async fn read(mut rx: SocketReceiver, mut rng: Rng) -> usize {
 /// Returns how often the namespaces connected and how many marks got lost.
 async fn scenario(server: &Url, transport: Transport, seed: u64) -> (usize, usize) {
     let relay = Relay::start(server, seed).await;
-    let mut reconnection = ReconnectionConfig::default();
-    reconnection.delay = Duration::from_millis(20);
-    reconnection.delay_max = Duration::from_millis(20);
+    let reconnection = ReconnectionConfig {
+        delay: Duration::from_millis(20),
+        delay_max: Duration::from_millis(20),
+        ..Default::default()
+    };
     let client = ClientBuilder::new(relay.url.clone())
         .transport(transport)
         .channels(4)

@@ -1142,11 +1142,9 @@ dependencies = [
 name = "quick-start"
 version = "0.1.0"
 dependencies = [
- "bytes",
  "sioc",
  "tokio",
  "tracing-subscriber",
- "url",
 ]
 
 [[package]]
