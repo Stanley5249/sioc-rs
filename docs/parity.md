@@ -29,7 +29,7 @@ Not implemented: `volatile`, `compress`, the `retries` and `ackTimeout` options,
 | Connection errors | `"connect_error"` and `"reconnect_error"` events | Each attempt is logged. `CloseReason` tells whether the server refused the namespace or the connection failed for good | One reason per socket, without an error queue |
 | Namespace names | Passes the name to the encoder | Requires a leading slash and rejects delimiters (C4) | A comma ends the name, U+001E separates polling packets and python-socketio strips everything from `?` onward |
 | Auth | Sends any value. A non-object can close the connection | Must serialize to a JSON object, or `connect` fails | Fails early instead of losing the connection (C4) |
-| An event before the server's CONNECT | Held in `receiveBuffer` | Ignored | Servers send nothing before CONNECT |
+| An event before the server's CONNECT | Held in `receiveBuffer` | Held until CONNECT, up to 64 per namespace, unless a previous socket could still have events in flight | Python can emit during the connect handler |
 | An ack that cannot come | Fails only with a timeout, or when the connection drops | Also tells an event that never left, as `AckError::NotSent`, from one that did, as `Lost` | Only the first is safe to send again (A5) |
 | Ack timeout | Removes the buffered event | Stops waiting for the reply. The event may still be delivered | The sender already accepted the event, so retrying can duplicate it |
 | Binary placeholders | Builds placeholders from the actual binary values | Checks indices before sending or collecting attachments | Rust callers can construct raw packets or reuse a placeholder |

@@ -52,6 +52,10 @@ C3 cannot cover packets that crossed the server's notice on their way. A Node se
 
 A2 speaks of each connection, because a packet that was on its way when the connection got lost may still arrive. The server gives it to its old socket, maybe after the new socket got newer events. No client can call such a packet back. Its ack fails with `Lost`.
 
+A7 covers events sent while CONNECT is pending. The driver delivers them after confirmation and drops them on refusal or session loss. A 65th early event for one pending namespace ends the session (A9).
+
+Early events carry no socket id, so the driver ignores them for names that disconnected locally on the same session. After 1,024 local disconnects it ignores early events for all new attempts on that session.
+
 A7 also holds when the connection ends, for whatever reason. The engine hands over every packet that it read before the client notices the end. Packets that it had not read are lost, as Socket.IO delivers them at most once.
 
 A7 leaves the pace to the application. Behind a full receiver the queues fill up until no pong goes out, and then the server may close the connection. The client notices the end only after the packets before it, so a receiver that is never read holds up every namespace for good.

@@ -205,6 +205,71 @@ async fn next_event(rx: &mut SocketReceiver) -> DynEvent {
 }
 
 #[tokio::test(start_paused = true)]
+async fn early_events_end_with_the_attempt() {
+    for overflow in [false, true] {
+        let mut rig = Rig::with(None, ChannelConfig::from(1));
+        let (tx, mut rx) = rig.client.connect("/").unwrap();
+        let mut session = rig.accept().await;
+        session.expect("0").await;
+        for _ in 0..64 {
+            session.send(r#"2["early"]"#).await;
+        }
+        if overflow {
+            session.send(r#"2["overflow"]"#).await;
+            assert!(matches!(
+                within(tx.closed()).await,
+                CloseReason::Connection(SessionError::Protocol(_))
+            ));
+        } else {
+            session.send(r#"4{"message":null}"#).await;
+            assert!(matches!(within(tx.closed()).await, CloseReason::Refused(_)));
+        }
+        assert!(within(rx.recv()).await.is_none());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn early_events_wait_for_their_own_confirmation() {
+    let mut rig = Rig::new();
+    let (tx, mut rx) = rig.client.connect("/a").unwrap();
+    let mut session = rig.accept().await;
+    session.expect("0/a,").await;
+    session.send(r#"2/a,7["welcome"]"#).await;
+    let (_other, mut other) = rig.client.connect("/b").unwrap();
+    session.expect("0/b,").await;
+    session.send(r#"0/b,{"sid":"b"}"#).await;
+    assert!(matches!(
+        within(other.recv()).await,
+        Some(ServerPacket::Connect(_))
+    ));
+    assert!(rx.is_empty());
+    session.send(r#"0/a,{"sid":"a"}"#).await;
+    session.send(r#"2/a,["later"]"#).await;
+    assert!(matches!(
+        within(rx.recv()).await,
+        Some(ServerPacket::Connect(_))
+    ));
+    tx.send(reply(next_event(&mut rx).await.id)).await.unwrap();
+    session.expect("3/a,7[true]").await;
+    assert_eq!(next_event(&mut rx).await.payload, r#"["later"]"#);
+    tx.disconnect();
+    let (_new, mut rx) = rig.client.connect("/a").unwrap();
+    session.expect("1/a,").await;
+    session.expect("0/a,").await;
+    session.send(r#"2/a,7["stale"]"#).await;
+    session.send(r#"0/a,{"sid":"new"}"#).await;
+    assert!(matches!(
+        within(rx.recv()).await,
+        Some(ServerPacket::Connect(_))
+    ));
+    session.send(r#"1/b,{"message":"refused"}"#).await;
+    assert!(within(other.recv()).await.is_none());
+    assert!(matches!(other.close_reason(), Some(CloseReason::Server)));
+    session.send(r#"2/a,["still here"]"#).await;
+    assert_eq!(next_event(&mut rx).await.payload, r#"["still here"]"#);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_confirmed_namespace_exchanges_events_and_acks() {
     let mut rig = Rig::new();
     settle().await;

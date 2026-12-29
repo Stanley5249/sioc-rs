@@ -33,6 +33,7 @@ Server
 
 - `Core` sits behind one mutex. A handle finishes its whole change under the lock and then wakes the driver. Nothing awaits or runs application code with the lock held.
 - `Name` keeps two things apart. `socket` is what the application has, and `wire` is what the server was told. A new socket can therefore start while the wire still belongs to the one before it (C1, A8).
+- The driver tracks each CONNECT it sends. It remembers up to 1,024 local DISCONNECTs per session because a receipt can overtake events in the engine queue. It skips early events for those names, or for any new attempt once that history fills. Python can send events from the connect handler, so the driver keeps up to 64 of them per pending namespace. Once confirmed, they go through the same ack and receiver checks as later events. Refusal and session loss discard the queue.
 - The driver alone starts and ends engines. One close can overlap the next session. If that session ends too, the driver awaits its close before opening another (A9).
 - `Core` keeps the names in the order of their turns. The one that submits goes behind the others, and a new one starts last (A1).
 - One counter numbers sockets, requests and receipts, and it never repeats a number. Each connection has a number that is unique in the process, which a reply carries (C2).
