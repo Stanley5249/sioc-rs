@@ -52,7 +52,7 @@ Criterion counts acknowledgements from a local Bun server with one or 64 request
 
 ## Commits
 
-Keep each commit to one reviewable change, including its tests and documentation. Amend an unpushed commit to correct a mistake in it.
+Keep each commit to one reviewable change, including its tests and documentation. Amend the last commit to correct a mistake in it, if it is unpushed. Correct an older one in a new commit.
 
 Use a Conventional Commit subject of the form `type(scope): verb object`. Aim for 50 characters. Start with a lowercase imperative verb, keep names such as WebSocket capitalized and omit the final period.
 

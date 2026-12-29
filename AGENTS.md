@@ -12,7 +12,7 @@
 | [Contributing](CONTRIBUTING.md) | Checks, debugging, commits, pull requests and releases |
 | [Examples](examples/AGENTS.md) | Rules for the examples |
 
-Read the ones that your change touches before you start.
+Read only what your change needs.
 
 ## Always
 
@@ -20,4 +20,4 @@ Read the ones that your change touches before you start.
 - Ask before you reverse a decision marked "Maintainer".
 - Find out why code, a log or a test exists before you delete it. A line count is not a reason.
 - Never log what a packet, a URL or a credential contains.
-- When behavior changes, update every file that states it in the same commit. The [documentation rules](docs/conventions.md#documentation) say how to find them.
+- When behavior changes, update what [goes together](docs/conventions.md#changes-that-go-together) in the same commit.

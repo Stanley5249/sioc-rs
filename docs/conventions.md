@@ -7,7 +7,6 @@
 - Use cancel-safe branches in `select!`. Keep a future that must survive another branch winning, such as an HTTP request in flight, outside the selection.
 - Poll the inputs of a loop in a random order. With a fixed order, one that is always ready can hold up the rest. `biased` needs a reason.
 - Before you add a wait, find what wakes it, and check that two loops cannot wait for each other.
-- A line count is a signal to look closer. It is never a reason to delete code, a log or a test.
 
 ## Protocol and naming
 
