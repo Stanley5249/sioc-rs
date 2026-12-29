@@ -100,6 +100,11 @@ pub fn event_name(json: &str) -> Result<Cow<'_, str>, PayloadError> {
     let name = values
         .next()
         .unwrap_or_else(|| Err(de::Error::custom("expected an array with an event name")));
+    if name.is_err()
+        && let Cow::Owned(fixed) = text::mend(json)
+    {
+        return event_name(&fixed).map(|name| Cow::Owned(name.into_owned()));
+    }
     name.map(|Name(name)| name).map_err(|error| {
         let path = serde_path_to_error::Track::new().path();
         PayloadError::new::<DynEvent>(None, serde_path_to_error::Error::new(path, error))

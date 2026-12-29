@@ -34,6 +34,8 @@ The last column names the theorems in [`rules.rs`](../sioc/src/spec/rules.rs), [
 
 The Engine.IO path cannot change the server or the scheme. Polling disables HTTP retries because repeating a POST can duplicate an event (A2).
 
+Raw JSON starts at the array because JavaScript reads leading spaces as an ack id (P3). A Python DISCONNECT with a refusal reason ends only its namespace. A non-string CONNECT_ERROR message stays in the extra fields.
+
 For C1, a WebSocket Pong counts as a receipt only if it echoes a pending Ping on that connection. A receipt covers all earlier requests. Unrelated and duplicate Pongs have no effect. The answer to a POST counts only if it has status 200 and the body `ok` or `OK`, and no redirect led to it. Any other answer ends the session.
 
 A session starts with an Open packet that has a `sid` and a ping window above zero. Without them no later request could name the session, or it would time out at once.
@@ -60,7 +62,8 @@ A7 leaves the pace to the application. Behind a full receiver the queues fill up
 - The Engine.IO document pauses polling before it opens the WebSocket. This client probes first and pauses polling once the server answers, like the JavaScript client. Otherwise a proxy that blocks WebSocket would hold up every packet until the probe fails. P6 states what the pause is for.
 - The documents set no limit for attachments. A received packet with more than `MAX_ATTACHMENTS` ends the connection, because the limit bounds what a server can make the client hold.
 - An event from the server with a [reserved name](parity.md#manager-and-socketio-client) ends the connection, like in the JavaScript client. The documents only forbid clients to send one.
-- JavaScript can send half a surrogate pair, such as from a text cut inside an emoji, and Rust text cannot hold one. The client reads it as U+FFFD instead of ending the connection.
+- JavaScript can send half a surrogate pair, such as from a text cut inside an emoji, and Rust text cannot hold one. The client reads it as U+FFFD, including in event names and CONNECT fields.
+- Binary placeholder checks can read past the default nesting limit of `serde_json`. The fallback scans the input and allows up to 64 MiB of rescans across nested values.
 - An event with an ack id must get a reply. Only the application can give one, so this client passes the id on and does not check that a reply follows.
 
 ## What each check covers

@@ -277,8 +277,16 @@ fn decode(text: &ByteString) -> Result<Pending, SessionError> {
     }
 
     let packet = match kind {
-        '0' => Decoded::Connect(serde_json::from_str(data.as_str())?),
-        '1' if data.as_str().is_empty() && id.is_none() => Decoded::Disconnect,
+        '0' => Decoded::Connect(read_json(data.as_str())?),
+        '1' if id.is_none() => {
+            if !data.as_str().is_empty() {
+                if !matches!(text::pop(text::trim(data.as_str())), Some(('{', _))) {
+                    return Err(protocol("expected a DISCONNECT reason"));
+                }
+                let _: DisconnectReason = read_json(data.as_str())?;
+            }
+            Decoded::Disconnect
+        }
         '1' => return Err(protocol("unexpected data on DISCONNECT")),
         '2' | '5' => Decoded::Event(DynEvent {
             payload: data,
@@ -295,7 +303,7 @@ fn decode(text: &ByteString) -> Result<Pending, SessionError> {
             };
             Decoded::Ack(id, ack)
         }
-        '4' => Decoded::ConnectError(refusal(data.as_str())?),
+        '4' => Decoded::ConnectError(read_json(data.as_str())?),
         _ => return Err(protocol("unknown Socket.IO packet type")),
     };
     trace("received packet", text.as_str());
@@ -306,9 +314,22 @@ fn decode(text: &ByteString) -> Result<Pending, SessionError> {
     })
 }
 
+#[cfg(verus_only)]
+verus! {
+#[verifier::external_type_specification]
+struct ExDisconnectReason(DisconnectReason);
+}
+
+/// With always_connect, Python sends its refusal on DISCONNECT.
+#[derive(serde::Deserialize)]
+struct DisconnectReason {
+    #[serde(rename = "message")]
+    _message: String,
+}
+
 /// The message may be any text, also one that JavaScript cut inside an emoji.
 #[cfg_attr(verus_only, verus_verify(external_body))]
-fn refusal(data: &str) -> serde_json::Result<ConnectError> {
+fn read_json<T: serde::de::DeserializeOwned>(data: &str) -> serde_json::Result<T> {
     serde_json::from_str(&text::mend(data))
 }
 
@@ -355,6 +376,7 @@ impl<'a> Payload<'a> {
         attachments: Vec<bytes::Bytes>,
         event: bool,
     ) -> Result<Self, SocketError> {
+        let json = text::trim(json);
         let count = attachments.len();
         if count > MAX_ATTACHMENTS {
             return Err(SocketError::AttachmentCount { count });
@@ -502,7 +524,51 @@ fn is_named(data: &str) -> bool {
 /// check of `reconstructPacket`, which JS runs only at the end.
 #[cfg_attr(verus_only, verus_verify(external_body), verus_spec(out => ensures out == wire::fits(data@, count as nat)))]
 fn fits(data: &str, count: usize) -> bool {
-    serde_json::from_str(&text::mend(data)).is_ok_and(|value| slots_fit(&value, count))
+    let json = text::mend(data);
+    match serde_json::from_str(&json) {
+        Ok(value) => slots_fit(&value, count),
+        Err(_) => deep_slots_fit(&json, count).unwrap_or(false),
+    }
+}
+
+/// Read one level at a time when a Value would exceed serde_json's stack limit.
+/// Charge each rescan to a fixed budget so deep arrays cannot take quadratic
+/// time.
+fn deep_slots_fit(json: &str, count: usize) -> serde_json::Result<bool> {
+    use std::collections::BTreeMap;
+
+    use serde_json::value::RawValue;
+
+    let mut pending = vec![serde_json::from_str::<&RawValue>(json)?];
+    let mut budget = json.len().saturating_add(64 << 20);
+    while let Some(item) = pending.pop() {
+        let raw = item.get();
+        let Some(left) = budget.checked_sub(raw.len()) else {
+            return Ok(false);
+        };
+        budget = left;
+        match raw.as_bytes().first() {
+            Some(b'[') => pending.extend(serde_json::from_str::<Vec<&RawValue>>(raw)?),
+            Some(b'{') => {
+                let fields = serde_json::from_str::<BTreeMap<String, &RawValue>>(raw)?;
+                if fields
+                    .get("_placeholder")
+                    .is_some_and(|v| v.get() == "true")
+                {
+                    let slot = fields
+                        .get("num")
+                        .and_then(|v| v.get().parse::<usize>().ok());
+                    if !slot.is_some_and(|n| n < count) {
+                        return Ok(false);
+                    }
+                } else {
+                    pending.extend(fields.into_values());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(true)
 }
 
 fn slots_fit(value: &Value, count: usize) -> bool {
@@ -627,6 +693,41 @@ mod tests {
     }
 
     #[test]
+    fn nested_binary_checks_every_slot() {
+        for slot in [0, 1] {
+            let json = format!(
+                r#"["e",{}{{"_placeholder":true,"num":{slot}}}{}]"#,
+                "[".repeat(150),
+                "]".repeat(150)
+            );
+            assert_eq!(
+                Payload::new(&json, vec![Bytes::new()], true).is_ok(),
+                slot == 0
+            );
+        }
+    }
+
+    #[test]
+    fn control_packets_and_names_accept_cut_text() {
+        let Ok(Some((_, Decoded::Connect(connect)))) =
+            Decoder::new().add(text(r#"0{"sid":"s","x":"\ud83d"}"#))
+        else {
+            panic!()
+        };
+        assert_eq!(connect.extra["x"], "\u{fffd}");
+        assert_eq!(event_name(r#"["a\ud83d"]"#).unwrap(), "a\u{fffd}");
+        let Ok(Some((_, Decoded::ConnectError(error)))) =
+            Decoder::new().add(text(r#"4{"message":42}"#))
+        else {
+            panic!()
+        };
+        assert!(error.message.is_empty());
+        assert_eq!(error.extra["message"], 42);
+        let payload = Payload::new(" \t[\"e\"]", vec![], true).unwrap();
+        assert_eq!(payload.into_message("/", None).text, "2[\"e\"]");
+    }
+
+    #[test]
     fn rejects_broken_packets() {
         for packet in [
             "🦀[]",
@@ -634,6 +735,7 @@ mod tests {
             "4[]",
             "3[]",
             "1/a,{}",
+            r#"1/a,["reason"]"#,
             "2",
             "2{}",
             "2[]",

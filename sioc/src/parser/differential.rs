@@ -179,7 +179,8 @@ fn known(case: &Case, js: &Value) -> Option<&'static str> {
     // socket.io-parser reads a character with `Number`, which makes a space 0.
     let space = case.id == " " || case.id.is_empty() && case.data.starts_with(' ');
     if js["ok"] == false {
-        return None;
+        return (sioc["type"] == 1 && case.data.starts_with(r#"{"message":""#))
+            .then_some("Python sends a refusal reason on DISCONNECT");
     }
     if sioc["ok"] == false {
         return Some(if case.text.starts_with(' ') {
@@ -196,8 +197,6 @@ fn known(case: &Case, js: &Value) -> Option<&'static str> {
             "sioc refuses DISCONNECT with an id"
         } else if js["type"] == 0 && !js["data"]["sid"].is_string() {
             "sioc needs the sid of CONNECT (SIO-S1)"
-        } else if js["type"] == 4 && !js["data"]["message"].is_string() {
-            "sioc needs a message of CONNECT_ERROR that is a string"
         } else if case.data.contains(r#""num":0.0"#) {
             "sioc needs the index of a placeholder as an integer"
         } else {

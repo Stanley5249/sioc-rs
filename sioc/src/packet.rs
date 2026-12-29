@@ -26,7 +26,8 @@ pub struct Connect {
 #[error("{message}")]
 #[serde(from = "Refusal")]
 pub struct ConnectError {
-    /// The reason, empty if the server sent none.
+    /// The reason, empty if absent or non-string. Non-string values stay in
+    /// `extra`.
     pub message: ByteString,
     /// Other fields of the payload, like the `data` of a middleware error.
     pub extra: Map<String, Value>,
@@ -38,19 +39,24 @@ pub struct ConnectError {
 #[serde(untagged)]
 enum Refusal {
     Text(ByteString),
-    Object {
-        #[serde(default)]
-        message: ByteString,
-        #[serde(flatten)]
-        extra: Map<String, Value>,
-    },
+    Object(Map<String, Value>),
 }
 
 impl From<Refusal> for ConnectError {
     fn from(refusal: Refusal) -> Self {
         let (message, extra) = match refusal {
             Refusal::Text(message) => (message, Map::new()),
-            Refusal::Object { message, extra } => (message, extra),
+            Refusal::Object(mut extra) => {
+                let message = match extra.remove("message") {
+                    Some(Value::String(text)) => text.into(),
+                    Some(value) => {
+                        extra.insert("message".into(), value);
+                        ByteString::new()
+                    }
+                    None => ByteString::new(),
+                };
+                (message, extra)
+            }
         };
         Self { message, extra }
     }
