@@ -19,7 +19,7 @@ use super::packet::{Handshake, MAX_BATCH, Packet, unpack};
 use super::session::Out;
 use super::session::{Session, Wants};
 use super::{Config, websocket};
-use crate::error::{SessionError, TerminalError};
+use crate::error::SessionError;
 
 #[cfg(verus_only)]
 verus! {
@@ -49,7 +49,7 @@ impl Answer {
         if self.redirected {
             Err(SessionError::Protocol("the server redirected a request"))
         } else if self.status != 200 {
-            Err(TerminalError::HttpStatus(self.status).into())
+            Err(SessionError::HttpStatus(self.status))
         } else {
             Ok(self.body)
         }
@@ -228,7 +228,7 @@ async fn poll(
             }
             Polled::Probed(Ok(socket)) => polling.socket = Some(socket),
             Polled::Probed(Err(error)) => {
-                io::warn("failed to upgrade, continuing to poll", &error);
+                io::warn("failed to upgrade, continuing to poll", &error, None);
             }
         }
     }
@@ -344,7 +344,7 @@ mod tests {
     use super::super::tests::{config, handshake, message};
     use super::super::{ClientMessage, ServerMessage};
     use super::*;
-    use crate::error::TerminalError;
+    use crate::error::SessionError;
 
     struct Rig {
         listener: TcpListener,
@@ -441,10 +441,7 @@ mod tests {
             () = server => unreachable!(),
             () = tokio::time::sleep(Duration::from_secs(3)) => panic!("heartbeat stalled"),
         };
-        assert!(matches!(
-            result,
-            Err(SessionError::Failure(TerminalError::HeartbeatTimeout))
-        ));
+        assert!(matches!(result, Err(SessionError::HeartbeatTimeout)));
     }
 
     /// Neither what was read (A7) nor what never left (A3) gets lost.

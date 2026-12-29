@@ -4,6 +4,9 @@
 //! The client logs connection attempts. A [`CloseReason`] tells why a
 //! namespace ended.
 
+use std::error::Error as _;
+use std::io;
+
 use bytestring::ByteString;
 use thiserror::Error;
 pub use tokio::sync::mpsc::error::TryRecvError;
@@ -31,22 +34,29 @@ pub enum Error {
     Event(#[from] EventError),
     /// From waiting for an acknowledgement.
     Ack(#[from] AckError),
+    /// From a function of [`payload`](crate::payload).
+    Payload(#[from] PayloadError),
+    /// From [`Placeholder::get`](crate::binary::Placeholder::get).
+    Attachments(#[from] AttachmentsError),
+    /// From [`close_reason`](crate::client::SocketReceiver::close_reason), for
+    /// an application that treats the end of a namespace as an error.
+    Closed(#[from] CloseReason),
 }
 
 /// A payload that failed to serialize or deserialize, with the path to the
 /// failing field.
 #[derive(Debug, Error)]
-#[error("invalid payload for `{type_name}`: {source}")]
+#[error("invalid payload for `{type_name}`: {error}")]
 pub struct PayloadError {
     type_name: &'static str,
-    source: serde_path_to_error::Error<serde_json::Error>,
+    error: serde_path_to_error::Error<serde_json::Error>,
 }
 
 impl PayloadError {
-    pub(crate) fn new<T>(source: serde_path_to_error::Error<serde_json::Error>) -> Self {
+    pub(crate) fn new<T>(error: serde_path_to_error::Error<serde_json::Error>) -> Self {
         Self {
             type_name: std::any::type_name::<T>(),
-            source,
+            error,
         }
     }
 }
@@ -60,7 +70,7 @@ pub enum SocketError {
     #[error("socket closed")]
     Closed,
     /// The name violates the [namespace rules](crate::client::SocketBuilder::namespace).
-    #[error("invalid namespace")]
+    #[error("a namespace starts with `/` and has no `,`, `?` or U+001E")]
     InvalidNamespace,
     /// Live handles already hold this namespace.
     #[error("namespace `{ns}` is already open")]
@@ -75,12 +85,12 @@ pub enum SocketError {
     /// An event must be a JSON array that starts with a name which Socket.IO
     /// does not reserve, and an ack must be a JSON array, with a valid index
     /// in each placeholder. The server closes the whole connection on anything
-    /// else.
-    #[error("invalid payload or attachment index")]
-    InvalidPayload,
+    /// else. Holds the broken rule.
+    #[error("invalid payload: {0}")]
+    InvalidPayload(&'static str),
     /// A binary packet has no attachments or more than
     /// [`MAX_ATTACHMENTS`](crate::binary::MAX_ATTACHMENTS).
-    #[error("invalid attachment count: {count}")]
+    #[error("{count} attachments, but a binary packet has 1 to {max}", max = crate::binary::MAX_ATTACHMENTS)]
     AttachmentCount {
         /// The number of attachments.
         count: usize,
@@ -100,15 +110,20 @@ pub enum EventError {
     /// No variant of a router takes an event of this name.
     #[error("unknown event `{0}`")]
     UnknownEvent(String),
-    /// The type expects an ack, but the server sent no ack id.
-    #[error("ack id is missing")]
-    MissingAckId,
-    /// The type expects no ack, but the server sent an ack id.
-    #[error("ack id is unexpected")]
-    UnexpectedAckId,
+    /// The type of this event expects an ack, but the server sent no ack id.
+    #[error("event `{0}` has no ack id, but its type declares an ack")]
+    MissingAckId(&'static str),
+    /// The type of this event expects no ack, but the server sent an ack id.
+    #[error("event `{0}` has an ack id, but its type declares no ack")]
+    UnexpectedAckId(&'static str),
     /// The attachments do not match the type's binary policy.
-    #[error(transparent)]
-    Attachments(#[from] AttachmentsError),
+    #[error("event `{event}`: {error}")]
+    Attachments {
+        /// The event name.
+        event: &'static str,
+        /// The mismatch.
+        error: AttachmentsError,
+    },
 }
 
 /// An error from waiting for an acknowledgement.
@@ -176,22 +191,23 @@ pub enum CloseReason {
     Refused(ConnectError),
     /// The connection failed and no attempt was left.
     #[error("connection failed: {0}")]
-    Connection(TerminalError),
+    Connection(SessionError),
 }
 
-/// The last connection failure when retries were disabled or exhausted.
+/// Why a connection failed. It never holds the text of a backend error, which
+/// can include URLs, headers or fragments of a payload.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
 #[non_exhaustive]
-pub enum TerminalError {
+pub enum SessionError {
     /// HTTP status from polling or the WebSocket handshake.
     #[error("HTTP status {0}")]
     HttpStatus(u16),
     /// The connection could not be established or the transport failed.
-    #[error("transport failure")]
-    Transport,
-    /// The peer sent an invalid packet or frame.
-    #[error("protocol error")]
-    Protocol,
+    #[error("transport failure: {0}")]
+    Transport(io::ErrorKind),
+    /// The peer broke this rule of the protocol.
+    #[error("protocol error: {0}")]
+    Protocol(&'static str),
     /// The Engine.IO handshake exceeded the configured timeout.
     #[error("handshake timed out")]
     HandshakeTimeout,
@@ -203,48 +219,27 @@ pub enum TerminalError {
     PeerClosed,
 }
 
-/// Only static protocol details and sanitized failures reach the manager.
-/// Backend errors can include URLs, headers or fragments of a payload.
-#[derive(Debug, Error)]
-pub(crate) enum SessionError {
-    #[error(transparent)]
-    Failure(#[from] TerminalError),
-    #[error("protocol error: {0}")]
-    Protocol(&'static str),
-}
-
-impl SessionError {
-    pub(crate) fn summary(&self) -> TerminalError {
-        match self {
-            Self::Failure(error) => *error,
-            Self::Protocol(_) => TerminalError::Protocol,
-        }
-    }
-}
-
 impl From<tungstenite::Error> for SessionError {
     fn from(error: tungstenite::Error) -> Self {
-        Self::Failure(match error {
-            tungstenite::Error::Http(answer) => TerminalError::HttpStatus(answer.status().as_u16()),
+        match error {
+            tungstenite::Error::Http(answer) => Self::HttpStatus(answer.status().as_u16()),
             tungstenite::Error::ConnectionClosed
             | tungstenite::Error::AlreadyClosed
-            | tungstenite::Error::Protocol(ProtocolError::SendAfterClosing) => {
-                TerminalError::PeerClosed
-            }
-            tungstenite::Error::Protocol(_) | tungstenite::Error::Utf8(_) => {
-                TerminalError::Protocol
-            }
-            _ => TerminalError::Transport,
-        })
+            | tungstenite::Error::Protocol(ProtocolError::SendAfterClosing) => Self::PeerClosed,
+            tungstenite::Error::Protocol(_) => Self::Protocol("invalid WebSocket traffic"),
+            tungstenite::Error::Utf8(_) => Self::Protocol("invalid UTF-8 in a text frame"),
+            tungstenite::Error::Io(error) => Self::Transport(error.kind()),
+            _ => Self::Transport(io::ErrorKind::Other),
+        }
     }
 }
 
 impl From<reqwest::Error> for SessionError {
     fn from(error: reqwest::Error) -> Self {
-        Self::Failure(match error.status() {
-            Some(status) => TerminalError::HttpStatus(status.as_u16()),
-            None => TerminalError::Transport,
-        })
+        let kind = std::iter::successors(error.source(), |error| (*error).source())
+            .find_map(|error| error.downcast_ref::<io::Error>())
+            .map_or(io::ErrorKind::Other, io::Error::kind);
+        Self::Transport(kind)
     }
 }
 

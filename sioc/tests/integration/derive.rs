@@ -188,10 +188,19 @@ fn routers_check_the_policies() {
     let mut with_attachments = DynEvent::new(r#"["hello"]"#, None);
     with_attachments.attachments = vec![Bytes::new()];
     for (event, expected) in [
-        (DynEvent::new(r#"["hello"]"#, Some(1)), "UnexpectedAckId"),
-        (DynEvent::new(upload, None), "MissingAckId"),
-        (with_attachments, "Attachments(Unexpected)"),
-        (DynEvent::new(upload, Some(1)), "Attachments(Missing)"),
+        (
+            DynEvent::new(r#"["hello"]"#, Some(1)),
+            r#"UnexpectedAckId("hello")"#,
+        ),
+        (DynEvent::new(upload, None), r#"MissingAckId("upload")"#),
+        (
+            with_attachments,
+            r#"Attachments { event: "hello", error: Unexpected }"#,
+        ),
+        (
+            DynEvent::new(upload, Some(1)),
+            r#"Attachments { event: "upload", error: Missing }"#,
+        ),
     ] {
         let error = Router::try_from(event).unwrap_err();
         assert_eq!(format!("{error:?}"), expected);

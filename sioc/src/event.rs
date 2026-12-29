@@ -171,8 +171,13 @@ impl<E: EventType> EventHandler for Event<E> {
     ) -> Result<Self, EventError> {
         Ok(Self {
             payload,
-            id: E::Ack::parse(id)?,
-            attachments: E::Binary::parse(attachments)?,
+            id: E::Ack::parse(E::NAME, id)?,
+            attachments: E::Binary::parse(attachments).map_err(|error| {
+                EventError::Attachments {
+                    event: E::NAME,
+                    error,
+                }
+            })?,
         })
     }
 }

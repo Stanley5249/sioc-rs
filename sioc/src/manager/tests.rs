@@ -22,7 +22,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::client::{ChannelConfig, Client, ReconnectionConfig, SocketReceiver, SocketSender};
 use crate::engine::{ClientMessage, Engine, ServerMessage};
-use crate::error::{AckError, CloseReason, SessionError, SocketError, TerminalError, TryRecvError};
+use crate::error::{AckError, CloseReason, SessionError, SocketError, TryRecvError};
 use crate::manager::Backoff;
 use crate::manager::core::Wire;
 use crate::packet::{ClientPacket, DynAck, DynAckId, DynEvent, ServerPacket};
@@ -190,7 +190,7 @@ async fn acked(ack: Ack) -> Result<ByteString, AckError> {
 }
 
 /// The connection failure that ended the namespace.
-fn failure(rx: &SocketReceiver) -> Option<TerminalError> {
+fn failure(rx: &SocketReceiver) -> Option<SessionError> {
     match rx.close_reason() {
         Some(CloseReason::Connection(error)) => Some(*error),
         _ => None,
@@ -253,7 +253,7 @@ async fn a_confirmed_namespace_exchanges_events_and_acks() {
         };
         assert!(matches!(
             tx.send(invalid).await,
-            Err(SocketError::InvalidPayload)
+            Err(SocketError::InvalidPayload(_))
         ));
     }
     session.expect_quiet().await;
@@ -327,7 +327,10 @@ async fn an_ended_session_delivers_everything_it_read_first() {
     }
     within(tx.closed()).await;
     assert!(rx.recv().await.is_none());
-    assert_eq!(failure(&rx), Some(TerminalError::Protocol));
+    assert_eq!(
+        failure(&rx),
+        Some(SessionError::Protocol("unknown Socket.IO packet type"))
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -368,7 +371,7 @@ async fn namespaces_end_when_reconnection_is_off_or_gives_up() {
     let (tx, mut rx, session) = rig.confirmed("/").await;
     drop(session);
     assert!(within(rx.recv()).await.is_none());
-    assert_eq!(failure(&rx), Some(TerminalError::PeerClosed));
+    assert_eq!(failure(&rx), Some(SessionError::PeerClosed));
     within(tx.closed()).await;
 
     let reconnection = ReconnectionConfig {
@@ -378,7 +381,7 @@ async fn namespaces_end_when_reconnection_is_off_or_gives_up() {
     let mut rig = Rig::with(Some(reconnection), ChannelConfig::default());
     let (tx, mut rx) = rig.client.connect("/").unwrap();
     let fail = async |rig: &mut Rig| {
-        let failure = Err(TerminalError::HandshakeTimeout.into());
+        let failure = Err(SessionError::HandshakeTimeout);
         assert!(rig.attempt().await.send(failure).is_ok());
     };
     // A handshake restores both attempts, and losing its session uses one.
@@ -390,7 +393,7 @@ async fn namespaces_end_when_reconnection_is_off_or_gives_up() {
     assert!(within(rx.recv()).await.is_none());
     within(tx.closed()).await;
 
-    assert_eq!(failure(&rx), Some(TerminalError::HandshakeTimeout));
+    assert_eq!(failure(&rx), Some(SessionError::HandshakeTimeout));
 
     // A new namespace starts over.
     let (_tx, _rx) = rig.client.connect("/").unwrap();
@@ -474,11 +477,7 @@ async fn join_finishes_when_the_last_attempt_is_cancelled() {
         let (tx, _rx) = rig.client.connect("/").unwrap();
         let attempt = rig.attempt().await;
         if retrying {
-            assert!(
-                attempt
-                    .send(Err(TerminalError::HandshakeTimeout.into()))
-                    .is_ok()
-            );
+            assert!(attempt.send(Err(SessionError::HandshakeTimeout)).is_ok());
         }
         let join = tokio::spawn(rig.client.join());
         settle().await;
@@ -729,7 +728,7 @@ async fn cancelling_backoff_or_a_retry_restores_the_next_sessions_budget() {
         assert!(
             rig.attempt()
                 .await
-                .send(Err(TerminalError::HandshakeTimeout.into()))
+                .send(Err(SessionError::HandshakeTimeout))
                 .is_ok()
         );
         settle().await;
@@ -745,7 +744,7 @@ async fn cancelling_backoff_or_a_retry_restores_the_next_sessions_budget() {
         assert!(
             rig.attempt()
                 .await
-                .send(Err(TerminalError::HandshakeTimeout.into()))
+                .send(Err(SessionError::HandshakeTimeout))
                 .is_ok()
         );
         settle().await;
@@ -765,11 +764,11 @@ async fn the_builder_configures_handshakes_and_failures_hide_the_url() {
     let http = reqwest::Client::builder().no_proxy().user_agent("custom");
     let http = http.build().unwrap();
     for (transport, status, expected) in [
-        (Transport::Polling, 401, TerminalError::HttpStatus(401)),
-        (Transport::WebSocket, 503, TerminalError::HttpStatus(503)),
-        (Transport::Polling, 0, TerminalError::HandshakeTimeout),
+        (Transport::Polling, 401, SessionError::HttpStatus(401)),
+        (Transport::WebSocket, 503, SessionError::HttpStatus(503)),
+        (Transport::Polling, 0, SessionError::HandshakeTimeout),
         // The default client follows no redirect.
-        (Transport::Polling, 302, TerminalError::HttpStatus(302)),
+        (Transport::Polling, 302, SessionError::HttpStatus(302)),
     ] {
         let limit = Duration::from_millis(if status == 0 { 500 } else { 20_000 });
         let mut builder = ClientBuilder::new(url.parse().unwrap())
@@ -798,6 +797,18 @@ async fn the_builder_configures_handshakes_and_failures_hide_the_url() {
         assert!(within(rx.recv()).await.is_none());
         assert_eq!(failure(&rx), Some(expected));
         client.join().await;
+    }
+
+    drop(listener);
+    for transport in [Transport::Polling, Transport::WebSocket] {
+        let builder = ClientBuilder::new(url.parse().unwrap()).transport(transport);
+        let client = builder.reconnection(None).open().unwrap();
+        let (tx, _rx) = client.connect("/").unwrap();
+        let reason = within(tx.closed()).await.to_string();
+        assert_eq!(
+            reason,
+            "connection failed: transport failure: connection refused"
+        );
     }
 }
 

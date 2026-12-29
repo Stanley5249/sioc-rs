@@ -96,6 +96,6 @@ The logs alone must show what the client did with each packet and each connectio
 | --- | --- | --- |
 | `trace` | Every Engine.IO packet's type and length. Valid Socket.IO headers also show the type, attachment count, namespace and ack id. | `engine/io.rs`, `parser.rs` |
 | `debug` | An engine that opened or upgraded, and a Socket.IO packet that crossed another on its way and was ignored | `engine/io.rs`, `manager/io.rs` |
-| `warn` | A lost connection, a failed upgrade, a close that timed out and an Engine.IO packet out of place | `engine/io.rs` |
+| `warn` | A lost connection with the delay before the next attempt, a failed upgrade, a close that timed out and an Engine.IO packet out of place | `engine/io.rs` |
 
 Payloads, auth values, session ids, URLs and the query of a namespace never appear.

@@ -10,7 +10,7 @@ use super::io::Streamed;
 use super::packet::Handshake;
 use super::session::Wants;
 use super::*;
-use crate::error::TerminalError;
+use crate::error::SessionError;
 
 type Server = tokio_tungstenite::WebSocketStream<TcpStream>;
 
@@ -197,7 +197,7 @@ async fn a_failed_websocket_hands_over_all_it_read() {
     assert_eq!(engine.server_rx.recv().await, None);
     assert!(matches!(
         engine.task.await,
-        Ok(Err(SessionError::Failure(TerminalError::HeartbeatTimeout)))
+        Ok(Err(SessionError::HeartbeatTimeout))
     ));
 }
 
@@ -208,22 +208,22 @@ fn sending_to_a_server_that_closed_is_no_protocol_error() {
     use tungstenite::error::ProtocolError;
 
     for (error, reason) in [
-        (Error::ConnectionClosed, TerminalError::PeerClosed),
-        (Error::AlreadyClosed, TerminalError::PeerClosed),
+        (Error::ConnectionClosed, SessionError::PeerClosed),
+        (Error::AlreadyClosed, SessionError::PeerClosed),
         (
             Error::Protocol(ProtocolError::SendAfterClosing),
-            TerminalError::PeerClosed,
+            SessionError::PeerClosed,
         ),
         (
             Error::Protocol(ProtocolError::ReceivedAfterClosing),
-            TerminalError::Protocol,
+            SessionError::Protocol("invalid WebSocket traffic"),
         ),
         (
-            std::io::Error::other("reset").into(),
-            TerminalError::Transport,
+            std::io::Error::from(std::io::ErrorKind::ConnectionReset).into(),
+            SessionError::Transport(std::io::ErrorKind::ConnectionReset),
         ),
     ] {
-        assert_eq!(SessionError::from(error).summary(), reason);
+        assert_eq!(SessionError::from(error), reason);
     }
 }
 
@@ -266,10 +266,7 @@ async fn heartbeat_expires_even_if_the_peer_stops_reading_a_batch() {
     })
     .await
     .unwrap();
-    assert!(matches!(
-        result,
-        Ok(Err(SessionError::Failure(TerminalError::HeartbeatTimeout)))
-    ));
+    assert!(matches!(result, Ok(Err(SessionError::HeartbeatTimeout))));
 }
 
 #[test]
@@ -332,7 +329,7 @@ async fn a_session_that_ends_otherwise_still_sends_a_close_frame() {
         server.send(close).await.unwrap();
         assert!(matches!(
             engine.unwrap().task.await,
-            Ok(Err(SessionError::Failure(TerminalError::PeerClosed)))
+            Ok(Err(SessionError::PeerClosed))
         ));
         assert!(matches!(next(&mut server).await.unwrap(), Frame::Close(_)));
     }
@@ -340,7 +337,7 @@ async fn a_session_that_ends_otherwise_still_sends_a_close_frame() {
     let (engine, mut server) = serve(handshake_packet(20, 20)).await;
     assert!(matches!(
         engine.unwrap().task.await,
-        Ok(Err(SessionError::Failure(TerminalError::HeartbeatTimeout)))
+        Ok(Err(SessionError::HeartbeatTimeout))
     ));
     assert!(matches!(next(&mut server).await.unwrap(), Frame::Close(_)));
 }

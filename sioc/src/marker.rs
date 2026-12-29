@@ -31,12 +31,12 @@ pub trait AckMarker {
     /// [`AckId`] when an ack is expected, `()` when not.
     type Id: Debug;
 
-    /// Checks the ack id of a received event against the policy.
+    /// Checks the ack id of a received `event` against the policy.
     ///
     /// # Errors
     ///
     /// Returns an error if the id's presence does not match the policy.
-    fn parse(id: Option<DynAckId>) -> Result<Self::Id, EventError>;
+    fn parse(event: &'static str, id: Option<DynAckId>) -> Result<Self::Id, EventError>;
 }
 
 /// The packet expects no acknowledgement.
@@ -51,9 +51,9 @@ impl AckMarker for NoAck {
         (None, ())
     }
 
-    fn parse(id: Option<DynAckId>) -> Result<(), EventError> {
+    fn parse(event: &'static str, id: Option<DynAckId>) -> Result<(), EventError> {
         match id {
-            Some(_) => Err(EventError::UnexpectedAckId),
+            Some(_) => Err(EventError::UnexpectedAckId(event)),
             None => Ok(()),
         }
     }
@@ -72,8 +72,8 @@ impl<A: AckType> AckMarker for HasAck<A> {
         (Some(tx), AckHandle::new(rx))
     }
 
-    fn parse(id: Option<DynAckId>) -> Result<AckId<A>, EventError> {
-        let id = id.ok_or(EventError::MissingAckId)?;
+    fn parse(event: &'static str, id: Option<DynAckId>) -> Result<AckId<A>, EventError> {
+        let id = id.ok_or(EventError::MissingAckId(event))?;
         Ok(AckId {
             id,
             marker: PhantomData,

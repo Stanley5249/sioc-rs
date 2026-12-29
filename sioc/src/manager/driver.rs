@@ -13,7 +13,7 @@ use super::core::{Step, Write};
 use super::io::{self, Lock, Ready};
 use super::{Backoff, Core, Message, ShutdownGuard};
 use crate::engine::{self, ClientMessage, Engine};
-use crate::error::{SessionError, TerminalError};
+use crate::error::SessionError;
 use crate::packet::ServerPacket;
 use crate::parser::{self, Decoded, Decoder};
 
@@ -125,7 +125,7 @@ impl<F: Future<Output = Result<Engine, SessionError>>> Io<F> {
         // nothing to close.
         *self = Self::Idle;
         Event::Failed(match result {
-            Ok(Ok(())) => SessionError::Failure(TerminalError::PeerClosed),
+            Ok(Ok(())) => SessionError::PeerClosed,
             Ok(Err(error)) => error,
             Err(error) => engine::io::stopped(error),
         })
@@ -238,11 +238,11 @@ fn retry<F>(backoff: &mut Option<Backoff>, error: &SessionError) -> Io<F> {
     };
     match delay {
         Some(delay) => {
-            engine::io::warn("connection lost", error);
+            engine::io::warn("connection lost", error, Some(delay));
             Io::Retrying(Box::pin(tokio::time::sleep(delay)))
         }
         None => {
-            engine::io::warn("connection lost for good", error);
+            engine::io::warn("connection lost for good", error, None);
             Io::Idle
         }
     }
@@ -282,7 +282,7 @@ fn tell(core: &mut Core, event: Event, retry: bool, connection: u64) {
             }
         }
         Event::Room => core.retry_held(),
-        Event::Failed(error) => core.failed(error.summary(), retry),
+        Event::Failed(error) => core.failed(error, retry),
     }
 }
 

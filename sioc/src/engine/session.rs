@@ -19,7 +19,7 @@ use {
 use super::io::{Answer, Ports};
 use super::packet::{Handshake, Packet, encode_payload};
 use super::{ClientMessage, ServerMessage, io};
-use crate::error::{SessionError, TerminalError};
+use crate::error::SessionError;
 
 /// The longest heartbeat window in milliseconds, 30 years. A server may
 /// announce more than an `Instant` can hold.
@@ -302,7 +302,7 @@ impl Session {
                     self.pong = Some(data);
                 }
             }
-            Packet::Close => return Err(TerminalError::PeerClosed.into()),
+            Packet::Close => return Err(SessionError::PeerClosed),
             Packet::Noop => {}
             Packet::Open(_) | Packet::Pong(_) | Packet::Upgrade => io::ignored(&packet),
         }
@@ -338,7 +338,7 @@ impl Session {
             Signal::Room => {}
             Signal::Message(message) => self.take(message),
             Signal::HungUp => self.phase = Phase::HungUp,
-            Signal::Timeout => return Err(TerminalError::HeartbeatTimeout.into()),
+            Signal::Timeout => return Err(SessionError::HeartbeatTimeout),
         }
         Ok(())
     }

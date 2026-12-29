@@ -74,7 +74,6 @@ spec/driver.rs assume JoinSet::<T>::new = documented
 spec/driver.rs assume JoinSet::<T>::is_empty = documented
 spec/driver.rs assume JoinSet::<T>::spawn = documented
 spec/driver.rs assume <mpsc::Sender<T> as Clone>::clone = documented
-spec/driver.rs assume SessionError::summary = documented
 spec/driver.rs assume std::sync::Mutex::<T>::new = documented
 spec/driver.rs assume tokio::sync::Notify::new = documented
 spec/driver.rs axiom core_sound = named

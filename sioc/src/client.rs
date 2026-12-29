@@ -17,7 +17,7 @@ use {crate::spec::driver::*, crate::spec::engine::max_capacity, vstd::prelude::*
 use crate::ack::{AckSender, Acknowledge};
 use crate::engine::Connector;
 pub use crate::engine::{Transport, WebSocketStream};
-use crate::error::{CloseReason, SessionError, SocketError, TerminalError, TryRecvError};
+use crate::error::{CloseReason, SessionError, SocketError, TryRecvError};
 use crate::event::Emit;
 use crate::manager::{Backoff, Core, Handle, Message, Shared, Waiter};
 use crate::marker::{AckId, AckMarker, AckType, BinaryMarker};
@@ -261,7 +261,7 @@ impl ClientBuilder {
                 match timeout {
                     Some(timeout) => tokio::time::timeout(timeout, handshake)
                         .await
-                        .unwrap_or(Err(TerminalError::HandshakeTimeout.into())),
+                        .unwrap_or(Err(SessionError::HandshakeTimeout)),
                     None => handshake.await,
                 }
             }
@@ -408,7 +408,7 @@ impl SocketBuilder<'_> {
     /// sends again on every reconnection. It must serialize to a JSON object.
     #[cfg_attr(verus_only, verifier::external)]
     pub fn auth<T: serde::Serialize>(mut self, auth: &T) -> Self {
-        self.auth = crate::payload::to_json(auth)
+        self.auth = crate::payload::to_json::<T>(auth)
             .map_err(SocketError::from)
             // serde_json writes an object, and only an object, starting
             // with a brace.

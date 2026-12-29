@@ -274,7 +274,7 @@ fn decode(text: &ByteString) -> Result<Pending, SessionError> {
     }
     let data = text.slice_ref(data);
     if matches!(kind, '2' | '3' | '5' | '6') {
-        check_payload(data.as_str(), attachments, matches!(kind, '2' | '5'))?;
+        check_payload(data.as_str(), attachments, matches!(kind, '2' | '5')).map_err(protocol)?;
     }
 
     let packet = match kind {
@@ -354,8 +354,11 @@ impl<'a> Payload<'a> {
         if count > MAX_ATTACHMENTS {
             return Err(SocketError::AttachmentCount { count });
         }
-        if check_payload(json, count, event).is_err() || event && names_reserved(json) {
-            return Err(SocketError::InvalidPayload);
+        if let Err(reason) = check_payload(json, count, event) {
+            return Err(SocketError::InvalidPayload(reason));
+        }
+        if event && names_reserved(json) {
+            return Err(SocketError::InvalidPayload("reserved event name"));
         }
         Ok(Self {
             json,
@@ -455,13 +458,13 @@ const fn same(a: &[u8], b: &[u8]) -> bool {
 #[cfg_attr(verus_only, verus_spec(out => ensures
     out is Ok ==> wire::well_formed(data@, attachments as nat, event),
 ))]
-fn check_payload(data: &str, attachments: usize, event: bool) -> Result<(), SessionError> {
+fn check_payload(data: &str, attachments: usize, event: bool) -> Result<(), &'static str> {
     if !is_array(data) {
-        Err(protocol("expected a JSON array"))
+        Err("expected a JSON array")
     } else if event && !is_named(data) {
-        Err(protocol("missing event name"))
+        Err("missing event name")
     } else if attachments > 0 && !fits(data, attachments) {
-        Err(protocol("invalid placeholder"))
+        Err("invalid placeholder")
     } else {
         Ok(())
     }

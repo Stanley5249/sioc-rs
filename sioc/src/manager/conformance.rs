@@ -12,7 +12,7 @@ use super::core::{Core, Engine, Handle, Step, Waiter, Wire, Write};
 use super::tests::{Ack, Rig, Session, event, event_with_ack, settle};
 use crate::client::{ChannelConfig, ReconnectionConfig, SocketReceiver, SocketSender};
 use crate::engine::ServerMessage;
-use crate::error::{CloseReason, TerminalError};
+use crate::error::{CloseReason, SessionError};
 use crate::packet::{ClientPacket, DynAck, DynAckId, ServerPacket};
 use crate::parser::Decoder;
 
@@ -172,7 +172,7 @@ impl Model {
             }
             Action::Lose => {
                 self.close();
-                self.core.failed(TerminalError::Transport, true);
+                self.core.failed(SessionError::PeerClosed, true);
             }
             Action::Kick(name) => {
                 self.members[name] = None;

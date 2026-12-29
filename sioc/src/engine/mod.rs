@@ -15,6 +15,7 @@ mod polling;
 pub(crate) mod session;
 mod websocket;
 
+use std::io::ErrorKind;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,7 +30,7 @@ use self::io::{Http, Ports, Task};
 use self::session::Session;
 pub use self::websocket::WebSocketStream;
 pub(crate) use self::websocket::{Connector, connect};
-use crate::error::{SessionError, TerminalError};
+use crate::error::SessionError;
 
 /// How long a session may take to close before it is aborted, like the
 /// `closeTimeout` of `ws`. A socket that accepts no writes, or a
@@ -176,7 +177,10 @@ impl Engine {
             Ok(Err(error)) => {
                 io::stopped(error);
             }
-            Err(_) => io::warn("engine close timed out", &TerminalError::Transport.into()),
+            Err(_) => {
+                let error = SessionError::Transport(ErrorKind::TimedOut);
+                io::warn("engine close timed out", &error, None);
+            }
         }
     }
 }

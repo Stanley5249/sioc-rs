@@ -15,7 +15,7 @@ use super::io::{self, Ports, Socket, Streamed};
 use super::packet::{Handshake, MAX_BATCH, Packet};
 use super::session::{Out, Session};
 use super::{Config, Transport};
-use crate::error::{SessionError, TerminalError};
+use crate::error::SessionError;
 
 /// A batch goes out at the latest once it has as many bytes, or [`MAX_BATCH`]
 /// frames.
@@ -309,12 +309,12 @@ enum Read {
 }))]
 fn read(frame: Option<tungstenite::Result<Frame>>) -> Result<Read, SessionError> {
     let Some(frame) = frame else {
-        return Err(TerminalError::PeerClosed.into());
+        return Err(SessionError::PeerClosed);
     };
     let packet = match frame? {
         Frame::Text(text) => Packet::decode(&io::text(text))?,
         Frame::Binary(bytes) => Packet::Binary(bytes),
-        Frame::Close(_) => return Err(TerminalError::PeerClosed.into()),
+        Frame::Close(_) => return Err(SessionError::PeerClosed),
         Frame::Pong(data) => return Ok(Read::Control(io::pong(data))),
         Frame::Ping(_) | Frame::Frame(_) => return Ok(Read::Control(None)),
     };

@@ -2,6 +2,7 @@
 //! contract says, so decisions belong elsewhere or need a test of their own.
 
 use std::future::poll_fn;
+use std::io::ErrorKind;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
@@ -28,7 +29,7 @@ use super::session::{Signal, Wants};
 use super::{
     ClientMessage, Config, Connector, ServerMessage, Transport, WebSocketStream, websocket,
 };
-use crate::error::{SessionError, TerminalError};
+use crate::error::SessionError;
 
 #[cfg_attr(verus_only, verus_verify(external_body))]
 #[cfg_attr(verus_only, verus_spec(out => ensures renewed(out, window)))]
@@ -70,7 +71,7 @@ where
 pub(crate) fn stopped(error: JoinError) -> SessionError {
     match error.try_into_panic() {
         Ok(panic) => std::panic::resume_unwind(panic),
-        Err(_) => TerminalError::Transport.into(),
+        Err(_) => SessionError::Transport(ErrorKind::Interrupted),
     }
 }
 
@@ -441,8 +442,8 @@ pub(crate) fn pong(data: Bytes) -> Option<u64> {
     data[..].try_into().map(u64::from_be_bytes).ok()
 }
 
-/// Logs a problem that ends here.
+/// Logs a problem that ends here, and when the client tries again.
 #[cfg_attr(verus_only, verus_verify(external_body))]
-pub(crate) fn warn(message: &'static str, error: &SessionError) {
-    tracing::warn!(%error, "{message}");
+pub(crate) fn warn(message: &'static str, error: &SessionError, retry_in: Option<Duration>) {
+    tracing::warn!(%error, retry_in = retry_in.map(tracing::field::debug), "{message}");
 }

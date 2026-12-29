@@ -18,7 +18,7 @@ use {
     vstd::std_specs::btree::btree_map_wf,
 };
 
-use crate::error::{CloseReason, SocketError, TerminalError};
+use crate::error::{CloseReason, SessionError, SocketError};
 use crate::packet::{DynAck, ServerPacket};
 use crate::parser::Decoded;
 
@@ -699,7 +699,7 @@ impl<H: Handle, M, W: Waiter> Core<H, M, W> {
         forall|ns| final(self).at(ns) == if retry { old(self).at(ns).lose() } else { Client::<M>::new() },
         !retry ==> final(self).names@.len() == 0 && all_ended(old(self).names@, 0),
     ))]
-    pub(crate) fn failed(&mut self, error: TerminalError, retry: bool) {
+    pub(crate) fn failed(&mut self, error: SessionError, retry: bool) {
         if retry {
             self.lost();
             self.engine = Engine::Opening;

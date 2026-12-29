@@ -7,7 +7,7 @@ use vstd::std_specs::cmp::PartialEqSpec;
 use vstd::string::StringSliceAdditionalSpecFns;
 
 use crate::engine::ServerMessage;
-use crate::error::{CloseReason, SessionError, SocketError, TerminalError};
+use crate::error::{CloseReason, SessionError, SocketError};
 use crate::packet::{Connect, ConnectError, DynAck, DynEvent, ServerPacket};
 use crate::parser::Decoded;
 use crate::spec::wire;
@@ -42,7 +42,10 @@ pub struct ExConnectError(ConnectError);
 pub struct ExPayloadError(crate::error::PayloadError);
 
 #[verifier::external_type_specification]
-pub struct ExTerminalError(TerminalError);
+pub struct ExErrorKind(std::io::ErrorKind);
+
+#[verifier::external_type_specification]
+pub struct ExSessionError(SessionError);
 
 #[verifier::external_type_specification]
 pub struct ExAttachmentsError(crate::error::AttachmentsError);
@@ -87,9 +90,6 @@ pub struct ExAckError(crate::error::AckError);
 
 #[verifier::external_type_specification]
 pub struct ExSocketError(SocketError);
-
-#[verifier::external_type_specification]
-pub(crate) struct ExSessionError(SessionError);
 
 #[verifier::external_type_specification]
 pub(crate) struct ExServerMessage(ServerMessage);

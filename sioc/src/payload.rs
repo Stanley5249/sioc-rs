@@ -51,7 +51,7 @@ impl DeserializePayload for () {
 ///
 /// Returns an error if a field fails to serialize.
 pub fn event_to_json<E: EventType + SerializePayload>(event: &E) -> Result<String, PayloadError> {
-    to_json(&Array(Some(E::NAME), event))
+    to_json::<E>(&Array(Some(E::NAME), event))
 }
 
 /// Decodes an event from `[name, ...fields]` and checks the name.
@@ -69,7 +69,7 @@ pub fn event_from_json<E: EventType + DeserializePayload>(json: &str) -> Result<
 ///
 /// Returns an error if a field fails to serialize.
 pub fn ack_to_json<A: AckType + SerializePayload>(ack: &A) -> Result<String, PayloadError> {
-    to_json(&Array(None, ack))
+    to_json::<A>(&Array(None, ack))
 }
 
 /// Decodes an ack from `[...fields]`.
@@ -102,7 +102,8 @@ impl DeserializePayload for First {
     }
 }
 
-pub(crate) fn to_json<T: serde::Serialize>(value: &T) -> Result<String, PayloadError> {
+/// Names `T` in an error.
+pub(crate) fn to_json<T>(value: &impl serde::Serialize) -> Result<String, PayloadError> {
     let mut buffer = Vec::new();
     let mut serializer = serde_json::Serializer::new(&mut buffer);
     serde_path_to_error::serialize(value, &mut serializer).map_err(PayloadError::new::<T>)?;
@@ -197,6 +198,7 @@ mod tests {
     use super::*;
     use crate::marker::{NoAck, NoBinary};
 
+    #[derive(Debug)]
     struct Ping;
 
     impl EventType for Ping {
@@ -228,13 +230,18 @@ mod tests {
 
     #[test]
     fn errors_name_the_type_and_the_path() {
-        let error = to_json(&std::collections::BTreeMap::from([(vec![1u8], 0)]))
+        let error = to_json::<Ping>(&std::collections::BTreeMap::from([(vec![1u8], 0)]))
             .unwrap_err()
             .to_string();
-        assert!(error.contains("BTreeMap") && error.contains("key must be a string"));
+        assert!(error.contains("Ping") && error.contains("key must be a string"));
         let error = from_json_seed(r#"[1,"x"]"#, PhantomData::<Vec<u32>>)
             .unwrap_err()
             .to_string();
         assert!(error.contains("[1]"), "{error}");
+        let error = event_from_json::<Ping>(r#"["pong"]"#).unwrap_err();
+        assert!(
+            std::error::Error::source(&error).is_none(),
+            "the message already has it"
+        );
     }
 }
