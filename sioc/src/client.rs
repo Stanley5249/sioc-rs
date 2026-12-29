@@ -760,12 +760,15 @@ impl SocketReceiver {
         self.packet_rx.is_empty()
     }
 
-    /// Receives the next event as `E`, skipping other packets, or `None` at
+    /// Receives the next event as `E`, skipping confirmations, or `None` at
     /// the end. Cancel safe.
     ///
     /// # Errors
     ///
-    /// Returns an error if the event does not convert into `E`.
+    /// Returns an error if the event does not convert into `E`, such as one
+    /// with another name. That event is gone, and the next call goes on after
+    /// it. Listen for an [`EventRouter`](crate::event::EventRouter) to receive
+    /// several events.
     pub async fn listen<E: TryFrom<DynEvent>>(&mut self) -> Result<Option<E>, E::Error> {
         loop {
             match self.recv().await {
