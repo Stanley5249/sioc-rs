@@ -32,6 +32,8 @@ The last column names the theorems in [`rules.rs`](../sioc/src/spec/rules.rs), [
 | A8 | A name can connect again right after it disconnected. A name and a connection that nobody uses are released. After cancelling an attempt, the driver checks for shutdown before waiting again. | `settled`, `disconnect`, `join`, `Core::step`, `driver::run`, tests |
 | A9 | Every queue and every message from the server is bounded. Only requests that wait for an ack are not, because the application holds their handles. | `buffers`, `Io::switch`, `Session::has_room`, `Session::bounded`, `websocket::run`, `decode_payload`, `Polling::wf`, tests |
 
+The Engine.IO path cannot change the server or the scheme. Polling disables HTTP retries because repeating a POST can duplicate an event (A2).
+
 For C1, a WebSocket Pong counts as a receipt only if it echoes a pending Ping on that connection. A receipt covers all earlier requests. Unrelated and duplicate Pongs have no effect. The answer to a POST counts only if it has status 200 and the body `ok` or `OK`, and no redirect led to it. Any other answer ends the session.
 
 A session starts with an Open packet that has a `sid` and a ping window above zero. Without them no later request could name the session, or it would time out at once.

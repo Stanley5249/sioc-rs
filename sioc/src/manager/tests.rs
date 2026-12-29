@@ -763,6 +763,7 @@ async fn the_builder_configures_handshakes_and_failures_hide_the_url() {
     let url = format!("http://{}/?token=private", listener.local_addr().unwrap());
     for (transport, status, custom, expected) in [
         (Transport::Polling, 401, true, SessionError::HttpStatus(401)),
+        (Transport::Polling, 503, true, SessionError::HttpStatus(503)),
         (
             Transport::WebSocket,
             503,
@@ -780,7 +781,19 @@ async fn the_builder_configures_handshakes_and_failures_hide_the_url() {
         ),
     ] {
         let limit = Duration::from_millis(if status == 0 { 500 } else { 20_000 });
-        let http = reqwest::Client::builder().no_proxy().user_agent("custom");
+        let retry = reqwest::retry::for_host("127.0.0.1")
+            .no_budget()
+            .classify_fn(|response| {
+                if response.status() == Some(reqwest::StatusCode::SERVICE_UNAVAILABLE) {
+                    response.retryable()
+                } else {
+                    response.success()
+                }
+            });
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .user_agent("custom")
+            .retry(retry);
         let mut builder = ClientBuilder::new(url.parse().unwrap())
             .path("custom/")
             .transport(transport)
@@ -809,6 +822,21 @@ async fn the_builder_configures_handshakes_and_failures_hide_the_url() {
         client.join().await;
     }
 
+    for path in [
+        "//other.invalid/",
+        "https://other.invalid/",
+        r"\\other.invalid/",
+    ] {
+        let client = ClientBuilder::new(url.parse().unwrap())
+            .path(path)
+            .reconnection(None)
+            .open()
+            .unwrap();
+        let (_tx, _rx) = client.connect("/").unwrap();
+        let (stream, _) = within(listener.accept()).await.unwrap();
+        drop(stream);
+        client.join().await;
+    }
     drop(listener);
     for transport in [Transport::Polling, Transport::WebSocket] {
         let builder = ClientBuilder::new(url.parse().unwrap()).transport(transport);

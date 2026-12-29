@@ -154,7 +154,10 @@ impl std::fmt::Debug for ClientBuilder {
 /// The answer to a redirected request says nothing about the request (C1), and
 /// the request itself could reach another server.
 fn direct(client: reqwest::ClientBuilder) -> reqwest::Result<reqwest::Client> {
-    client.redirect(reqwest::redirect::Policy::none()).build()
+    client
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
 }
 
 impl ClientBuilder {
@@ -175,16 +178,17 @@ impl ClientBuilder {
     }
 
     /// Sets the Engine.IO path, joined to the URL (default: `"socket.io/"`).
-    /// Keep the trailing slash, which the server expects by default.
+    /// The path cannot change the origin. Keep the trailing slash, which the
+    /// server expects by default.
     pub fn path(mut self, path: impl Into<String>) -> Self {
         self.path = path.into();
         self
     }
 
-    /// Builds the HTTP client for polling, which never follows a redirect,
-    /// whatever `client` says. A response over 64 MiB or 65,536 packets ends
-    /// the connection. Closing a polling session waits for the server
-    /// to answer the Close request, up to 30 seconds.
+    /// Builds the HTTP client for polling, which never retries or follows a
+    /// redirect, whatever `client` says. A response over 64 MiB or 65,536
+    /// packets ends the connection. Closing a polling session waits for the
+    /// server to answer the Close request, up to 30 seconds.
     ///
     /// # Errors
     ///
@@ -258,7 +262,13 @@ impl ClientBuilder {
                 "invalid channel capacity {capacity}"
             );
         }
-        let mut url = self.url.join(&self.path)?;
+        // Force a path reference even for a scheme or a double slash.
+        let prefix = if self.path.starts_with('/') {
+            "/."
+        } else {
+            "./"
+        };
+        let mut url = self.url.join(&format!("{prefix}{}", self.path))?;
         // The query of the base URL goes to every request.
         url.set_query(self.url.query());
 
