@@ -707,6 +707,13 @@ mod tests {
         }
     }
 
+    /// Reading it level by level takes quadratic time.
+    #[test]
+    fn too_deep_binary_is_refused_early() {
+        let json = "[".repeat(20_000) + &"]".repeat(20_000);
+        assert!(!fits(&json, 1));
+    }
+
     #[test]
     fn control_packets_and_names_accept_cut_text() {
         let Ok(Some((_, Decoded::Connect(connect)))) =

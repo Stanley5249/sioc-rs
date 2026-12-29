@@ -64,9 +64,10 @@ fn trusted(text: &str) -> Vec<String> {
         } else if let Some(name) = word_after(code, "axiom fn ") {
             names.push(format!("axiom {name}"));
         }
+        let dense: String = code.split_whitespace().collect();
         for escape in ["assume(", "admit(", "assume_new("] {
             assert!(
-                !code.contains(escape),
+                !dense.contains(escape),
                 "a proof must not skip a step: {code}"
             );
         }

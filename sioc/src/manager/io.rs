@@ -160,3 +160,40 @@ impl Sending<'_> {
 pub(crate) fn ignored() {
     tracing::debug!("ignored a packet out of place");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// All three branches stay ready, as with a server that never pauses.
+    #[tokio::test]
+    async fn queued_messages_hold_back_neither_writes_nor_receipts() {
+        const QUEUED: usize = 1000;
+        let (server_tx, mut server_rx) = mpsc::channel(QUEUED);
+        for _ in 0..QUEUED {
+            server_tx
+                .try_send(ServerMessage::Text("2[]".into()))
+                .unwrap();
+        }
+        let (client_tx, _client_rx) = mpsc::channel(1);
+        let (receipts_tx, mut receipts) = watch::channel(0);
+        receipts_tx.send_replace(1);
+
+        let (mut turns, mut wrote, mut received) = (0, false, false);
+        while !(wrote && received) {
+            let sending = Sending {
+                client_tx: &client_tx,
+                receipts: &mut receipts,
+            };
+            match ready(&mut server_rx, sending, true).await {
+                Ready::Message(_) => {}
+                Ready::Event(Event::Receipt(1)) => received = true,
+                // The permit goes back, so there is room again.
+                Ready::Event(_) => wrote = true,
+            }
+            turns += 1;
+            // A fair wait takes this long once in 10^12 runs.
+            assert!(turns < 100, "waited for {turns} other events");
+        }
+    }
+}

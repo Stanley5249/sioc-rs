@@ -267,6 +267,21 @@ async fn early_events_wait_for_their_own_confirmation() {
     assert!(matches!(other.close_reason(), Some(CloseReason::Server)));
     session.send(r#"2/a,["still here"]"#).await;
     assert_eq!(next_event(&mut rx).await.payload, r#"["still here"]"#);
+
+    let (refused, _rx) = rig.client.connect("/c").unwrap();
+    session.expect("0/c,").await;
+    session.send(r#"2/c,["refused"]"#).await;
+    session.send(r#"4/c,{"message":"no"}"#).await;
+    within(refused.closed()).await;
+    let (_tx, mut rx) = rig.client.connect("/c").unwrap();
+    session.expect("0/c,").await;
+    session.send(r#"2/c,["welcome"]"#).await;
+    session.send(r#"0/c,{"sid":"c"}"#).await;
+    assert!(matches!(
+        within(rx.recv()).await,
+        Some(ServerPacket::Connect(_))
+    ));
+    assert_eq!(next_event(&mut rx).await.payload, r#"["welcome"]"#);
 }
 
 #[tokio::test(start_paused = true)]
