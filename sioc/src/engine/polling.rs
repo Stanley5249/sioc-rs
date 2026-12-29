@@ -475,6 +475,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_bad_polling_part_preserves_the_valid_prefix() {
+        for bad in ["9", "b!", ""] {
+            let (mut rig, session) = rig(5000, false, &[]).await;
+            let server = async {
+                let mut get = accept(&rig.listener, "GET").await;
+                answer(&mut get, &format!("4first\x1e4second\x1e{bad}\x1e4later")).await;
+                for expected in ["first", "second"] {
+                    assert_eq!(
+                        rig._server_rx.recv().await,
+                        Some(ServerMessage::Text(expected.into()))
+                    );
+                }
+                assert_eq!(rig._server_rx.recv().await, None);
+            };
+            let (out, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(session, server)
+            })
+            .await
+            .unwrap();
+            assert!(matches!(out, Err(SessionError::Protocol(_))));
+        }
+    }
+
+    #[tokio::test]
     async fn a_post_needs_the_answer_ok() {
         // python-engineio answers in uppercase.
         for (status, body, accepted) in [

@@ -56,7 +56,7 @@ A7 leaves the pace to the application. Behind a full receiver the queues fill up
 
 ## Differences from the documents
 
-- A polling response over the size or packet limit of [`ClientBuilder::http_client`](../sioc/src/client.rs) ends the session before any packet in that response is accepted (A9). The limits also apply to the handshake. A WebSocket message has the same size limit, unless a custom connector changes it.
+- A polling response over the size or packet limit of [`ClientBuilder::http_client`](../sioc/src/client.rs) ends the session before any packet in that response is accepted (A9). The limits also apply to the handshake. Within a UTF-8 response that meets those limits, a malformed Engine.IO packet ends the batch after the preceding valid packets have been delivered. A WebSocket message has the same size limit, unless a custom connector changes it.
 - The Engine.IO document pauses polling before it opens the WebSocket. This client probes first and pauses polling once the server answers, like the JavaScript client. Otherwise a proxy that blocks WebSocket would hold up every packet until the probe fails. P6 states what the pause is for.
 - The documents set no limit for attachments. A received packet with more than `MAX_ATTACHMENTS` ends the connection, because the limit bounds what a server can make the client hold.
 - An event from the server with a [reserved name](parity.md#manager-and-socketio-client) ends the connection, like in the JavaScript client. The documents only forbid clients to send one.

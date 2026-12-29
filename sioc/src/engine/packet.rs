@@ -51,6 +51,9 @@ pub(crate) enum Packet {
     Binary(Bytes),
     Upgrade,
     Noop,
+    /// A malformed polling part or a part after it. Keep its place so earlier
+    /// messages reach the manager before the session reports the error.
+    Invalid(ByteString, SessionError),
 }
 
 /// Python-engineio refuses a POST with more packets.
@@ -76,7 +79,7 @@ impl Packet {
 
     /// Whether clients send it too.
     pub(crate) open spec fn is_sent(self) -> bool {
-        !(self is Open || self is Noop)
+        !(self is Open || self is Noop || self is Invalid)
     }
 
     pub(crate) open spec fn text(self) -> Seq<char> {
@@ -88,13 +91,14 @@ impl Packet {
             Packet::Message(data) => seq!['4'] + ns_text(data),
             Packet::Upgrade => seq!['5'],
             Packet::Noop => seq!['6'],
+            Packet::Invalid(text, _) => ns_text(text),
             Packet::Binary(bytes) => seq!['b'] + base64(bytes),
         }
     }
 
     /// Whether the text says so. A type without data ignores any.
     pub(crate) open spec fn is_read(self, text: Seq<char>) -> bool {
-        &&& text.len() > 0 && text[0] == self.text()[0]
+        &&& if self is Invalid { text == self.text() } else { text.len() > 0 && text[0] == self.text()[0] }
         &&& match self {
             Packet::Ping(data) | Packet::Pong(data) | Packet::Message(data) => text.drop_first() == ns_text(data),
             Packet::Binary(bytes) => text.drop_first() == base64(bytes),
@@ -192,7 +196,7 @@ impl Packet {
                 proof! { assert(out@ =~= old(out)@ + self.text()); }
                 return;
             }
-            Self::Open(_) | Self::Noop => unreachable!("only servers send it"),
+            Self::Open(_) | Self::Noop | Self::Invalid(..) => unreachable!("only servers send it"),
         };
         out.push(kind);
         out.push_str(data);
@@ -214,6 +218,7 @@ impl Packet {
             Self::Binary(bytes) => ("binary", bytes.len()),
             Self::Upgrade => ("upgrade", 0),
             Self::Noop => ("noop", 0),
+            Self::Invalid(..) => ("invalid", 0),
         }
     }
 }
@@ -254,6 +259,7 @@ fn decode_payload(body: &ByteString) -> Result<VecDeque<Packet>, SessionError> {
     }
     let mut packets = VecDeque::new();
     let mut rest = Some(body.as_str());
+    let mut failure = None;
     #[cfg_attr(verus_only, verus_spec(
         invariant
             parts(ns_text(*body)).len() <= MAX_POLL_PACKETS,
@@ -273,15 +279,23 @@ fn decode_payload(body: &ByteString) -> Result<VecDeque<Packet>, SessionError> {
             Some((part, more)) => (part, Some(more)),
             None => (text, None),
         };
-        let packet = match text::pop(part) {
-            Some(('b', base64)) => match text::from_base64(base64) {
-                Some(bytes) => Packet::Binary(bytes),
-                None => {
-                    let reason = "invalid base64 in a polling payload";
-                    return Err(SessionError::Protocol(reason));
-                }
+        let decoded = match (failure, text::pop(part)) {
+            (Some(error), _) => Err(error),
+            (None, Some(('b', base64))) => match text::from_base64(base64) {
+                Some(bytes) => Ok(Packet::Binary(bytes)),
+                None => Err(SessionError::Protocol(
+                    "invalid base64 in a polling payload",
+                )),
             },
-            _ => Packet::decode_part(body, part)?,
+            _ => Packet::decode_part(body, part),
+        };
+        let packet = match decoded {
+            Ok(packet) => packet,
+            Err(error) if packets.is_empty() => return Err(error),
+            Err(error) => {
+                failure = Some(error);
+                Packet::Invalid(body.slice_ref(part), error)
+            }
         };
         io::trace("received packet", &packet);
         packets.push_back(packet);

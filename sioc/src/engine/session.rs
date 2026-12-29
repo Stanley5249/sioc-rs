@@ -274,7 +274,7 @@ impl Session {
         requires old(self).wf(), old(self).waits() is None,
         ensures
             final(self).wf(),
-            out is Err <==> packet is Close,
+            out is Err <==> packet is Close || packet is Invalid,
             final(self).sends_like(*old(self)),
             final(self).log().read == old(self).log().read.push(packet),
             given(final(self).log().read) == given(old(self).log().read) + waiting(final(self).waits()),
@@ -303,6 +303,7 @@ impl Session {
                 }
             }
             Packet::Close => return Err(SessionError::PeerClosed),
+            Packet::Invalid(_, error) => return Err(error),
             Packet::Noop => {}
             Packet::Open(_) | Packet::Pong(_) | Packet::Upgrade => io::ignored(&packet),
         }
