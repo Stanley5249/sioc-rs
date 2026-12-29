@@ -171,8 +171,7 @@ impl State {
 }
 
 pub proof fn inv_init()
-    ensures
-        State::new().inv(),
+    ensures State::new().inv(),
 {
 }
 
@@ -202,12 +201,8 @@ pub proof fn kept(unsent: Seq<(Msg, Kind)>)
 }
 
 proof fn step_write(s: State, label: Label)
-    requires
-        s.inv(),
-        s.enabled(label),
-        label is Write,
-    ensures
-        s.next(label).inv(),
+    requires s.inv(), s.enabled(label), label is Write,
+    ensures s.next(label).inv(),
 {
     hide(State::phase);
     hide(State::ordered);
@@ -220,52 +215,40 @@ proof fn step_write(s: State, label: Label)
     assert(next.calm ==> next.complete()) by { reveal(State::phase); reveal(State::complete); }
 }
 
-proof fn step_handle(s: State, label: Label)
-    requires s.inv(), s.enabled(label), label is Connect || label is Emit || label is Leave,
+proof fn step_input(s: State, label: Label)
+    requires s.inv(), s.enabled(label),
+        label is Connect || label is Emit || label is Leave || label is Kick || label is Push,
     ensures s.next(label).inv(),
 {
-    let next = s.next(label);
     if exists|k| s.confirms(k) {
-        assert(next.confirms(choose|k| s.confirms(k)));
+        assert(s.next(label).confirms(choose|k| s.confirms(k)));
     }
 }
 
-proof fn step_server(s: State, label: Label)
-    requires s.inv(), s.enabled(label), label is Kick || label is Push || label is Serve,
+proof fn step_serve(s: State, label: Label)
+    requires s.inv(), s.enabled(label), label is Serve,
     ensures s.next(label).inv(),
 {
     let next = s.next(label);
-    if label is Serve {
-        assert(next.down.len() > 0 ==> next.confirms(next.down.len() - 1)
-            || !(s.up.first() is Connect) || !label->accept);
-    } else if exists|k| s.confirms(k) {
-        assert(next.confirms(choose|k| s.confirms(k)));
-    }
-}
-
-proof fn step_deliver(s: State, label: Label)
-    requires s.inv(), s.enabled(label), label is Deliver,
-    ensures s.next(label).inv(),
-{
-    let next = s.next(label);
-    if exists|k| s.confirms(k) {
-        let k = choose|k| s.confirms(k);
-        assert(k > 0 ==> next.confirms(k - 1));
-    }
+    assert(next.down.len() > 0 ==> next.confirms(next.down.len() - 1)
+        || !(s.up.first() is Connect) || !label->accept);
 }
 
 pub proof fn inv_next(s: State, label: Label)
-    requires
-        s.inv(),
-        s.enabled(label),
-    ensures
-        s.next(label).inv(),
+    requires s.inv(), s.enabled(label),
+    ensures s.next(label).inv(),
 {
+    let next = s.next(label);
     match label {
-        Label::Connect(_) | Label::Emit(_) | Label::Leave => step_handle(s, label),
-        Label::Kick | Label::Push | Label::Serve { .. } => step_server(s, label),
+        Label::Connect(_) | Label::Emit(_) | Label::Leave | Label::Kick | Label::Push => step_input(s, label),
+        Label::Serve { .. } => step_serve(s, label),
         Label::Write(_) => step_write(s, label),
-        Label::Deliver(_) => step_deliver(s, label),
+        Label::Deliver(_) => {
+            if exists|k| s.confirms(k) {
+                let k = choose|k| s.confirms(k);
+                assert(k > 0 ==> next.confirms(k - 1));
+            }
+        },
         Label::Lose => kept(s.client.unsent),
         Label::Receipt(_) | Label::Forget => {},
     }

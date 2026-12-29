@@ -27,8 +27,7 @@ pub open spec fn reachable(s: State) -> bool {
 }
 
 proof fn holds(labels: Seq<Label>)
-    ensures
-        run(labels) is Some ==> run(labels)->0.inv(),
+    ensures run(labels) is Some ==> run(labels)->0.inv(),
     decreases labels.len(),
 {
     if labels.len() == 0 {
@@ -43,20 +42,15 @@ proof fn holds(labels: Seq<Label>)
 }
 
 pub proof fn inv(s: State)
-    requires
-        reachable(s),
-    ensures
-        s.inv(),
+    requires reachable(s),
+    ensures s.inv(),
 {
     holds(choose|labels| run(labels) == Some(s));
 }
 
 pub proof fn reaches(s: State, label: Label)
-    requires
-        reachable(s),
-        s.enabled(label),
-    ensures
-        reachable(s.next(label)),
+    requires reachable(s), s.enabled(label),
+    ensures reachable(s.next(label)),
 {
     let labels = choose|labels| run(labels) == Some(s);
     assert(labels.push(label).drop_last() =~= labels);
@@ -66,9 +60,7 @@ pub proof fn reaches(s: State, label: Label)
 /// P1, P2, C1, C2 and C3: what the server may rely on. It either ended the name
 /// a moment ago, or everything it gets fits the socket it knows.
 pub proof fn server_gets_what_fits(s: State)
-    requires
-        reachable(s),
-        s.up.len() > 0,
+    requires reachable(s), s.up.len() > 0,
     ensures
         match s.up.first() {
             Up::Connect(_) => s.member is Absent || s.member is Ended,
@@ -90,8 +82,7 @@ pub proof fn socket_gets_its_own(s: State, connection: u64)
         s.enabled(Label::Deliver(connection)),
         s.client.passes(s.down.first().kind())
             || s.next(Label::Deliver(connection)).client.socket != s.client.socket,
-    ensures
-        s.client.socket == Some(s.down.first().socket()),
+    ensures s.client.socket == Some(s.down.first().socket()),
 {
     inv(s);
 }
@@ -99,9 +90,7 @@ pub proof fn socket_gets_its_own(s: State, connection: u64)
 /// A2: whatever leaves next was accepted after all that left before, on any
 /// connection, and so was what the server gets next.
 pub proof fn in_order_at_most_once(s: State, label: Label)
-    requires
-        reachable(s),
-        s.enabled(label),
+    requires reachable(s), s.enabled(label),
     ensures
         s.next(label).sent >= s.sent,
         s.next(label).served >= s.served,
@@ -128,9 +117,7 @@ pub open spec fn pending(s: State, number: nat) -> bool {
 /// A4: without a failure, a server that ends the name or an early `disconnect`,
 /// the server gets every packet, and gets it while the socket is joined.
 pub proof fn nothing_lost(s: State)
-    requires
-        reachable(s),
-        s.calm,
+    requires reachable(s), s.calm,
     ensures
         forall|number| s.served <= number < s.accepted ==> pending(s, number),
         s.up.len() > 0 && s.up.first() is Msg ==> s.up.first()->Msg_0.number == s.served && s.member is Joined,
@@ -151,8 +138,7 @@ pub proof fn nothing_lost(s: State)
 /// A3: a lost connection keeps the events that never left, in order, and drops
 /// the replies.
 pub proof fn events_survive(s: State)
-    requires
-        reachable(s),
+    requires reachable(s),
     ensures
         ({
             let (old, new) = (s.client.unsent, s.next(Label::Lose).client.unsent);
@@ -194,11 +180,8 @@ pub open spec fn work(s: State) -> int {
 
 /// A8: progress runs out, in any order and for any queue.
 pub proof fn progress_ends(s: State, label: Label)
-    requires
-        reachable(s),
-        progress(s, label),
-    ensures
-        0 <= work(s.next(label)) < work(s),
+    requires reachable(s), progress(s, label),
+    ensures 0 <= work(s.next(label)) < work(s),
 {
     inv(s);
 }

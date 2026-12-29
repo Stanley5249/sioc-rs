@@ -22,27 +22,29 @@ use crate::engine::{ClientMessage, Config, Connector, ServerMessage, Transport};
 use crate::error::SessionError;
 use crate::spec::outside::{ns_text, packed};
 
+opaque_types! {
+    pub struct ExSender<T>(mpsc::Sender<T>);
+    pub struct ExWatch<T>(watch::Sender<T>);
+    pub struct ExReceiver<T>(mpsc::Receiver<T>);
+    pub struct ExWatchReceiver<T>(watch::Receiver<T>);
+    pub struct ExInstant(Instant);
+    pub(crate) struct ExSocket(Socket);
+    pub(crate) struct ExHttp(Http);
+    pub struct ExTask<T>(AbortOnDropHandle<T>);
+    pub struct ExJoinError(tokio::task::JoinError);
+    pub struct ExUtf8Error(core::str::Utf8Error);
+    pub struct ExUtf8Bytes(Utf8Bytes);
+    pub struct ExCloseFrame(CloseFrame);
+    pub struct ExRawFrame(RawFrame);
+    pub struct ExTungsteniteError(tungstenite::Error);
+    pub struct ExPending<T>(core::future::Pending<T>);
+    pub struct ExTimeout<F>(tokio::time::Timeout<F>);
+    pub(crate) struct ExConnector(Connector);
+    pub struct ExUrl(url::Url);
+    pub struct ExClient(reqwest::Client);
+}
+
 verus! {
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-#[verifier::reject_recursive_types(T)]
-pub struct ExSender<T>(mpsc::Sender<T>);
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-#[verifier::reject_recursive_types(T)]
-pub struct ExWatch<T>(watch::Sender<T>);
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-#[verifier::reject_recursive_types(T)]
-pub struct ExReceiver<T>(mpsc::Receiver<T>);
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-#[verifier::reject_recursive_types(T)]
-pub struct ExWatchReceiver<T>(watch::Receiver<T>);
 
 /// `Semaphore::MAX_PERMITS`.
 pub open spec fn max_capacity() -> usize {
@@ -50,73 +52,24 @@ pub open spec fn max_capacity() -> usize {
 }
 
 pub assume_specification<T>[ mpsc::channel::<T> ](capacity: usize) -> (out: (mpsc::Sender<T>, mpsc::Receiver<T>))
-    requires
-        0 < capacity <= max_capacity(),
-    ensures
-        sent(out.0) == Seq::<T>::empty(),
-        taken(out.1) == Seq::<T>::empty(),
-;
+    requires 0 < capacity <= max_capacity(),
+    ensures sent(out.0) == Seq::<T>::empty(), taken(out.1) == Seq::<T>::empty();
 
 pub assume_specification<T>[ watch::channel::<T> ](init: T) -> (out: (watch::Sender<T>, watch::Receiver<T>))
-    ensures
-        shared_value(out.0) == init,
-;
+    ensures shared_value(out.0) == init;
 
 /// What the receivers see.
 pub uninterp spec fn shared_value<T>(tx: watch::Sender<T>) -> T;
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExInstant(Instant);
 
 pub assume_specification[ <url::Url as Clone>::clone ](url: &url::Url) -> url::Url;
 
 pub assume_specification[ <reqwest::Client as Clone>::clone ](client: &reqwest::Client) -> reqwest::Client;
 
 #[verifier::external_type_specification]
-#[verifier::external_body]
-pub(crate) struct ExSocket(Socket);
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub(crate) struct ExHttp(Http);
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-#[verifier::reject_recursive_types(T)]
-pub struct ExTask<T>(AbortOnDropHandle<T>);
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExJoinError(tokio::task::JoinError);
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExUtf8Error(core::str::Utf8Error);
-
-#[verifier::external_type_specification]
 pub struct ExFrame(Frame);
 
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExUtf8Bytes(Utf8Bytes);
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExCloseFrame(CloseFrame);
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExRawFrame(RawFrame);
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExTungsteniteError(tungstenite::Error);
-
 pub assume_specification[ <Utf8Bytes as From<String>>::from ](text: String) -> (out: Utf8Bytes)
-    ensures
-        out == to_utf8(text@),
-;
+    ensures out == to_utf8(text@);
 
 pub assume_specification[ <SessionError as From<tungstenite::Error>>::from ](error: tungstenite::Error) -> SessionError;
 
@@ -126,27 +79,17 @@ pub assume_specification[ <ByteString as TryFrom<bytes::Bytes>>::try_from ](body
 >)
     ensures
         out is Ok ==> ns_text(out->Ok_0) == decoded(body),
-        is_text(body) ==> out is Ok,
-;
+        is_text(body) ==> out is Ok;
 
 /// The bytes are UTF-8.
 pub uninterp spec fn is_text(bytes: bytes::Bytes) -> bool;
 
 pub assume_specification[ <bytes::Bytes as From<Utf8Bytes>>::from ](text: Utf8Bytes) -> (out: bytes::Bytes)
-    ensures
-        is_text(out) && decoded(out) == utf8(text),
-;
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-#[verifier::reject_recursive_types(T)]
-pub struct ExPending<T>(core::future::Pending<T>);
+    ensures is_text(out) && decoded(out) == utf8(text);
 
 /// Nothing comes after it.
 pub assume_specification<T>[ core::future::pending::<T> ]() -> (out: core::future::Pending<T>)
-    ensures
-        !out.awaited(),
-;
+    ensures !out.awaited();
 
 /// The server wants TLS.
 pub open spec fn is_secure(scheme: Seq<char>) -> bool {
@@ -155,30 +98,13 @@ pub open spec fn is_secure(scheme: Seq<char>) -> bool {
 
 pub assume_specification<T>[ Box::<T>::pin ](value: T) -> Pin<Box<T>>;
 
-#[verifier::external_type_specification]
-#[verifier::external_body]
-#[verifier::reject_recursive_types(F)]
-pub struct ExTimeout<F>(tokio::time::Timeout<F>);
-
 pub assume_specification<F: IntoFuture>[ tokio::time::timeout::<F> ](limit: core::time::Duration, future: F) -> tokio::time::Timeout<F::IntoFuture>;
 
 #[verifier::external_type_specification]
 pub(crate) struct ExConfig(Config);
 
 #[verifier::external_type_specification]
-#[verifier::external_body]
-pub(crate) struct ExConnector(Connector);
-
-#[verifier::external_type_specification]
 pub struct ExTransport(Transport);
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExUrl(url::Url);
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExClient(reqwest::Client);
 
 /// The bodies that the server answered GETs with.
 pub(crate) uninterp spec fn got(http: Http) -> Seq<bytes::Bytes>;
@@ -354,8 +280,7 @@ pub(crate) struct Log {
 }
 
 pub(crate) fn new_log() -> (out: Ghost<Log>)
-    ensures
-        out@ == (Log { read: seq![], work: seq![], out: seq![] }),
+    ensures out@ == (Log { read: seq![], work: seq![], out: seq![] }),
 {
     Ghost(Log { read: seq![], work: seq![], out: seq![] })
 }
@@ -452,22 +377,16 @@ pub(crate) open spec fn linked(session: Session, ports: Ports) -> bool {
 
 /// The next body takes `packets`.
 pub(crate) proof fn carry_body(posts: Seq<Seq<char>>, out: Seq<Out>, packets: Seq<Packet>)
-    requires
-        carry(posts, out),
-        packets.len() > 0,
-    ensures
-        carry(posts.push(batch(packets)), out + outs(packets)),
+    requires carry(posts, out), packets.len() > 0,
+    ensures carry(posts.push(batch(packets)), out + outs(packets)),
 {
     assert(joined(out + outs(packets), out, outs(packets)));
     assert(posts.push(batch(packets)).drop_last() =~= posts);
 }
 
 pub(crate) proof fn arrive_body(all: Seq<Packet>, first: Seq<Packet>, bodies: Seq<bytes::Bytes>, body: bytes::Bytes, last: Seq<Packet>)
-    requires
-        arrive(all, first, bodies),
-        holds(body, last),
-    ensures
-        arrive(all + last, first, bodies.push(body)),
+    requires arrive(all, first, bodies), holds(body, last),
+    ensures arrive(all + last, first, bodies.push(body)),
 {
     assert(bodies.push(body).drop_last() =~= bodies);
     assert(joined(all + last, all, last));

@@ -98,9 +98,7 @@ impl Path {
 }
 
 proof fn longer(path: Path, act: Act, w: World)
-    requires
-        path.legal(),
-        path.worlds.last().next(w, act),
+    requires path.legal(), path.worlds.last().next(w, act),
     ensures
         path.then(act, w).legal(),
         path.then(act, w).worlds.last() == w,
@@ -116,8 +114,7 @@ proof fn longer(path: Path, act: Act, w: World)
 
 /// The names of a core that use their turns or not.
 proof fn in_use(core: Core, ns: Ns)
-    requires
-        core.wf(),
+    requires core.wf(),
     ensures
         order(core.names@).no_duplicates(),
         core.at(ns) != Client::<Message>::new() ==> order(core.names@).contains(ns),
@@ -163,13 +160,11 @@ proof fn acts(w: World, log: Log, old: Core, from: u64, act: Act, to: Log, new: 
         in_use(new, seq![]);
         assert forall|ns: Ns| (next.names)(ns).client.ready() implies #[trigger] next.turns.contains(ns) by {
             in_use(new, ns);
-            assert(state(new.names@, ns) == filled((next.names)(ns).client, to(ns)));
         }
         assert forall|a: Ns, b: Ns| w.ready(b) && !(act is Write && act->Write_0 == b)
             && #[trigger] before(next.turns, a, b) implies before(w.turns, a, b)
             && !(act is Write && act->Write_0 == a) by {
             in_use(old, b);
-            assert(state(old.names@, b) == filled((w.names)(b).client, log(b)));
         }
     }
     world_next(w, next, act);
@@ -187,25 +182,16 @@ proof fn idle(w: World, log: Log, old: Core, from: u64, new: Core, connection: u
         keeps_turns(new.names@, old.names@),
         new.next_id >= old.next_id,
         connection >= from,
-    ensures
-        path == Path::at(w),
-        path.legal(),
-        models(w, log, new, connection),
+    ensures path == Path::at(w), path.legal(), models(w, log, new, connection),
 {
     assert forall|a: Ns, b: Ns| w.ready(b) && #[trigger] before(order(new.names@), a, b) implies before(w.turns, a, b) by {
         in_use(old, b);
-        assert(state(old.names@, b) == filled((w.names)(b).client, log(b)));
     }
     Path::at(w)
 }
 
 proof fn asks_for(w: World, log: Log, old: Core, from: u64, new: Core, connection: u64) -> (out: (Path, Log))
-    requires
-        models(w, log, old, from),
-        old.wf(),
-        new.wf(),
-        asked(new, old),
-        connection >= from,
+    requires models(w, log, old, from), old.wf(), new.wf(), asked(new, old), connection >= from,
     ensures
         out.0.legal(),
         out.0.worlds.first() == w,
@@ -218,7 +204,6 @@ proof fn asks_for(w: World, log: Log, old: Core, from: u64, new: Core, connectio
     let ns = choose|ns: Ns| #[trigger] new.same_but(old, ns) && acted(new, old, ns);
     let (is, was) = (state(new.names@, ns), state(old.names@, ns));
     let s = (w.names)(ns);
-    assert(was == filled(s.client, log(ns)));
     assert forall|other: Ns| other != ns implies #[trigger] state(new.names@, other) == state(old.names@, other) by {
         assert(new.at(other) == old.at(other));
     }
@@ -236,9 +221,6 @@ proof fn asks_for(w: World, log: Log, old: Core, from: u64, new: Core, connectio
             && (kind is Reply ==> was.wire is Connected);
         let act = Act::One(ns, Label::Emit(kind));
         let to = |other: Ns| if other == ns { log(other).push(message) } else { log(other) };
-        assert forall|i| 0 <= i < s.client.unsent.len() implies (#[trigger] s.client.unsent[i]).0.number < log(ns).len() by {
-            numbered(s);
-        }
         numbered(s);
         let msg = s.next(Label::Emit(kind)).client.unsent.last().0;
         accept_filled(s.client, log(ns), msg, message, kind);
@@ -442,8 +424,6 @@ proof fn leaves(path: Path, names: Names<Handle, Message, Waiter>, at: int) -> (
     }
     let act = Act::One(ns, Label::Leave);
     let next = w.after(act, w.turns);
-    assert(w.enabled(act));
-    assert(next.takes_turns(w, act));
     world_next(w, next, act);
     longer(path, act, next);
     let out = leaves(path.then(act, next), names, at + 1);
@@ -463,8 +443,7 @@ proof fn begins(core: Core, log: Log)
     requires
         core.names@.len() == 0,
         forall|ns: Ns| #[trigger] log(ns).len() == 0,
-    ensures
-        models(World::new(), log, core, 0),
+    ensures models(World::new(), log, core, 0),
 {
     broadcast use new_filled;
 
@@ -484,8 +463,7 @@ proof fn server_acts(w: World, log: Log, core: Core, connection: u64, act: Act, 
         act is Serve || act is One && (act->One_1 is Forget || act->One_1 is Kick || act->One_1 is Push),
         w.next(next, act),
         next.turns == w.turns,
-    ensures
-        models(next, log, core, connection),
+    ensures models(next, log, core, connection),
 {
     hide(State::inv);
     world_next(w, next, act);
@@ -552,14 +530,11 @@ proof fn hears(w: World, log: Log, old: Core, from: u64, event: Event, retry: bo
             assert forall|other: Ns| other != ns implies #[trigger] state(new.names@, other) == state(old.names@, other) by {
                 assert(new.at(other) == old.at(other));
             }
-            assert(state(old.names@, ns) == filled((w.names)(ns).client, log(ns)));
             if kind_of(packet) is Ack {
                 idle(w, log, old, from, new, connection)
             } else {
-                assert(fits((w.names)(ns), log(ns), old.next_id, from));
                 assert((w.names)(ns).down.len() > 0) by {
                     broadcast use vstd::seq_lib::group_to_multiset_ensures;
-                    assert(w.down.contains(ns));
                 }
                 acts(w, log, old, from, Act::Deliver(connection), log, new, connection)
             }
@@ -599,12 +574,8 @@ proof fn hears(w: World, log: Log, old: Core, from: u64, event: Event, retry: bo
 /// A1: the driver asks an open engine for room exactly while the model has a
 /// message to write.
 pub(super) proof fn asks_for_room(w: World, log: Log, core: Core, connection: u64)
-    requires
-        models(w, log, core, connection),
-        core.wf(),
-        core.engine is Open,
-    ensures
-        core.has_ready() <==> Chore::Write.is_owed(w),
+    requires models(w, log, core, connection), core.wf(), core.engine is Open,
+    ensures core.has_ready() <==> Chore::Write.is_owed(w),
 {
     broadcast use {state_found, missing};
 

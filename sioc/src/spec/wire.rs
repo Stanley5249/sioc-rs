@@ -177,8 +177,7 @@ proof fn until_is(s: Seq<char>, stops: spec_fn(char) -> bool, at: int)
         0 <= at <= s.len(),
         forall|i| 0 <= i < at ==> !stops(#[trigger] s[i]),
         at < s.len() ==> stops(s[at]),
-    ensures
-        until(s, stops) == at,
+    ensures until(s, stops) == at,
     decreases s.len(),
 {
     if at > 0 {
@@ -187,8 +186,7 @@ proof fn until_is(s: Seq<char>, stops: spec_fn(char) -> bool, at: int)
 }
 
 pub proof fn cut_none(s: Seq<char>, separator: char)
-    ensures
-        cut(s, separator) is None <==> !s.contains(separator),
+    ensures cut(s, separator) is None <==> !s.contains(separator),
     decreases s.len(),
 {
     if s.len() > 0 && s[0] != separator {
@@ -207,10 +205,7 @@ pub proof fn cut_none(s: Seq<char>, separator: char)
 }
 
 proof fn digits_number(n: nat)
-    ensures
-        digits(n).len() > 0,
-        all_digits(digits(n)),
-        number(digits(n)) == n,
+    ensures digits(n).len() > 0, all_digits(digits(n)), number(digits(n)) == n,
     decreases n,
 {
     reveal_with_fuel(number, 2);
@@ -223,10 +218,8 @@ proof fn digits_number(n: nat)
 }
 
 proof fn cut_at(a: Seq<char>, b: Seq<char>, separator: char)
-    requires
-        !a.contains(separator),
-    ensures
-        cut(a.push(separator) + b, separator) == Some((a, b)),
+    requires !a.contains(separator),
+    ensures cut(a.push(separator) + b, separator) == Some((a, b)),
 {
     let s = a.push(separator) + b;
     assert forall|i| 0 <= i < a.len() implies s[i] != separator by {
@@ -241,8 +234,7 @@ proof fn lead_at(a: Seq<char>, b: Seq<char>)
     requires
         all_digits(a),
         b.len() > 0 ==> !is_digit(b[0]),
-    ensures
-        lead(a + b) == (a, b),
+    ensures lead(a + b) == (a, b),
 {
     let s = a + b;
     assert(forall|i| 0 <= i < a.len() ==> s[i] == a[i]);
@@ -253,10 +245,8 @@ proof fn lead_at(a: Seq<char>, b: Seq<char>)
 
 /// Whatever one peer writes, the other reads back.
 pub proof fn round_trip(frame: Frame)
-    requires
-        frame.valid(),
-    ensures
-        parse(frame.text()) == Some(frame),
+    requires frame.valid(),
+    ensures parse(frame.text()) == Some(frame),
 {
     let (text, tail) = (frame.text(), frame.tail());
     let count = digits(frame.attachments);
@@ -280,7 +270,6 @@ pub proof fn round_trip(frame: Frame)
     if frame.ns == seq!['/'] {
         assert(tail =~= rest);
     } else {
-        assert(tail[0] == '/');
         cut_at(frame.ns, rest, ',');
     }
     lead_at(id, frame.data);

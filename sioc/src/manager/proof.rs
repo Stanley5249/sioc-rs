@@ -383,25 +383,21 @@ impl<H, M, W> Core<H, M, W> {
 }
 
 pub(crate) broadcast proof fn view_push<M, W>(items: Seq<(M, Kind<W>)>, next: (M, Kind<W>))
-    ensures
-        #[trigger] view(items.push(next)) == view(items).push(item(next)),
+    ensures #[trigger] view(items.push(next)) == view(items).push(item(next)),
 {
     assert(view(items.push(next)) =~= view(items).push(item(next)));
 }
 
 pub(crate) broadcast proof fn view_pop<M, W>(items: Seq<(M, Kind<W>)>)
-    requires
-        items.len() > 0,
-    ensures
-        #[trigger] view(items.subrange(1, items.len() as int)) == view(items).drop_first(),
+    requires items.len() > 0,
+    ensures #[trigger] view(items.subrange(1, items.len() as int)) == view(items).drop_first(),
 {
     assert(view(items.subrange(1, items.len() as int)) =~= view(items).drop_first());
 }
 
 /// How one more item changes what a lost connection leaves.
 pub(crate) proof fn lemma_filter_next<M, W>(all: Seq<(M, Kind<W>)>, n: int)
-    requires
-        0 <= n < all.len(),
+    requires 0 <= n < all.len(),
     ensures
         view(all.take(n + 1)).filter(stays()) == if all[n].1 is Reply {
             view(all.take(n)).filter(stays())
@@ -415,19 +411,15 @@ pub(crate) proof fn lemma_filter_next<M, W>(all: Seq<(M, Kind<W>)>, n: int)
 
 /// A name that is over equals one that nobody uses.
 pub(crate) broadcast proof fn over_is_new<M>(client: Client<M>)
-    requires
-        client.valid(),
-        #[trigger] client.is_over(),
-    ensures
-        client == Client::<M>::new(),
+    requires client.valid(), #[trigger] client.is_over(),
+    ensures client == Client::<M>::new(),
 {
     assert(client.unsent =~= Seq::empty());
 }
 
 /// Every step keeps the state valid.
 pub(crate) proof fn lemma_valid<M>(client: Client<M>)
-    requires
-        client.valid(),
+    requires client.valid(),
     ensures
         client.leave().valid(),
         client.lose().valid(),
@@ -444,9 +436,7 @@ pub(crate) proof fn lemma_valid<M>(client: Client<M>)
 }
 
 pub(crate) broadcast proof fn found<H, M, W>(names: Names<H, M, W>, held: Held, ns: Seq<char>, at: int)
-    requires
-        distinct(names),
-        #[trigger] is_at(names, ns, at),
+    requires distinct(names), #[trigger] is_at(names, ns, at),
     ensures
         state(names, ns) == names[at]@,
         #[trigger] arrived(names, held, ns) == came(names[at], held),
@@ -460,18 +450,14 @@ pub(crate) broadcast proof fn found<H, M, W>(names: Names<H, M, W>, held: Held, 
 }
 
 pub(crate) broadcast proof fn state_found<H, M, W>(names: Names<H, M, W>, ns: Seq<char>, at: int)
-    requires
-        distinct(names),
-        #[trigger] is_at(names, ns, at),
-    ensures
-        #[trigger] state(names, ns) == names[at]@,
+    requires distinct(names), #[trigger] is_at(names, ns, at),
+    ensures #[trigger] state(names, ns) == names[at]@,
 {
     found(names, None, ns, at);
 }
 
 pub(crate) broadcast proof fn missing<H, M, W>(names: Names<H, M, W>, ns: Seq<char>)
-    requires
-        forall|at| !is_at(names, ns, at),
+    requires forall|at| !is_at(names, ns, at),
     ensures
         #[trigger] state(names, ns) == Client::<M>::new(),
         forall|held| arrived(names, held, ns) == Seq::<ServerPacket>::empty(),
@@ -491,8 +477,7 @@ proof fn matched<H, M, W>(new: Names<H, M, W>, old: Names<H, M, W>, ns: Seq<char
         distinct(old),
         forall|other, i| other != ns && #[trigger] is_at(old, other, i) ==> is_at(new, other, to(i)) && new[to(i)] == old[i],
         forall|other, i| other != ns && #[trigger] is_at(new, other, i) ==> is_at(old, other, back(i)),
-    ensures
-        same_but(new, old, ns),
+    ensures same_but(new, old, ns),
 {
     assert forall|other, held| other != ns implies state(new, other) == state(old, other)
         && #[trigger] arrived(new, held, other) == arrived(old, held, other) by {
@@ -528,10 +513,7 @@ pub(crate) proof fn replaced<H, M, W>(new: Names<H, M, W>, old: Names<H, M, W>, 
 }
 
 pub(crate) proof fn removed<H, M, W>(new: Names<H, M, W>, old: Names<H, M, W>, at: int)
-    requires
-        distinct(old),
-        0 <= at < old.len(),
-        new == old.remove(at),
+    requires distinct(old), 0 <= at < old.len(), new == old.remove(at),
     ensures
         distinct(new),
         in_order(new, old),
@@ -593,8 +575,7 @@ pub(crate) proof fn held_elsewhere<H, M, W>(names: Names<H, M, W>, held: Held, n
     requires
         distinct(names),
         held is Some ==> ns_text((held->0).0) != ns,
-    ensures
-        arrived(names, held, ns) == arrived(names, None, ns),
+    ensures arrived(names, held, ns) == arrived(names, None, ns),
 {
     if exists|i| is_at(names, ns, i) {
         let i = choose|i| is_at(names, ns, i);
@@ -657,7 +638,6 @@ pub(crate) proof fn rotated<H, M, W>(new: Core<H, M, W>, old: Core<H, M, W>, at:
     let last = rest.len() as int;
     removed(rest, old.names@, at);
     pushed(new.names@, rest, old.names@[at]);
-    assert(is_at(old.names@, name, at));
     found(new.names@, new.held, name, last);
     found(old.names@, old.held, name, at);
     assert forall|i| 0 <= i < last implies #[trigger] new.names@[i] == old.names@[if i < at { i } else { i + 1 }] by {}
@@ -671,12 +651,7 @@ pub(crate) proof fn rotated<H, M, W>(new: Core<H, M, W>, old: Core<H, M, W>, at:
         }
     }
     assert forall|ns| #![trigger new.at(ns)] #![trigger new.arrivals(ns)]
-        new.at(ns) == old.at(ns) && new.arrivals(ns) == old.arrivals(ns) by {
-        if ns != name {
-            assert(state(rest, ns) == state(old.names@, ns));
-            assert(arrived(rest, old.held, ns) == arrived(old.names@, old.held, ns));
-        }
-    }
+        new.at(ns) == old.at(ns) && new.arrivals(ns) == old.arrivals(ns) by {}
 }
 
 /// One round of a loop that changes every name: `mid` took the change, and
@@ -705,8 +680,7 @@ pub(crate) proof fn swept<H, M, W>(
         in_order(new.names@, mid.names@),
         in_order(mid.names@, head.names@),
         forall|ns| new.at(ns) == mid.at(ns),
-    ensures
-        new.sweeps(old, if mid.names@[at]@.is_over() { at } else { at + 1 }, change),
+    ensures new.sweeps(old, if mid.names@[at]@.is_over() { at } else { at + 1 }, change),
 {
     let over = mid.names@[at]@.is_over();
     let next = if over { at } else { at + 1 };
@@ -758,8 +732,6 @@ pub(crate) proof fn tidied<H, M, W>(new: Core<H, M, W>, old: Core<H, M, W>, at: 
     hide(in_order);
     broadcast use {found, state_found, missing, over_is_new};
 
-    let name = ns_text(old.names@[at].ns);
-    assert(is_at(old.names@, name, at));
     if old.names@[at]@.is_over() {
         removed(new.names@, old.names@, at);
     } else {
@@ -767,7 +739,6 @@ pub(crate) proof fn tidied<H, M, W>(new: Core<H, M, W>, old: Core<H, M, W>, at: 
     }
     assert forall|ns| #![trigger new.at(ns)] #![trigger new.arrivals(ns)]
         new.at(ns) == old.at(ns) && new.arrivals(ns) == old.arrivals(ns) by {
-        assert(ns != name ==> arrived(new.names@, new.held, ns) == arrived(old.names@, new.held, ns));
         if exists|i| is_at(old.names@, ns, i) {
             let i = choose|i| is_at(old.names@, ns, i);
             found(old.names@, old.held, ns, i);
@@ -781,9 +752,7 @@ pub(crate) proof fn all_lost<H, M, W>(new: Core<H, M, W>, old: Core<H, M, W>)
         new.wf(),
         new.same_but_names(old),
         forall|ns| new.at(ns) == old.at(ns).lose(),
-    ensures
-        at_rest(new.names@),
-        new.names@.len() == 0 || old.needs_engine(),
+    ensures at_rest(new.names@), new.names@.len() == 0 || old.needs_engine(),
 {
     broadcast use {state_found, missing};
 

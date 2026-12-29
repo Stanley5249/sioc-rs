@@ -34,17 +34,14 @@ pub(crate) open spec fn filled<M>(client: Client<Msg>, log: Seq<M>) -> Client<M>
 }
 
 pub(crate) broadcast proof fn new_filled<M>(log: Seq<M>)
-    ensures
-        #[trigger] filled(Client::new(), log) == Client::<M>::new(),
+    ensures #[trigger] filled(Client::new(), log) == Client::<M>::new(),
 {
     assert(filled(Client::new(), log).unsent =~= Seq::empty());
 }
 
 pub(crate) proof fn new_from_filled<M>(client: Client<Msg>, log: Seq<M>)
-    requires
-        filled(client, log) == Client::<M>::new(),
-    ensures
-        client == Client::<Msg>::new(),
+    requires filled(client, log) == Client::<M>::new(),
+    ensures client == Client::<Msg>::new(),
 {
     assert(filled(client, log).unsent.len() == 0);
     assert(client.unsent =~= Seq::empty());
@@ -64,15 +61,13 @@ pub(crate) proof fn kept_filled<M>(items: Seq<(Msg, Kind)>, log: Seq<M>)
 }
 
 pub(crate) broadcast proof fn lose_filled<M>(client: Client<Msg>, log: Seq<M>)
-    ensures
-        #[trigger] filled(client.lose(), log) == filled(client, log).lose(),
+    ensures #[trigger] filled(client.lose(), log) == filled(client, log).lose(),
 {
     kept_filled(client.unsent, log);
 }
 
 pub(crate) broadcast proof fn leave_filled<M>(client: Client<Msg>, log: Seq<M>)
-    ensures
-        #[trigger] filled(client.leave(), log) == filled(client, log).leave(),
+    ensures #[trigger] filled(client.leave(), log) == filled(client, log).leave(),
 {
     let first = |item: (Msg, Kind)| item.0;
     let firsts = |item: (M, Kind)| item.0;
@@ -82,8 +77,7 @@ pub(crate) broadcast proof fn leave_filled<M>(client: Client<Msg>, log: Seq<M>)
 }
 
 pub(crate) broadcast proof fn connect_filled<M>(client: Client<Msg>, log: Seq<M>, id: u64)
-    ensures
-        #[trigger] filled(client.connect(id), log) == filled(client, log).connect(id),
+    ensures #[trigger] filled(client.connect(id), log) == filled(client, log).connect(id),
 {
     assert(filled(client.connect(id), log).unsent =~= Seq::empty());
 }
@@ -113,8 +107,7 @@ pub(crate) proof fn accept_filled<M>(client: Client<Msg>, log: Seq<M>, msg: Msg,
 }
 
 pub(crate) proof fn write_filled<M>(client: Client<Msg>, log: Seq<M>, receipt: u64)
-    requires
-        client.ready(),
+    requires client.ready(),
     ensures
         filled(client.write(receipt).0, log) == filled(client, log).write(receipt).0,
         filled(client, log).write(receipt).1 == match client.write(receipt).1 {
@@ -132,8 +125,7 @@ pub(crate) proof fn write_filled<M>(client: Client<Msg>, log: Seq<M>, receipt: u
 
 /// The client only holds packets that it accepted.
 pub(crate) proof fn numbered(s: State)
-    requires
-        reachable(s),
+    requires reachable(s),
     ensures
         forall|i| 0 <= i < s.client.unsent.len() ==> (#[trigger] s.client.unsent[i]).0.number < s.accepted,
         s.client.wire is Flushing ==> forall|i| 0 <= i < s.client.wire->Flushing_0.len()

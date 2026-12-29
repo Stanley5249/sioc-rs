@@ -5,7 +5,7 @@ use vstd::prelude::*;
 
 use super::client::Wire;
 use super::link::{Change, Log, Path, asks_for_room, follows, models, writes};
-use super::liveness::Goal;
+use super::liveness::{Goal, boundary};
 use super::outside::ns_text;
 use super::session::{Label, State};
 use super::shared::{Act, Chore, Ns, Run, World, all_come, later, runs_out};
@@ -208,13 +208,15 @@ proof fn answer(t: Trace, c: Chore, i: nat)
     assert(i <= j);
     assert(!t.run.answers(c, j));
     assert(t.waits(j, s) || t.need(j, c).0 != s);
-    let k = first_change(t, c, i, j);
+    let k = boundary(i, j, |k: nat| t.need(k, c) == t.need(i, c));
     assert(!t.run.answers(c, k));
     let (p, w, a) = ((t.polls)(k), (t.run.worlds)(k), (t.run.acts)(k));
     assert(t.step(k));
     assert(t.run.steps(k));
     assert(!(a is Lose));
-    if t.need(k, c).1 == 0 {
+    if t.need(k + 1, c).1 >= t.need(i, c).1 {
+        assert(p.selected == s);
+        assert(t.need(k, c).1 == 0);
         if c is Write {
             let d = p.driver->0;
             asks_for_room(w, d.log, d.core, d.connection);
@@ -228,41 +230,12 @@ proof fn answer(t: Trace, c: Chore, i: nat)
     }
 }
 
-proof fn first_change(t: Trace, c: Chore, i: nat, j: nat) -> (k: nat)
-    requires
-        t.valid(), t.stable(i), i <= j, !t.run.will_answer(c, i),
-        t.need(j, c).0 != t.need(i, c).0 || (t.polls)(j).selected == t.need(i, c).0,
-    ensures
-        i <= k <= j,
-        t.need(k, c) == t.need(i, c),
-        (t.polls)(k).selected == t.need(i, c).0 || t.need(k + 1, c).1 < t.need(i, c).1,
-    decreases j - i,
-{
-    let (p, a) = ((t.polls)(i), (t.run.acts)(i));
-    if p.selected == t.need(i, c).0 { return i; }
-    assert(!t.run.answers(c, i));
-    assert(t.step(i));
-    assert(t.run.steps(i));
-    assert(!(a is Lose));
-    let next = t.need(i + 1, c);
-    if next.1 < t.need(i, c).1 { return i; }
-    assert(next == t.need(i, c));
-    assert(!t.run.will_answer(c, i + 1)) by {
-        if t.run.will_answer(c, i + 1) {
-            let k = choose|k: nat| i + 1 <= k && #[trigger] t.run.answers(c, k);
-        }
-    }
-    assert(t.stable(i + 1));
-    first_change(t, c, i + 1, j)
-}
-
 proof fn fair(t: Trace, stable: nat)
     requires t.valid(), t.stable(stable),
     ensures t.run.fair(),
 {
     assert forall|c: Chore, i: nat| #[trigger] t.run.will_answer(c, i) by {
         let k = if i < stable { stable } else { i };
-        assert(t.stable(k));
         answer(t, c, k);
         let j = choose|j: nat| k <= j && #[trigger] t.run.answers(c, j);
     }
@@ -312,20 +285,9 @@ proof fn buffers(r: Run, ns: Ns, capacity: nat, i: nat)
     let k = (i - 1) as nat;
     buffers(r, ns, capacity, k);
     assert(r.steps(k));
-    let (w, a) = ((r.worlds)(k), (r.acts)(k));
-    let s = (w.names)(ns);
-    let next = ((r.worlds)(i).names)(ns);
-    if let Some(label) = a.label(w, ns) {
-        assert(next == s.next(label));
-        match label {
-            Label::Emit(_) => assert(s.client.unsent.len() < capacity),
-            Label::Lose => {
-                s.client.unsent.lemma_filter_len(super::client::stays());
-            },
-            _ => {},
-        }
-    } else {
-        assert(next == s);
+    let w = (r.worlds)(k);
+    if (r.acts)(k).label(w, ns) == Some(Label::Lose) {
+        (w.names)(ns).client.unsent.lemma_filter_len(super::client::stays());
     }
 }
 
@@ -426,40 +388,20 @@ proof fn room(t: Trace, ns: Ns, socket: u64, cap: nat, i: nat) -> (k: nat)
     if !blocked(r, ns, socket, cap, i) { return i; }
     let number = ((r.worlds)(i).names)(ns).client.unsent[0].0.number;
     let j = progress(t, i, ns, i, Goal::Arrives(number));
-    if !(exists|k: nat| i <= k <= j && !#[trigger] blocked(r, ns, socket, cap, k)) {
-        full_head(r, ns, socket, cap, i, j);
-        assert(super::rules::pending(((r.worlds)(j).names)(ns), number));
-        assert(false);
-    }
-    choose|k: nat| i <= k <= j && !#[trigger] blocked(r, ns, socket, cap, k)
-}
-
-proof fn full_head(r: Run, ns: Ns, socket: u64, cap: nat, i: nat, j: nat)
-    requires r.legal(), admitted(r, ns, cap), cap > 0, i <= j,
-        forall|k: nat| i <= k <= j ==> #[trigger] blocked(r, ns, socket, cap, k),
-        forall|k: nat| i <= k ==> !(#[trigger] (r.acts)(k) is Lose),
-    ensures ((r.worlds)(i).names)(ns).client.unsent == ((r.worlds)(j).names)(ns).client.unsent,
-    decreases j - i,
-{
-    if j > i {
-        let k = (j - 1) as nat;
-        full_head(r, ns, socket, cap, i, k);
+    // While the socket stays full, the entire queue must stay put.
+    let queue = |k: nat| ((r.worlds)(k).names)(ns).client.unsent;
+    let k = boundary(i, j, |k: nat| blocked(r, ns, socket, cap, k) && queue(k) == queue(i));
+    assert(k < j);
+    if blocked(r, ns, socket, cap, k + 1) {
         buffers(r, ns, cap, k);
         assert(r.steps(k));
-        assert(blocked(r, ns, socket, cap, k));
-        assert(blocked(r, ns, socket, cap, j));
-        let (w, a) = ((r.worlds)(k), (r.acts)(k));
-        let (s, n) = ((w.names)(ns), ((r.worlds)(j).names)(ns));
-        assert(!(a is Lose));
-        match a.label(w, ns) {
-            Some(l) => {
-                assert(s.enabled(l));
-                assert(n == s.next(l));
-                assert(!(l is Emit) && !(l is Lose));
-            },
-            None => assert(n == s),
+        assert(!((r.acts)(k) is Lose));
+        if let Some(l) = (r.acts)(k).label((r.worlds)(k), ns) {
+            assert(!(l is Emit) && !(l is Lose));
         }
+        assert(queue(k + 1) == queue(k));
     }
+    k + 1
 }
 
 /// A name which has been released stays free until another connect.
@@ -480,16 +422,7 @@ proof fn stays_free(r: Run, ns: Ns, i: nat, j: nat)
     let k = (j - 1) as nat;
     stays_free(r, ns, i, k);
     assert(r.steps(k));
-    let (w, a) = ((r.worlds)(k), (r.acts)(k));
-    let (s, n) = ((w.names)(ns), ((r.worlds)(j).names)(ns));
-    assert(n.client.socket is None);
-    match a.label(w, ns) {
-        Some(l) => {
-            assert(s.enabled(l));
-            assert(n == s.next(l));
-        },
-        None => assert(n == s),
-    }
+    assert(((r.worlds)(j).names)(ns).client.socket is None);
 }
 
 /// A finite set of names can be released in any order. The maximum of

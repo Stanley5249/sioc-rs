@@ -215,8 +215,6 @@ proof fn approaches(s: State, label: Label)
     let waits = |s: State| (s.client.wire is Connecting || s.client.wire is Abandoned) && s.up.len() == 0;
     if waits(s) {
         answered(s);
-        let k = choose|k| answer_at(s, k);
-        assert(answer_at(next, k) || answer_at(next, k - 1) || !waits(next));
     }
     if waits(next) {
         answered(next);
@@ -225,8 +223,7 @@ proof fn approaches(s: State, label: Label)
 
 /// A packet is in one place.
 proof fn placed(s: State, n: nat)
-    requires
-        s.inv(),
+    requires s.inv(),
     ensures
         forall|j, k| in_up(s, n, j) && in_up(s, n, k) ==> j == k,
         forall|j, k| in_rest(s, n, j) && in_rest(s, n, k) ==> j == k,
@@ -253,12 +250,7 @@ proof fn placed(s: State, n: nat)
 }
 
 proof fn moves(s: State, label: Label, n: nat)
-    requires
-        s.inv(),
-        s.enabled(label),
-        !(label is Lose),
-        pending(s, n),
-        place(s, n) is Some,
+    requires s.inv(), s.enabled(label), !(label is Lose), pending(s, n), place(s, n) is Some,
     ensures
         ({
             let (next, goal) = (s.next(label), Goal::Arrives(n));
@@ -306,12 +298,8 @@ proof fn moves(s: State, label: Label, n: nat)
 }
 
 proof fn owes(s: State, goal: Goal)
-    requires
-        s.inv(),
-        !goal.reached(s),
-    ensures
-        plan(s, goal).0.1 >= 0,
-        plan(s, goal).1.is_owed(s),
+    requires s.inv(), !goal.reached(s),
+    ensures plan(s, goal).0.1 >= 0, plan(s, goal).1.is_owed(s),
 {
     if (s.client.wire is Connecting || s.client.wire is Abandoned) && s.up.len() == 0 {
         answered(s);
@@ -321,41 +309,18 @@ proof fn owes(s: State, goal: Goal)
     }
 }
 
-/// Takes the run from `i` to `j`, or to where the goal is closer.
-proof fn walks(e: Execution, i: nat, j: nat, goal: Goal) -> (k: nat)
-    requires
-        e.legal(),
-        i <= j,
-        !goal.reached((e.states)(i)),
-        forall|k: nat| i <= k ==> !#[trigger] e.loses(k),
-    ensures
-        i <= k,
-        ({
-            let (s, t) = ((e.states)(i), (e.states)(k));
-            ||| goal.reached(t)
-            ||| closer(plan(t, goal).0, plan(s, goal).0)
-            ||| k == j && plan(t, goal) == plan(s, goal)
-        }),
+/// Find a step where the condition stops holding, or reach the deadline.
+/// The condition need not be monotone.
+pub(super) proof fn boundary(i: nat, j: nat, holds: spec_fn(nat) -> bool) -> (k: nat)
+    requires i <= j, holds(i),
+    ensures i <= k <= j, holds(k), k == j || !holds(k + 1),
     decreases j - i,
 {
-    if i == j {
-        return j;
-    }
-    let before = walks(e, i, (j - 1) as nat, goal);
-    let s = (e.states)(before);
-    if before == j - 1 && !goal.reached(s) && plan(s, goal) == plan((e.states)(i), goal) {
-        steps(e, before, goal);
-        j
-    } else {
-        before
-    }
+    if i == j || !holds(i + 1) { i } else { boundary(i + 1, j, holds) }
 }
 
 proof fn steps(e: Execution, i: nat, goal: Goal)
-    requires
-        e.legal(),
-        !goal.reached((e.states)(i)),
-        !e.loses(i),
+    requires e.legal(), !goal.reached((e.states)(i)), !e.loses(i),
     ensures
         ({
             let (s, next, label) = ((e.states)(i), (e.states)(i + 1), (e.labels)(i));
@@ -385,10 +350,8 @@ proof fn steps(e: Execution, i: nat, goal: Goal)
 }
 
 proof fn always(e: Execution, i: nat)
-    requires
-        e.legal(),
-    ensures
-        (e.states)(i).inv(),
+    requires e.legal(),
+    ensures (e.states)(i).inv(),
     decreases i,
 {
     if i == 0 {
@@ -405,39 +368,21 @@ proof fn always(e: Execution, i: nat)
 /// A1, A3, A4, A7 and A8: in a fair run every goal comes, unless the connection
 /// is lost first.
 pub proof fn comes(e: Execution, i: nat, goal: Goal)
-    requires
-        e.legal(),
-        e.fair(),
-    ensures
-        exists|j| i <= j && (goal.reached(#[trigger] (e.states)(j)) || e.loses(j)),
+    requires e.legal(), e.fair(),
+    ensures exists|j| i <= j && (goal.reached(#[trigger] (e.states)(j)) || e.loses(j)),
     decreases plan((e.states)(i), goal).0.0, plan((e.states)(i), goal).0.1,
 {
     let s = (e.states)(i);
-    let done = |j: nat| goal.reached((e.states)(j)) || e.loses(j);
-    if exists|j| i <= j && #[trigger] done(j) {
-        let j = choose|j| i <= j && #[trigger] done(j);
-        assert((e.states)(j) == (e.states)(j));
-    } else {
-        assert(!done(i));
-        let duty = plan(s, goal).1;
-        assert(e.will_answer(duty, i));
-        let j = choose|j| i <= j && #[trigger] e.answers(duty, j);
-        assert forall|k| i <= k implies !#[trigger] e.loses(k) by {
-            assert(!done(k));
-        }
-        let k = walks(e, i, j, goal);
-        assert(!done(k));
-        steps(e, i, goal);
-        if closer(plan((e.states)(k), goal).0, plan(s, goal).0) {
-            steps(e, k, goal);
-            comes(e, k, goal);
-        } else {
-            steps(e, j, goal);
-            assert(!done(j + 1));
-            steps(e, j + 1, goal);
-            comes(e, j + 1, goal);
-        }
+    if exists|j| i <= j && (goal.reached(#[trigger] (e.states)(j)) || e.loses(j)) {
+        return;
     }
+    let duty = plan(s, goal).1;
+    assert(e.will_answer(duty, i));
+    let j = choose|j| i <= j && #[trigger] e.answers(duty, j);
+    let k = boundary(i, j, |k: nat| plan((e.states)(k), goal) == plan(s, goal));
+    steps(e, k, goal);
+    steps(e, k + 1, goal);
+    comes(e, k + 1, goal);
 }
 
 } // verus!

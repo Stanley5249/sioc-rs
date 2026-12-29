@@ -22,56 +22,30 @@ use crate::spec::engine::{max_capacity, sent, shared_value};
 use crate::spec::outside::*;
 use crate::spec::wire::Frame;
 
+opaque_types! {
+    pub struct ExOwnedPermit<T>(OwnedPermit<T>);
+    pub struct ExJoinSet<T>(JoinSet<T>);
+    pub struct ExAbortHandle(AbortHandle);
+    pub struct ExSleep(Sleep);
+    pub struct ExSemaphore(Semaphore);
+    pub struct ExSlot(OwnedSemaphorePermit);
+    pub struct ExSetOnce<T>(SetOnce<T>);
+    pub struct ExSetOnceError<T>(SetOnceError<T>);
+    pub struct ExJoinHandle<T>(tokio::task::JoinHandle<T>);
+    pub struct ExOneshot<T>(oneshot::Sender<T>);
+    pub struct ExNotify(tokio::sync::Notify);
+}
+
 verus! {
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-#[verifier::reject_recursive_types(T)]
-pub struct ExOwnedPermit<T>(OwnedPermit<T>);
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-#[verifier::reject_recursive_types(T)]
-pub struct ExJoinSet<T>(JoinSet<T>);
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExAbortHandle(AbortHandle);
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExSleep(Sleep);
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExSemaphore(Semaphore);
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExSlot(OwnedSemaphorePermit);
 
 /// Whoever waits for a slot gets an error instead.
 pub uninterp spec fn shut(slots: Semaphore) -> bool;
 
 pub assume_specification[ Semaphore::new ](slots: usize) -> Semaphore
-    requires
-        slots <= max_capacity(),
-;
+    requires slots <= max_capacity();
 
 pub assume_specification[ Semaphore::close ](slots: &Semaphore)
-    ensures
-        shut(*slots),
-;
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-#[verifier::reject_recursive_types(T)]
-pub struct ExSetOnce<T>(SetOnce<T>);
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-#[verifier::reject_recursive_types(T)]
-pub struct ExSetOnceError<T>(SetOnceError<T>);
+    ensures shut(*slots);
 
 /// Whoever waits for the value gets one.
 pub uninterp spec fn known<T>(cell: SetOnce<T>) -> bool;
@@ -79,23 +53,10 @@ pub uninterp spec fn known<T>(cell: SetOnce<T>) -> bool;
 pub assume_specification<T>[ SetOnce::<T>::new ]() -> SetOnce<T>;
 
 pub assume_specification<T>[ SetOnce::<T>::set ](cell: &SetOnce<T>, value: T) -> Result<(), SetOnceError<T>>
-    ensures
-        known(*cell),
-;
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-#[verifier::reject_recursive_types(T)]
-pub struct ExJoinHandle<T>(tokio::task::JoinHandle<T>);
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-#[verifier::reject_recursive_types(T)]
-pub struct ExOneshot<T>(oneshot::Sender<T>);
+    ensures known(*cell);
 
 pub assume_specification<T>[ oneshot::Sender::<T>::send ](tx: oneshot::Sender<T>, value: T) -> Result<(), T>
-    ensures
-        delivered(tx) == value,
+    ensures delivered(tx) == value,
     opens_invariants none
     no_unwind
 ;
@@ -107,21 +68,15 @@ pub uninterp spec fn delivered<T>(tx: oneshot::Sender<T>) -> T;
 pub uninterp spec fn closed<T>(tx: oneshot::Sender<T>) -> bool;
 
 pub assume_specification<T>[ oneshot::Sender::<T>::is_closed ](tx: &oneshot::Sender<T>) -> (out: bool)
-    ensures
-        out ==> closed(*tx),
-;
+    ensures out ==> closed(*tx);
 
 // What the core's words mean for the real handle and waiter.
 
 pub(crate) broadcast axiom fn handle_auth(handle: Handle)
-    ensures
-        #[trigger] auth_of(handle) == handle.auth,
-;
+    ensures #[trigger] auth_of(handle) == handle.auth;
 
 pub(crate) broadcast axiom fn handle_inbox(handle: Handle)
-    ensures
-        #[trigger] inbox(handle) == sent(handle.packet_tx),
-;
+    ensures #[trigger] inbox(handle) == sent(handle.packet_tx);
 
 pub(crate) broadcast axiom fn handle_reach(handle: Handle)
     ensures
@@ -129,35 +84,24 @@ pub(crate) broadcast axiom fn handle_reach(handle: Handle)
             None
         } else {
             Some(shared_value(handle.connection))
-        },
-;
+        };
 
 pub(crate) broadcast axiom fn handle_ended(handle: Handle)
-    ensures
-        #[trigger] ended(handle) == (known(*handle.reason) && shut(*handle.capacity)),
-;
+    ensures #[trigger] ended(handle) == (known(*handle.reason) && shut(*handle.capacity));
 
 pub(crate) broadcast axiom fn waiter_left(waiter: Waiter)
-    ensures
-        #[trigger] left(waiter) == waiter.submitted,
-;
+    ensures #[trigger] left(waiter) == waiter.submitted;
 
 pub(crate) uninterp spec fn asked_by(tx: Option<AckSender>) -> int;
 
 pub(crate) broadcast axiom fn waiter_request(waiter: Waiter)
-    ensures
-        #[trigger] request(waiter) == asked_by(waiter.tx),
-;
+    ensures #[trigger] request(waiter) == asked_by(waiter.tx);
 
 pub(crate) broadcast axiom fn waiter_gave_up(waiter: Waiter)
-    ensures
-        #[trigger] gave_up(waiter) == (waiter.tx is None || closed(waiter.tx->0)),
-;
+    ensures #[trigger] gave_up(waiter) == (waiter.tx is None || closed(waiter.tx->0));
 
 pub(crate) broadcast axiom fn waiter_answer(waiter: Waiter)
-    ensures
-        #[trigger] answer(waiter) == delivered(waiter.tx->0)->Ok_0,
-;
+    ensures #[trigger] answer(waiter) == delivered(waiter.tx->0)->Ok_0;
 
 pub assume_specification[ tokio::time::sleep ](delay: ::core::time::Duration) -> Sleep;
 
@@ -165,19 +109,16 @@ pub assume_specification[ tokio::time::sleep ](delay: ::core::time::Duration) ->
 pub uninterp spec fn outstanding<T>(set: JoinSet<T>) -> nat;
 
 pub assume_specification<T>[ JoinSet::<T>::new ]() -> (set: JoinSet<T>)
-    ensures outstanding(set) == 0,
-;
+    ensures outstanding(set) == 0;
 
 pub assume_specification<T>[ JoinSet::<T>::is_empty ](set: &JoinSet<T>) -> (empty: bool)
-    ensures empty == (outstanding(*set) == 0),
-;
+    ensures empty == (outstanding(*set) == 0);
 
 pub assume_specification<T: Send + 'static, F: Future<Output = T> + Send + 'static>[ JoinSet::<T>::spawn ](
     set: &mut JoinSet<T>,
     task: F,
 ) -> AbortHandle
-    ensures outstanding(*final(set)) == outstanding(*old(set)) + 1,
-;
+    ensures outstanding(*final(set)) == outstanding(*old(set)) + 1;
 
 pub assume_specification<T>[ <mpsc::Sender<T> as Clone>::clone ](tx: &mpsc::Sender<T>) -> mpsc::Sender<T>;
 
@@ -187,10 +128,6 @@ pub assume_specification<T>[ <mpsc::Sender<T> as Clone>::clone ](tx: &mpsc::Send
 pub struct ExMutex<T: ?Sized>(std::sync::Mutex<T>);
 
 pub assume_specification<T>[ std::sync::Mutex::<T>::new ](value: T) -> std::sync::Mutex<T>;
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExNotify(tokio::sync::Notify);
 
 pub assume_specification[ tokio::sync::Notify::new ]() -> tokio::sync::Notify;
 
@@ -211,14 +148,10 @@ pub uninterp spec fn sound<C>(core: C) -> bool;
 pub uninterp spec fn changes<C>(new: C, old: C) -> bool;
 
 pub(crate) broadcast axiom fn core_sound(core: Core)
-    ensures
-        #[trigger] sound(core) == core.wf(),
-;
+    ensures #[trigger] sound(core) == core.wf();
 
 pub(crate) broadcast axiom fn core_changes(new: Core, old: Core)
-    ensures
-        #[trigger] changes(new, old) == asked(new, old),
-;
+    ensures #[trigger] changes(new, old) == asked(new, old);
 
 /// A handle lets the client go or acts on one name.
 pub(crate) open spec fn asked(new: Core, old: Core) -> bool {
@@ -259,9 +192,7 @@ pub(crate) open spec fn seen(lock: Lock, core: Core) -> bool {
 pub uninterp spec fn carries<T>(permit: OwnedPermit<T>) -> T;
 
 pub assume_specification<T>[ OwnedPermit::<T>::send ](permit: OwnedPermit<T>, value: T) -> mpsc::Sender<T>
-    ensures
-        carries(permit) == value,
-;
+    ensures carries(permit) == value;
 
 impl<F> Io<F> {
     pub(crate) open spec fn kind(self) -> core::Engine {

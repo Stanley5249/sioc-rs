@@ -8,6 +8,21 @@
 //! puts many names on one connection, and [`link`] shows that the core under
 //! its lock is such a client.
 
+/// Declare external types whose fields are hidden from the proofs.
+/// Generic wrappers also reject recursive uses of their type parameter.
+macro_rules! opaque_types {
+    ($($vis:vis struct $name:ident $(<$param:ident>)? ($ty:ty);)*) => {
+        vstd::prelude::verus! {
+            $(
+                #[verifier::external_type_specification]
+                #[verifier::external_body]
+                $(#[verifier::reject_recursive_types($param)])?
+                $vis struct $name $(<$param>)? ($ty);
+            )*
+        }
+    };
+}
+
 pub mod client;
 pub mod driver;
 pub mod engine;

@@ -4,7 +4,7 @@
 use vstd::prelude::*;
 
 use super::client::Wire;
-use super::liveness::{Duty, Execution, Goal, comes};
+use super::liveness::{Duty, Execution, Goal, boundary, comes};
 use super::rules::{inv, reachable, reaches, run};
 use super::session::{Label, State};
 
@@ -133,19 +133,15 @@ impl World {
 }
 
 pub proof fn world_init()
-    ensures
-        World::new().inv(),
+    ensures World::new().inv(),
 {
     broadcast use vstd::seq_lib::group_to_multiset_ensures;
     assert(run(Seq::empty()) == Some(State::new()));
 }
 
 pub proof fn world_next(old: World, new: World, act: Act)
-    requires
-        old.inv(),
-        old.next(new, act),
-    ensures
-        new.inv(),
+    requires old.inv(), old.next(new, act),
+    ensures new.inv(),
 {
     broadcast use vstd::seq_lib::group_to_multiset_ensures;
     assert forall|ns: Ns| reachable(#[trigger] (new.names)(ns)) by {
@@ -243,10 +239,8 @@ impl Run {
 }
 
 pub(super) proof fn always(run: Run, i: nat)
-    requires
-        run.legal(),
-    ensures
-        (run.worlds)(i).inv(),
+    requires run.legal(),
+    ensures (run.worlds)(i).inv(),
     decreases i,
 {
     hide(State::inv);
@@ -260,17 +254,15 @@ pub(super) proof fn always(run: Run, i: nat)
 }
 
 /// How many wait before `ns` in a queue.
-pub open spec fn first(queue: Seq<Ns>, ns: Ns) -> int
+pub open spec fn first(queue: Seq<Ns>, ns: Ns) -> nat
     decreases queue.len(),
 {
     if queue.len() == 0 || queue.first() == ns { 0 } else { 1 + first(queue.drop_first(), ns) }
 }
 
 proof fn first_push(queue: Seq<Ns>, ns: Ns, other: Ns)
-    requires
-        queue.contains(ns),
-    ensures
-        first(queue.push(other), ns) == first(queue, ns),
+    requires queue.contains(ns),
+    ensures first(queue.push(other), ns) == first(queue, ns),
     decreases queue.len(),
 {
     if queue.first() != ns {
@@ -278,16 +270,6 @@ proof fn first_push(queue: Seq<Ns>, ns: Ns, other: Ns)
         let i = choose|i| 0 <= i < queue.len() && queue[i] == ns;
         assert(queue.drop_first()[i - 1] == ns);
         first_push(queue.drop_first(), ns, other);
-    }
-}
-
-proof fn first_low(queue: Seq<Ns>, ns: Ns)
-    ensures
-        first(queue, ns) >= 0,
-    decreases queue.len(),
-{
-    if queue.len() > 0 {
-        first_low(queue.drop_first(), ns);
     }
 }
 
@@ -307,8 +289,7 @@ pub(super) proof fn runs_out(rank: spec_fn(nat) -> int, done: spec_fn(nat) -> bo
         forall|k: nat| i <= k && !#[trigger] done(k) ==> done(k + 1) || rank(k + 1) <= rank(k),
         forall|k: nat| i <= k && !#[trigger] done(k) && helps(k) ==> done(k + 1) || rank(k + 1) < rank(k),
         forall|k: nat| i <= k ==> #[trigger] later(helps, k),
-    ensures
-        i <= j && done(j),
+    ensures i <= j && done(j),
     decreases rank(i),
 {
     if done(i) {
@@ -317,50 +298,36 @@ pub(super) proof fn runs_out(rank: spec_fn(nat) -> int, done: spec_fn(nat) -> bo
     assert(rank(i) >= 0);
     assert(later(helps, i));
     let j = choose|j: nat| i <= j && #[trigger] helps(j);
-    let k = stays_near(rank, done, i, j);
-    if done(k) {
-        return k;
+    let k = boundary(i, j, |k: nat| !done(k) && rank(k) == rank(i));
+    if done(k + 1) {
+        return k + 1;
     }
-    assert(!done(j));
-    if done(j + 1) {
-        return j + 1;
-    }
-    runs_out(rank, done, helps, j + 1)
+    assert(!done(k));
+    runs_out(rank, done, helps, k + 1)
 }
 
-proof fn stays_near(rank: spec_fn(nat) -> int, done: spec_fn(nat) -> bool, i: nat, j: nat) -> (k: nat)
-    requires
-        i <= j,
-        forall|k: nat| i <= k && !#[trigger] done(k) ==> done(k + 1) || rank(k + 1) <= rank(k),
-    ensures
-        i <= k <= j,
-        done(k) || k == j && rank(j) <= rank(i),
-    decreases j - i,
-{
-    if i == j || done(i) {
-        return i;
-    }
-    if done(i + 1) {
-        return i + 1;
-    }
-    stays_near(rank, done, i + 1, j)
-}
-
-/// In either FIFO, the first packet for this name moves toward the head.
-/// Appending packets cannot move it back.
-proof fn fifo(run: Run, ns: Ns, i: nat, duty: Duty)
-    requires run.legal(), run.fair(), duty is Serve || duty is Deliver,
+/// A1: each turn removes a name ahead of us. For a FIFO we count
+/// packets ahead of the first one for this name instead.
+proof fn turn(run: Run, ns: Ns, i: nat, duty: Duty)
+    requires run.legal(), run.fair(), duty is Write || duty is Serve || duty is Deliver,
     ensures run.of(ns).will_answer(duty, i),
 {
     hide(State::inv);
     broadcast use vstd::seq_lib::group_to_multiset_ensures;
     let e = run.of(ns);
-    let chore = if duty is Serve { Chore::Serve } else { Chore::Deliver };
-    let queue = |k: nat| if duty is Serve { (run.worlds)(k).up } else { (run.worlds)(k).down };
-    let rank = |k: nat| first(queue(k), ns);
+    let chore = match duty {
+        Duty::Write => Chore::Write,
+        Duty::Serve => Chore::Serve,
+        _ => Chore::Deliver,
+    };
+    let set = |k: nat| ahead((run.worlds)(k).turns, ns);
+    let rank = |k: nat| match duty {
+        Duty::Write => set(k).len() as int,
+        Duty::Serve => first((run.worlds)(k).up, ns) as int,
+        _ => first((run.worlds)(k).down, ns) as int,
+    };
     let done = |k: nat| e.answers(duty, k);
     let helps = |k: nat| run.answers(chore, k);
-    assert forall|k: nat| i <= k implies #[trigger] rank(k) >= 0 by { first_low(queue(k), ns); }
     assert forall|k: nat| i <= k implies #[trigger] later(helps, k) by {
         assert(run.will_answer(chore, k));
         let j = choose|j: nat| k <= j && #[trigger] run.answers(chore, j);
@@ -373,7 +340,30 @@ proof fn fifo(run: Run, ns: Ns, i: nat, duty: Duty)
         always(run, k + 1);
         assert(run.steps(k));
         assert(w.next(next, act));
-        if duty is Serve {
+        if duty is Write {
+            assert(w.ready(ns));
+            assert(w.turns.contains(ns));
+            if !done(k + 1) {
+                assert(next.ready(ns));
+                assert(next.turns.contains(ns));
+                assert(set(k + 1).subset_of(set(k)));
+                vstd::set_lib::lemma_len_subset(set(k + 1), set(k));
+                if helps(k) {
+                    assert(act is Write);
+                    let other = act->Write_0;
+                    assert(other != ns);
+                    let (a, b) = (w.turns.index_of(other), w.turns.index_of(ns));
+                    assert(w.turns.contains(other));
+                    assert(!before(w.turns, ns, other));
+                    assert(w.turns[a] == other && w.turns[b] == ns);
+                    assert(before(w.turns, other, ns));
+                    assert(set(k).contains(other));
+                    assert(!set(k + 1).contains(other));
+                    assert(set(k + 1).subset_of(set(k).remove(other)));
+                    vstd::set_lib::lemma_len_subset(set(k + 1), set(k).remove(other));
+                }
+            }
+        } else if duty is Serve {
             assert((w.names)(ns).up.len() > 0);
             assert(w.up.contains(ns));
             if let Act::Write(other, _) = act { first_push(w.up, ns, other); }
@@ -391,68 +381,11 @@ proof fn fifo(run: Run, ns: Ns, i: nat, duty: Duty)
     assert(e.answers(duty, j));
 }
 
-/// A1: a name that waits to submit gets its turn.
-proof fn writes(run: Run, ns: Ns, i: nat)
-    requires
-        run.legal(),
-        run.fair(),
-    ensures
-        run.of(ns).will_answer(Duty::Write, i),
-{
-    hide(State::inv);
-    let e = run.of(ns);
-    let set = |k: nat| ahead((run.worlds)(k).turns, ns);
-    let rank = |k: nat| set(k).len() as int;
-    let done = |k: nat| e.answers(Duty::Write, k);
-    let helps = |k: nat| run.answers(Chore::Write, k);
-    assert forall|k: nat| i <= k implies #[trigger] later(helps, k) by {
-        assert(run.will_answer(Chore::Write, k));
-        let j = choose|j: nat| k <= j && #[trigger] run.answers(Chore::Write, j);
-        assert(helps(j));
-    }
-    assert forall|k: nat| i <= k && !#[trigger] done(k) implies done(k + 1) || rank(k + 1) <= rank(k)
-        && (helps(k) ==> rank(k + 1) < rank(k)) by {
-        let (w, next, act) = ((run.worlds)(k), (run.worlds)(k + 1), (run.acts)(k));
-        always(run, k);
-        always(run, k + 1);
-        assert(run.steps(k));
-        assert(w.next(next, act));
-        assert(w.ready(ns));
-        assert(w.turns.contains(ns));
-        if !done(k + 1) {
-            assert(next.ready(ns));
-            assert(next.turns.contains(ns));
-            assert(set(k + 1).subset_of(set(k)));
-            vstd::set_lib::lemma_len_subset(set(k + 1), set(k));
-            if helps(k) {
-                assert(act is Write);
-                let other = act->Write_0;
-                assert(other != ns);
-                let (a, b) = (w.turns.index_of(other), w.turns.index_of(ns));
-                assert(w.turns.contains(other));
-                assert(!before(w.turns, ns, other));
-                assert(w.turns[a] == other && w.turns[b] == ns);
-                assert(before(w.turns, other, ns));
-                assert(set(k).contains(other));
-                assert(!set(k + 1).contains(other));
-                assert(set(k + 1).subset_of(set(k).remove(other)));
-                vstd::set_lib::lemma_len_subset(set(k + 1), set(k).remove(other));
-            }
-        }
-    }
-    let j = runs_out(rank, done, helps, i);
-    assert(e.answers(Duty::Write, j));
-}
-
 /// Every name goes through a fair run of its own, so all theorems about one
 /// name hold for each of them.
 pub proof fn each_is_fair(run: Run, ns: Ns)
-    requires
-        run.legal(),
-        run.fair(),
-    ensures
-        run.of(ns).legal(),
-        run.of(ns).fair(),
+    requires run.legal(), run.fair(),
+    ensures run.of(ns).legal(), run.of(ns).fair(),
 {
     hide(State::inv);
     let e = run.of(ns);
@@ -465,16 +398,11 @@ pub proof fn each_is_fair(run: Run, ns: Ns)
     }
     assert forall|duty: Duty, i: nat| #[trigger] e.will_answer(duty, i) by {
         match duty {
-            Duty::Write => writes(run, ns, i),
-            Duty::Deliver | Duty::Serve => fifo(run, ns, i, duty),
-            Duty::Forget => {
-                assert(run.will_answer(Chore::Forget(ns), i));
-                let j = choose|j: nat| i <= j && #[trigger] run.answers(Chore::Forget(ns), j);
-                assert(e.answers(duty, j));
-            },
-            Duty::Receipt => {
-                assert(run.will_answer(Chore::Receipt(ns), i));
-                let j = choose|j: nat| i <= j && #[trigger] run.answers(Chore::Receipt(ns), j);
+            Duty::Write | Duty::Deliver | Duty::Serve => turn(run, ns, i, duty),
+            Duty::Forget | Duty::Receipt => {
+                let chore = if duty is Forget { Chore::Forget(ns) } else { Chore::Receipt(ns) };
+                assert(run.will_answer(chore, i));
+                let j = choose|j: nat| i <= j && #[trigger] run.answers(chore, j);
                 assert(e.answers(duty, j));
             },
         }
@@ -483,9 +411,7 @@ pub proof fn each_is_fair(run: Run, ns: Ns)
 
 /// A1, A3, A4, A7 and A8 for any number of names on one connection.
 pub proof fn all_come(run: Run, ns: Ns, i: nat, goal: Goal)
-    requires
-        run.legal(),
-        run.fair(),
+    requires run.legal(), run.fair(),
     ensures
         exists|j: nat| i <= j && (goal.reached(#[trigger] ((run.worlds)(j).names)(ns)) || (run.acts)(j) is Lose),
 {
