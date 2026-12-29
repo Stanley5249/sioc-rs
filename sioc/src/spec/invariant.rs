@@ -49,7 +49,8 @@ impl State {
         }
     }
 
-    /// CONNECT, its refusal or its confirmation is on the way.
+    /// CONNECT, its refusal or its confirmation is on the way, or the server
+    /// still decides.
     pub open spec fn asking(self) -> bool {
         let (up, down) = (self.up.len() as int, self.down.len() as int);
         ||| {
@@ -57,6 +58,7 @@ impl State {
             &&& self.free(up - 1)
             &&& self.stale(self.owner as int, down)
         }
+        ||| up == 0 && self.member == Member::Asking(self.owner) && self.stale(self.owner as int, down)
         ||| {
             &&& up == 0 && self.member is Absent
             &&& down > 0 && self.down[down - 1] == Down::Refuse(self.owner)
@@ -225,13 +227,12 @@ proof fn step_input(s: State, label: Label)
     }
 }
 
-proof fn step_serve(s: State, label: Label)
-    requires s.inv(), s.enabled(label), label is Serve,
+proof fn step_answer(s: State, label: Label)
+    requires s.inv(), s.enabled(label), label is Answer,
     ensures s.next(label).inv(),
 {
     let next = s.next(label);
-    assert(next.down.len() > 0 ==> next.confirms(next.down.len() - 1)
-        || !(s.up.first() is Connect) || !label->accept);
+    assert(label->accept ==> next.confirms(next.down.len() - 1));
 }
 
 pub proof fn inv_next(s: State, label: Label)
@@ -241,7 +242,7 @@ pub proof fn inv_next(s: State, label: Label)
     let next = s.next(label);
     match label {
         Label::Connect(_) | Label::Emit(_) | Label::Leave | Label::Kick | Label::Push => step_input(s, label),
-        Label::Serve { .. } => step_serve(s, label),
+        Label::Answer { .. } => step_answer(s, label),
         Label::Write(_) => step_write(s, label),
         Label::Deliver(_) => {
             if exists|k| s.confirms(k) {
@@ -250,7 +251,7 @@ pub proof fn inv_next(s: State, label: Label)
             }
         },
         Label::Lose => kept(s.client.unsent),
-        Label::Receipt(_) | Label::Forget => {},
+        Label::Serve | Label::Receipt(_) | Label::Forget => {},
     }
 }
 

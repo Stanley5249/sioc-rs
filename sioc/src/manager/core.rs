@@ -543,7 +543,8 @@ impl<H: Handle, M, W: Waiter> Core<H, M, W> {
             out is Ok ==> exists|id: Option<u64>, message: M| {
                 &&& #[trigger] call_ensures(encode, (id,), message)
                 &&& id is Some <==> waiter is Some
-                &&& id is Some ==> id->0 > old(self).next_id
+                // P3: no other request ever has this id.
+                &&& id is Some ==> old(self).next_id < id->0 <= final(self).next_id
                 &&& final(self).at(ns@) == old(self).at(ns@).accept(message, asks(id))
             },
     ))]

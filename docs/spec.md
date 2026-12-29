@@ -14,7 +14,7 @@ The last column names the theorems in [`rules.rs`](../sioc/src/spec/rules.rs), [
 | --- | --- | --- |
 | P1 | A namespace starts with CONNECT, and the server answers it before anything else goes out for that namespace. | `server_gets_what_fits` |
 | P2 | Nothing follows DISCONNECT until the next CONNECT. | `server_gets_what_fits` |
-| P3 | An ack resolves the request with its id, and no other. | `Core::receive`, `Core::next_message` |
+| P3 | An ack resolves the request with its id, and no other. | `Core::emit`, `Core::receive`, `Core::next_message` |
 | P4 | Attachments directly follow the packet that announces them. | `Decoder::add`, `Session::take`, `websocket::run`, `polling::run` |
 | P5 | A ping gets a pong, and pings that arrive together may share one. A session ends when no ping came for `pingInterval + pingTimeout`. | `Session::new`, `Session::on_packet`, `Session::wants`, tests |
 | P6 | Polling has at most one GET and one POST in flight, and an upgrade loses no packet. | `Http::get`, `Http::post`, `polling::run`, `Session::upgrade` |

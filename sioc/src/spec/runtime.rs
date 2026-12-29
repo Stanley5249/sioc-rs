@@ -70,6 +70,7 @@ enum Source {
     Transport,
     Packet,
     ServerRead,
+    ServerAnswer(Ns),
     ServerLeave(Ns),
     Report(Ns),
     Receipt,
@@ -110,6 +111,7 @@ impl Poll {
                 && !(kind_of(packet) is Ack)),
             Source::Receipt => self.driver is Some && self.driver->0.event == Event::Receipt(self.reported),
             Source::ServerRead => a is Serve,
+            Source::ServerAnswer(ns) => a is One && a->One_0 == ns && a->One_1 is Answer,
             Source::ServerLeave(ns) => a == Act::One(ns, Label::Forget),
             _ => true,
         }
@@ -160,6 +162,7 @@ impl Trace {
                 else if !p.packet { (Source::Transport, 1) }
                 else { (Source::Packet, 0) },
             Chore::Serve => (Source::ServerRead, 0),
+            Chore::Answer(ns) => (Source::ServerAnswer(ns), 0),
             Chore::Forget(ns) => (Source::ServerLeave(ns), 0),
             Chore::Receipt(ns) =>
                 if (w.names)(ns).acknowledges(p.reported) { (Source::Receipt, 0) }

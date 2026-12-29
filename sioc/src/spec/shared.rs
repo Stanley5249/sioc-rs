@@ -30,7 +30,7 @@ pub enum Act {
     /// The name takes its turn.
     Write(Ns, u64),
     Deliver(u64),
-    Serve(bool),
+    Serve,
     Receipt(u64),
     Lose,
 }
@@ -46,7 +46,7 @@ impl Act {
             Act::One(name, label) if name == ns => Some(label),
             Act::Write(name, receipt) if name == ns => Some(Label::Write(receipt)),
             Act::Deliver(connection) if w.down.first() == ns => Some(Label::Deliver(connection)),
-            Act::Serve(accept) if w.up.first() == ns => Some(Label::Serve { accept }),
+            Act::Serve if w.up.first() == ns => Some(Label::Serve),
             Act::Receipt(receipt) => Some(Label::Receipt(receipt)),
             Act::Lose => Some(Label::Lose),
             _ => None,
@@ -70,12 +70,12 @@ impl World {
         }
         &&& match act {
             Act::One(_, label) => label is Connect || label is Emit || label is Leave || label is Forget
-                || label is Kick || label is Push,
+                || label is Answer || label is Kick || label is Push,
             // A1: the first name with a message goes first.
             Act::Write(name, _) => self.ready(name) && forall|other: Ns| #[trigger] before(self.turns, other, name)
                 ==> !self.ready(other),
             Act::Deliver(_) => self.down.len() > 0,
-            Act::Serve(_) => self.up.len() > 0,
+            Act::Serve => self.up.len() > 0,
             _ => true,
         }
     }
@@ -97,13 +97,12 @@ impl World {
             },
             up: match act {
                 Act::Write(ns, _) => self.up.push(ns),
-                Act::Serve(_) => self.up.drop_first(),
+                Act::Serve => self.up.drop_first(),
                 Act::Lose => seq![],
                 _ => self.up,
             },
             down: match act {
-                Act::One(ns, Label::Kick | Label::Push) => self.down.push(ns),
-                Act::Serve(_) if (self.names)(self.up.first()).up.first() is Connect => self.down.push(self.up.first()),
+                Act::One(ns, Label::Answer { .. } | Label::Kick | Label::Push) => self.down.push(ns),
                 Act::Deliver(_) => self.down.drop_first(),
                 Act::Lose => seq![],
                 _ => self.down,
@@ -179,6 +178,7 @@ pub enum Chore {
     Deliver,
     /// The server reads the next message.
     Serve,
+    Answer(Ns),
     Forget(Ns),
     Receipt(Ns),
 }
@@ -189,6 +189,7 @@ impl Chore {
             Chore::Write => exists|ns: Ns| #[trigger] w.ready(ns),
             Chore::Deliver => w.down.len() > 0,
             Chore::Serve => w.up.len() > 0,
+            Chore::Answer(ns) => Duty::Answer.is_owed((w.names)(ns)),
             Chore::Forget(ns) => Duty::Forget.is_owed((w.names)(ns)),
             Chore::Receipt(ns) => Duty::Receipt.is_owed((w.names)(ns)),
         }
@@ -199,6 +200,7 @@ impl Chore {
             Chore::Write => act is Write,
             Chore::Deliver => act is Deliver,
             Chore::Serve => act is Serve,
+            Chore::Answer(ns) => act is One && act->One_0 == ns && act->One_1 is Answer,
             Chore::Forget(ns) => act == Act::One(ns, Label::Forget),
             Chore::Receipt(ns) => act is Receipt && (w.names)(ns).acknowledges(act->Receipt_0),
         }
@@ -371,8 +373,7 @@ proof fn turn(run: Run, ns: Ns, i: nat, duty: Duty)
             assert((w.names)(ns).down.len() > 0);
             assert(w.down.contains(ns));
             match act {
-                Act::One(other, Label::Kick | Label::Push) => first_push(w.down, ns, other),
-                Act::Serve(_) => first_push(w.down, ns, w.up.first()),
+                Act::One(other, Label::Answer { .. } | Label::Kick | Label::Push) => first_push(w.down, ns, other),
                 _ => {},
             }
         }
@@ -399,8 +400,12 @@ pub proof fn each_is_fair(run: Run, ns: Ns)
     assert forall|duty: Duty, i: nat| #[trigger] e.will_answer(duty, i) by {
         match duty {
             Duty::Write | Duty::Deliver | Duty::Serve => turn(run, ns, i, duty),
-            Duty::Forget | Duty::Receipt => {
-                let chore = if duty is Forget { Chore::Forget(ns) } else { Chore::Receipt(ns) };
+            Duty::Answer | Duty::Forget | Duty::Receipt => {
+                let chore = match duty {
+                    Duty::Answer => Chore::Answer(ns),
+                    Duty::Forget => Chore::Forget(ns),
+                    _ => Chore::Receipt(ns),
+                };
                 assert(run.will_answer(chore, i));
                 let j = choose|j: nat| i <= j && #[trigger] run.answers(chore, j);
                 assert(e.answers(duty, j));
