@@ -101,7 +101,7 @@ pub fn event_name(json: &str) -> Result<Cow<'_, str>, PayloadError> {
         .unwrap_or_else(|| Err(de::Error::custom("expected an array with an event name")));
     name.map(|Name(name)| name).map_err(|error| {
         let path = serde_path_to_error::Track::new().path();
-        PayloadError::new::<DynEvent>(serde_path_to_error::Error::new(path, error))
+        PayloadError::new::<DynEvent>(None, serde_path_to_error::Error::new(path, error))
     })
 }
 
@@ -113,7 +113,8 @@ pub(crate) fn to_json<T>(value: &impl serde::Serialize) -> Result<String, Payloa
     }
     let mut buffer = Vec::new();
     let mut serializer = serde_json::Serializer::new(&mut buffer);
-    serde_path_to_error::serialize(value, &mut serializer).map_err(PayloadError::new::<T>)?;
+    serde_path_to_error::serialize(value, &mut serializer)
+        .map_err(|error| PayloadError::new::<T>(None, error))?;
     Ok(String::from_utf8(buffer).expect("serde_json writes UTF-8"))
 }
 
@@ -136,7 +137,7 @@ fn from_json<T: DeserializePayload>(
         .and_then(|value| deserializer.end().map(|()| value))
         .map_err(|error| {
             let error = serde_path_to_error::Error::new(track.path(), error);
-            PayloadError::new::<T>(error)
+            PayloadError::new::<T>(name, error)
         })
 }
 

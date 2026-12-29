@@ -31,10 +31,10 @@ Follow the [installation instructions](../README.md#installation) for 0.6. Remov
 | Numeric ack ids in custom handlers | Pass `Option<DynAckId>` to `EventHandler::handle`. A reply on a different connection fails with `SocketError::Closed`. |
 | `handle.timeout_at(deadline)` | Use `handle.timeout(duration)` or `tokio::time::timeout_at(deadline, handle)` and handle the outer timeout separately. |
 | `payload::to_json` and `from_json` | Use `event_to_json`, `event_from_json`, `ack_to_json` or `ack_from_json`. `event_name` returns a `Cow` and reads nothing after the name. |
-| `miette::Diagnostic` and manager errors | Match the non-exhaustive errors in `sioc::error`. `CloseReason::Connection` holds a `SessionError`. They name the event or the reason, such as `MissingAckId(event)`. They no longer implement `Diagnostic`, so convert them with `miette::IntoDiagnostic` where you used `Report::new`. `open()` returns `url::ParseError` on an invalid path. |
+| `miette::Diagnostic` and manager errors | Match the non-exhaustive errors in `sioc::error`. Several variants hold the event name or the reason, such as `MissingAckId(event)`, and `CloseReason::Connection` holds a `SessionError`. The errors no longer implement `Diagnostic`, so convert them with `miette::IntoDiagnostic` where you used `Report::new`. `open()` returns `url::ParseError` on an invalid path. |
 | `Display` for `Signal` | `ServerPacket` has no `Display`. Format the fields you log, such as `Connect::sid`. |
 
-A typed `emit` of an event named `connect`, `connect_error`, `disconnect`, `disconnecting`, `newListener` or `removeListener` no longer compiles, because the JavaScript server closes the connection on one. Rename the event.
+A typed `emit` of an event named `connect`, `connect_error`, `disconnect`, `disconnecting`, `newListener` or `removeListener` no longer compiles, because the JavaScript server closes the connection on one. Rename the event. A router with two variants for the same event no longer compiles either. Remove the second one, which never matched.
 
 Traces no longer include packet contents or session ids. `sioc=trace` logs each packet with its type, length, namespace and ack id, so capture payloads in your application if you need them.
 

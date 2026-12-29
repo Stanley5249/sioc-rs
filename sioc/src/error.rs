@@ -38,8 +38,8 @@ pub enum Error {
     Payload(#[from] PayloadError),
     /// From [`Placeholder::get`](crate::binary::Placeholder::get).
     Attachments(#[from] AttachmentsError),
-    /// From [`close_reason`](crate::client::SocketReceiver::close_reason), for
-    /// an application that treats the end of a namespace as an error.
+    /// From [`closed`](crate::client::SocketSender::closed), for an application
+    /// that treats the end of a namespace as an error.
     Closed(#[from] CloseReason),
 }
 
@@ -48,13 +48,18 @@ pub enum Error {
 #[derive(Debug, Error)]
 #[error("invalid payload for `{type_name}`: {error}")]
 pub struct PayloadError {
+    event: Option<&'static str>,
     type_name: &'static str,
     error: serde_path_to_error::Error<serde_json::Error>,
 }
 
 impl PayloadError {
-    pub(crate) fn new<T>(error: serde_path_to_error::Error<serde_json::Error>) -> Self {
+    pub(crate) fn new<T>(
+        event: Option<&'static str>,
+        error: serde_path_to_error::Error<serde_json::Error>,
+    ) -> Self {
         Self {
+            event,
             type_name: std::any::type_name::<T>(),
             error,
         }
@@ -124,6 +129,20 @@ pub enum EventError {
         /// The mismatch.
         error: AttachmentsError,
     },
+}
+
+impl EventError {
+    /// Returns the name of the event, or `None` if the payload has none.
+    #[must_use]
+    pub fn event(&self) -> Option<&str> {
+        match self {
+            Self::Payload(error) => error.event,
+            Self::UnknownEvent(event) => Some(event),
+            Self::MissingAckId(event)
+            | Self::UnexpectedAckId(event)
+            | Self::Attachments { event, .. } => Some(event),
+        }
+    }
 }
 
 /// An error from waiting for an acknowledgement.

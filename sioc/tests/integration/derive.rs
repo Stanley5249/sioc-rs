@@ -215,20 +215,19 @@ fn routers_dispatch_by_name() {
         (4, &Bytes::from_static(b"x"))
     );
 
-    assert!(
-        matches!(Router::try_from(event(r#"["other"]"#)), Err(EventError::UnknownEvent(name)) if name == "other")
-    );
-    for json in [
-        "[]",
-        "[7]",
-        "true",
-        r#"["hello"] []"#,
-        r#"["custom:event","x"]"#,
+    let unknown = Router::try_from(event(r#"["other"]"#)).unwrap_err();
+    assert!(matches!(&unknown, EventError::UnknownEvent(name) if name == "other"));
+    assert_eq!(unknown.event(), Some("other"));
+    for (json, name) in [
+        ("[]", None),
+        ("[7]", None),
+        ("true", None),
+        (r#"["hello"] []"#, Some("hello")),
+        (r#"["custom:event","x"]"#, Some("custom:event")),
     ] {
-        assert!(
-            matches!(Router::try_from(event(json)), Err(EventError::Payload(_))),
-            "{json}"
-        );
+        let error = Router::try_from(event(json)).unwrap_err();
+        assert!(matches!(error, EventError::Payload(_)), "{json}");
+        assert_eq!(error.event(), name, "{json}");
     }
 }
 
