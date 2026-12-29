@@ -105,12 +105,9 @@ pub fn event_name(json: &str) -> Result<Cow<'_, str>, PayloadError> {
     })
 }
 
-/// Names `T` in an error. Tracking the path slows down every value, so
-/// only one that fails is written again to find where.
+/// Names `T` in an error. Serializes once, because a value may give up its
+/// content the first time.
 pub(crate) fn to_json<T>(value: &impl serde::Serialize) -> Result<String, PayloadError> {
-    if let Ok(json) = serde_json::to_string(value) {
-        return Ok(json);
-    }
     let mut buffer = Vec::new();
     let mut serializer = serde_json::Serializer::new(&mut buffer);
     serde_path_to_error::serialize(value, &mut serializer)
@@ -118,27 +115,26 @@ pub(crate) fn to_json<T>(value: &impl serde::Serialize) -> Result<String, Payloa
     Ok(String::from_utf8(buffer).expect("serde_json writes UTF-8"))
 }
 
-/// Tracks the path only after a failure, like [`to_json`].
+/// Tracking the path slows down every payload, so only one that fails is read
+/// again to find where. It stays a failure if that succeeds.
 fn from_json<T: DeserializePayload>(
     json: &str,
     name: Option<&'static str>,
 ) -> Result<T, PayloadError> {
     let mut deserializer = serde_json::Deserializer::from_str(json);
-    if let Ok(value) = Fields(name, PhantomData).deserialize(&mut deserializer)
-        && deserializer.end().is_ok()
-    {
-        return Ok(value);
-    }
+    let first = Fields(name, PhantomData)
+        .deserialize(&mut deserializer)
+        .and_then(|value: T| deserializer.end().map(|()| value));
+    let first = match first {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
     let mut deserializer = serde_json::Deserializer::from_str(json);
     let mut track = serde_path_to_error::Track::new();
     let tracked = serde_path_to_error::Deserializer::new(&mut deserializer, &mut track);
-    Fields(name, PhantomData)
-        .deserialize(tracked)
-        .and_then(|value| deserializer.end().map(|()| value))
-        .map_err(|error| {
-            let error = serde_path_to_error::Error::new(track.path(), error);
-            PayloadError::new::<T>(name, error)
-        })
+    let again: Result<T, _> = Fields(name, PhantomData).deserialize(tracked);
+    let error = serde_path_to_error::Error::new(track.path(), again.err().unwrap_or(first));
+    Err(PayloadError::new::<T>(name, error))
 }
 
 /// A payload as a JSON array, after an event name if any.
@@ -242,6 +238,32 @@ mod tests {
         for json in [r#"["pong"]"#, "[]", "42", r#"["ping"] []"#] {
             assert!(event_from_json::<Ping>(json).is_err(), "{json}");
         }
+    }
+
+    /// Fails only the first time.
+    struct Flaky;
+
+    static TRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    fn flaky<E: de::Error>() -> Result<(), E> {
+        match TRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+            0 => Err(E::custom("first")),
+            _ => Ok(()),
+        }
+    }
+
+    impl DeserializePayload for Flaky {
+        fn deserialize_payload<'de, S: SeqAccess<'de>>(_: &mut S) -> Result<Self, S::Error> {
+            flaky().map(|()| Flaky)
+        }
+    }
+
+    #[test]
+    fn a_payload_that_failed_stays_a_failure() {
+        let Err(error) = from_json::<Flaky>("[]", None) else {
+            panic!("the second try must not count");
+        };
+        assert!(error.to_string().contains("first"), "{error}");
     }
 
     #[test]

@@ -761,24 +761,22 @@ async fn the_builder_configures_handshakes_and_failures_hide_the_url() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/?token=private", listener.local_addr().unwrap());
-    let http = reqwest::Client::builder().no_proxy().user_agent("custom");
-    let http = http.build().unwrap();
     for (transport, status, expected) in [
         (Transport::Polling, 401, SessionError::HttpStatus(401)),
         (Transport::WebSocket, 503, SessionError::HttpStatus(503)),
         (Transport::Polling, 0, SessionError::HandshakeTimeout),
-        // The default client follows no redirect.
+        // reqwest follows redirects by default, also back to the same URL.
         (Transport::Polling, 302, SessionError::HttpStatus(302)),
     ] {
         let limit = Duration::from_millis(if status == 0 { 500 } else { 20_000 });
-        let mut builder = ClientBuilder::new(url.parse().unwrap())
+        let http = reqwest::Client::builder().no_proxy().user_agent("custom");
+        let builder = ClientBuilder::new(url.parse().unwrap())
             .path("custom/")
             .transport(transport)
             .timeout(Some(limit))
-            .reconnection(None);
-        if status != 302 {
-            builder = builder.http_client(http.clone());
-        }
+            .reconnection(None)
+            .http_client(http)
+            .unwrap();
         let client = builder.open().unwrap();
         let (_tx, mut rx) = client.connect("/").unwrap();
         let (mut stream, _) = listener.accept().await.unwrap();
@@ -787,10 +785,10 @@ async fn the_builder_configures_handshakes_and_failures_hide_the_url() {
         let request = String::from_utf8_lossy(&buf[..len]);
         assert!(request.starts_with("GET /custom/?token=private&"));
         let agent = request.contains("user-agent: custom");
-        assert_eq!(agent, transport == Transport::Polling && status != 302);
+        assert_eq!(agent, transport == Transport::Polling);
         if status != 0 {
             let response = format!(
-                "HTTP/1.1 {status} Test\r\nLocation: /\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 {status} Test\r\nLocation: \r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
             stream.write_all(response.as_bytes()).await.unwrap();
         }

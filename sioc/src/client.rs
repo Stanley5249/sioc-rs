@@ -151,6 +151,12 @@ impl std::fmt::Debug for ClientBuilder {
     }
 }
 
+/// The answer to a redirected request says nothing about the request (C1), and
+/// the request itself could reach another server.
+fn direct(client: reqwest::ClientBuilder) -> reqwest::Result<reqwest::Client> {
+    client.redirect(reqwest::redirect::Policy::none()).build()
+}
+
 impl ClientBuilder {
     /// Configures a client for an HTTP, HTTPS, WS or WSS URL. The transport
     /// selects the scheme and preserves the URL's security level. Engine.IO
@@ -159,10 +165,7 @@ impl ClientBuilder {
         Self {
             url,
             path: "socket.io/".to_owned(),
-            http: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .expect("the default TLS backend starts"),
+            http: direct(reqwest::Client::builder()).expect("the default TLS backend starts"),
             connector: Connector(Box::new(|url| engine::connect(url).boxed())),
             transport: Transport::default(),
             channels: ChannelConfig::default(),
@@ -178,13 +181,16 @@ impl ClientBuilder {
         self
     }
 
-    /// Sets the HTTP client for polling. A redirect ends the session, so turn
-    /// off redirects to keep events from reaching another server. Closing a
-    /// polling session waits for the server to answer the Close request, up to
-    /// 30 seconds.
-    pub fn http_client(mut self, client: reqwest::Client) -> Self {
-        self.http = client;
-        self
+    /// Builds the HTTP client for polling, which never follows a redirect,
+    /// whatever `client` says. Closing a polling session waits for the server
+    /// to answer the Close request, up to 30 seconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `client` does not build.
+    pub fn http_client(mut self, client: reqwest::ClientBuilder) -> reqwest::Result<Self> {
+        self.http = direct(client)?;
+        Ok(self)
     }
 
     /// Sets how WebSocket connections open, for example with custom TLS or
