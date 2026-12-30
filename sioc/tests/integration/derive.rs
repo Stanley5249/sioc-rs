@@ -12,6 +12,10 @@ use sioc::prelude::*;
 #[derive(Debug, PartialEq, EventType, SerializePayload, DeserializePayload)]
 struct Hello;
 
+/// A raw identifier is only how Rust spells the name.
+#[derive(Debug, PartialEq, EventType, SerializePayload, DeserializePayload)]
+struct r#Try;
+
 #[derive(Clone, Debug, PartialEq, EventType, SerializePayload, DeserializePayload)]
 struct Moved(i32, i32);
 
@@ -107,6 +111,7 @@ struct BinaryAck(Placeholder);
 #[test]
 fn events_are_named_arrays_of_their_fields() {
     round_trip(&Hello, r#"["hello"]"#);
+    round_trip(&r#Try, r#"["try"]"#);
     round_trip(&Moved(3, -7), r#"["moved",3,-7]"#);
     round_trip(
         &JoinRoom {

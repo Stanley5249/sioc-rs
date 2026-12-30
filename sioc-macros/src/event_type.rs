@@ -4,6 +4,7 @@ use darling::FromDeriveInput;
 use heck::ToSnakeCase;
 use proc_macro2::TokenStream;
 use quote::quote;
+use syn::ext::IdentExt;
 
 use crate::attrs::SiocInput;
 
@@ -14,10 +15,10 @@ pub fn expand(input: &syn::DeriveInput) -> darling::Result<TokenStream> {
     let (impl_generics, type_generics, where_clause) = input.generics.split_for_impl();
     let ident = &input.ident;
 
-    let event_name = input
-        .event
-        .name
-        .unwrap_or_else(|| syn::LitStr::new(&ident.to_string().to_snake_case(), ident.span()));
+    let event_name = input.event.name.unwrap_or_else(|| {
+        let name = ident.unraw().to_string().to_snake_case();
+        syn::LitStr::new(&name, ident.span())
+    });
 
     let ack_marker = if let Some(ack_type) = input.event.ack {
         quote! { ::sioc::prelude::HasAck<#ack_type> }
