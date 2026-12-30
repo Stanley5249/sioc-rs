@@ -44,7 +44,8 @@ pub enum Error {
 }
 
 /// A payload that failed to serialize or deserialize, with the path to the
-/// failing field.
+/// failing field. The message can quote the value there, so take care where
+/// you log it.
 #[derive(Debug, Error)]
 #[error("invalid payload for `{type_name}`: {error}")]
 pub struct PayloadError {
@@ -89,8 +90,8 @@ pub enum SocketError {
     Auth,
     /// An event must be a JSON array that starts with a name which Socket.IO
     /// does not reserve, and an ack must be a JSON array, with a valid index
-    /// in each placeholder. The server closes the whole connection on anything
-    /// else. Holds the broken rule.
+    /// in each placeholder if it has attachments. The server closes the whole
+    /// connection on anything else. Holds the broken rule.
     #[error("invalid payload: {0}")]
     InvalidPayload(&'static str),
     /// A binary packet has no attachments or more than
