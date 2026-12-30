@@ -92,13 +92,13 @@ BREAKING CHANGE: Retries are unlimited by default. Use
 
 - In commit messages and GitHub conversations, use a unique seven-character commit hash or an issue or pull request number prefixed with #. Leave the reference as plain text so GitHub can link it.
 - In Markdown, link issues, pull requests and commits explicitly. Use relative links for repository files. Prefer reference-style links when long URLs interrupt the text.
-- Write `docs/migration.md` as plain text in a breaking change footer. Git-cliff turns it into a link.
+- Write `docs/migration.md` as plain text in a breaking change footer.
 - Keep explicit links in generated release notes. Show seven characters for each commit and link to the full hash. Link files at the release tag.
 
 ## Releases
 
 Update the workspace version and both local dependency requirements in `Cargo.toml`. Refresh `Cargo.lock`, review the [migration guide](docs/migration.md) and update the [installation command](README.md#installation) for crates.io.
 
-Preview the notes with `git cliff --unreleased --tag vX.Y.Z` and run `cargo publish --locked --dry-run -p sioc-macros -p sioc` from a clean checkout. Pushing the matching tag starts the [release job](.github/workflows/ci.yml), which publishes both crates through [Trusted Publishing](https://crates.io/docs/trusted-publishing) and creates the GitHub release.
+Preview the list of changes with `git cliff --unreleased --tag vX.Y.Z` and run `cargo publish --locked --dry-run -p sioc-macros -p sioc` from a clean checkout. Create the tag with `git tag -a vX.Y.Z`. Its message becomes the summary above the list, so say in two or three sentences what users must know, and link the migration guide at the release tag. Pushing the tag starts the [release job](.github/workflows/ci.yml), which publishes both crates through [Trusted Publishing](https://crates.io/docs/trusted-publishing) and creates the GitHub release.
 
 If the job fails, check crates.io and GitHub first. Retry only the missing step from the same tag.

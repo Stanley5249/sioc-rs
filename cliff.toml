@@ -2,29 +2,20 @@
 body = """
 {% set repo = "https://github.com/Stanley5249/sioc-rs" -%}
 {% if version and previous.version -%}
-## [{{ version }}]({{ repo }}/compare/{{ previous.version }}...{{ version }})
+## [{{ version | trim_start_matches(pat="v") }}]({{ repo }}/compare/{{ previous.version }}...{{ version }}) - {{ timestamp | date(format="%Y-%m-%d") }}
 {%- elif version -%}
-## {{ version }}
+## {{ version | trim_start_matches(pat="v") }} - {{ timestamp | date(format="%Y-%m-%d") }}
 {%- else -%}
 ## Unreleased
 {%- endif %}
+{% if message %}
+{{ message | trim }}
+{% endif -%}
 {% for group, entries in commits | group_by(attribute="group") %}
 ### {{ group | striptags | trim }}
-{% if version == "v0.6.0" and group is ending_with("Breaking changes") %}
-Namespaces now reconnect by default. The first namespace opens the connection, and the last one closes it. Engine.IO is private to `sioc`.
-
-Rust 1.89 is required. See the [migration guide]({{ repo }}/blob/{{ version }}/docs/migration.md) for the API changes since 0.5.
-{% else -%}
 {% for commit in entries %}
-{% if commit.breaking %}####{% else %}-{% endif %} {{ commit.message | upper_first }} ([`{{ commit.id | truncate(length=7, end="") }}`]({{ repo }}/commit/{{ commit.id }}))
-{%- if commit.breaking_description %}
-
-{% set ref = version | default(value="dev") -%}
-{% set guide = "[the migration guide](" ~ repo ~ "/blob/" ~ ref ~ "/docs/migration.md)" -%}
-{{ commit.breaking_description | replace(from="docs/migration.md", to=guide) }}
-{%- endif %}
+- {% if commit.scope %}*({{ commit.scope }})* {% endif %}{{ commit.message | upper_first }} ([`{{ commit.id | truncate(length=7, end="") }}`]({{ repo }}/commit/{{ commit.id }}))
 {%- endfor %}
-{% endif -%}
 {% endfor -%}
 """
 trim = true
@@ -36,11 +27,11 @@ filter_commits = true
 tag_pattern = '^v[0-9]+\.[0-9]+\.[0-9]+$'
 sort_commits = "oldest"
 commit_parsers = [
-  { message = '^[a-z]+(\([^)]+\))?!:', group = "<!-- 0 -->Breaking changes" },
+  { message = '^[a-z]+(\([^)]+\))?!:', group = "<!-- 0 -->⚠️ Breaking changes" },
   { message = '^[a-z]+\((examples|quick-start|generals-io)\):', skip = true },
-  { message = '^(fix(\([^)]+\))?|build\(deps\)): [^\n]*\bsecurity\b', group = "<!-- 1 -->Security" },
-  { message = '^feat(\([^)]+\))?:', group = "<!-- 2 -->Features" },
-  { message = '^fix(\([^)]+\))?:', group = "<!-- 3 -->Fixes" },
-  { message = '^perf(\([^)]+\))?:', group = "<!-- 4 -->Performance" },
-  { message = '^revert(\([^)]+\))?:', group = "<!-- 5 -->Reverts" },
+  { message = '^(fix(\([^)]+\))?|build\(deps\)): [^\n]*\bsecurity\b', group = "<!-- 1 -->🛡️ Security" },
+  { message = '^feat(\([^)]+\))?:', group = "<!-- 2 -->🚀 Features" },
+  { message = '^fix(\([^)]+\))?:', group = "<!-- 3 -->🐛 Fixes" },
+  { message = '^perf(\([^)]+\))?:', group = "<!-- 4 -->⚡ Performance" },
+  { message = '^revert(\([^)]+\))?:', group = "<!-- 5 -->◀️ Reverts" },
 ]
