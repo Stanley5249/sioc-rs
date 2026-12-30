@@ -1,13 +1,16 @@
 [package]
 name = "eioc"
-version.workspace = true
+version = "0.5.1"
 edition = "2024"
-description = "Async Engine.IO client implementation for Sioc"
+description = "No longer maintained. Use sioc, which includes its own Engine.IO client"
 documentation = "https://docs.rs/eioc"
 repository = "https://github.com/Stanley5249/sioc-rs"
 license = "MIT OR Apache-2.0"
 keywords = ["async", "engine-io", "networking", "websocket"]
 categories = ["asynchronous", "network-programming", "web-programming"]
+
+[badges]
+maintenance = { status = "deprecated" }
 
 [dependencies]
 base64.workspace = true
